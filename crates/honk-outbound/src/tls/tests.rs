@@ -19,7 +19,7 @@ fn connectors_share_the_process_root_store() {
     let mut verifying_node = test_node();
     verifying_node.tls_mut().unwrap().skip_cert_verify = false;
     let verifying = build_connector(&verifying_node).unwrap();
-    let reality = build_reality_connector(false).unwrap();
+    let reality = build_reality_connector(TlsFingerprint::Plain).unwrap();
     for context in [
         skipping.connector.context(),
         verifying.connector.context(),
@@ -44,7 +44,7 @@ fn dials_share_one_context_per_shape() {
             build_connector(&node).unwrap(),
             build_connector(&node).unwrap(),
         );
-        if pair.0.chrome == pair.1.chrome {
+        if pair.0.fingerprint == pair.1.fingerprint {
             break pair;
         }
     };
@@ -164,6 +164,74 @@ fn test_node() -> Node {
     }
 }
 
+fn node_with_fp(fp: &str) -> Node {
+    let mut node = test_node();
+    node.tls_mut().unwrap().fingerprint = Some(fp.to_string());
+    node
+}
+
+/// An unrecognised stored fingerprint behaves exactly like no fingerprint:
+/// the global default applies, the hybrid-first default stands, and the
+/// mask-certificate retry stays allowed.
+#[test]
+fn unknown_fingerprint_behaves_like_no_fingerprint() {
+    set_tls_mode("utls");
+    set_utls_imitate("firefox");
+    for fp in ["foobar", "plain", "PLAIN", " chrome2 "] {
+        let node = node_with_fp(fp);
+        assert_eq!(
+            fingerprint_for_node(&node),
+            TlsFingerprint::Firefox,
+            "{fp:?} should fall back to the global default"
+        );
+        assert_eq!(
+            fingerprint_for_node(&node),
+            fingerprint_for_node(&test_node()),
+            "{fp:?} should behave like no fingerprint"
+        );
+        assert!(
+            reality_hybrid_first(&node),
+            "{fp:?} should keep the hybrid-first default"
+        );
+    }
+}
+
+/// A recognised stored fingerprint pins the node: it decides the hello and
+/// the first-attempt key shares.
+#[test]
+fn known_fingerprint_pins_the_node() {
+    let ios = node_with_fp("ios");
+    assert_eq!(fingerprint_for_node(&ios), TlsFingerprint::Ios);
+    assert!(!reality_hybrid_first(&ios));
+
+    let chrome = node_with_fp("chrome");
+    assert_eq!(fingerprint_for_node(&chrome), TlsFingerprint::Chrome);
+    assert!(reality_hybrid_first(&chrome));
+
+    // Android is the third Chromium-family profile: hybrid-first.
+    let android = node_with_fp("android");
+    assert_eq!(fingerprint_for_node(&android), TlsFingerprint::Android);
+    assert!(reality_hybrid_first(&android));
+}
+
+#[test]
+fn fingerprint_parse_table() {
+    for (name, expected) in [
+        ("chrome", Some(TlsFingerprint::Chrome)),
+        ("chrome_auto", Some(TlsFingerprint::Chrome)),
+        ("firefox", Some(TlsFingerprint::Firefox)),
+        ("safari", Some(TlsFingerprint::Safari)),
+        ("ios", Some(TlsFingerprint::Ios)),
+        ("android", Some(TlsFingerprint::Android)),
+        ("edge", Some(TlsFingerprint::Edge)),
+        ("plain", None),
+        ("foobar", None),
+        ("", None),
+    ] {
+        assert_eq!(TlsFingerprint::parse(name), expected, "{name:?}");
+    }
+}
+
 #[tokio::test]
 async fn handshake_standard_and_chrome() {
     for chrome in [false, true] {
@@ -202,8 +270,14 @@ async fn xhttp_tls_rejects_missing_h2_but_raw_tls_preserves_no_alpn() {
             let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
                 .unwrap();
-            let result =
-                maybe_tls_wrap_concrete(&node, Some(tcp), Duration::from_secs(1), None).await;
+            let result = maybe_tls_wrap_concrete(
+                &node,
+                Some(tcp),
+                Duration::from_secs(1),
+                None,
+                &crate::proxy::detour::DetourDialCtx::root(Duration::from_secs(1)),
+            )
+            .await;
             if xhttp {
                 let Err(error) = result else {
                     panic!("XHTTP accepted TLS without negotiated h2");
@@ -298,9 +372,15 @@ async fn ws_tls_dial_offers_the_host_header_as_sni() {
         let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        let stream = maybe_tls_wrap_concrete(&node, Some(tcp), Duration::from_secs(3), None)
-            .await
-            .unwrap();
+        let stream = maybe_tls_wrap_concrete(
+            &node,
+            Some(tcp),
+            Duration::from_secs(3),
+            None,
+            &crate::proxy::detour::DetourDialCtx::root(Duration::from_secs(3)),
+        )
+        .await
+        .unwrap();
         assert_eq!(server.join().unwrap().as_deref(), Some("cdn.example"));
         drop(stream);
     })
@@ -331,9 +411,15 @@ async fn xhttp_tls_dial_offers_the_host_header_as_sni() {
         let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        let stream = maybe_tls_wrap_concrete(&node, Some(tcp), Duration::from_secs(3), None)
-            .await
-            .unwrap();
+        let stream = maybe_tls_wrap_concrete(
+            &node,
+            Some(tcp),
+            Duration::from_secs(3),
+            None,
+            &crate::proxy::detour::DetourDialCtx::root(Duration::from_secs(3)),
+        )
+        .await
+        .unwrap();
         assert_eq!(server.join().unwrap().as_deref(), Some("cdn.example"));
         drop(stream);
     })

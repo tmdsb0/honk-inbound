@@ -31,6 +31,62 @@ mod traffic_and_dns_rules {
     }
 
     #[test]
+    fn routing_domain_regex_is_compiled_by_validation() {
+        let config = |rule: &str| {
+            honk_config::parser::parse_dae_config(&format!(
+                "routing {{\n {rule}\n fallback: direct\n}}\n"
+            ))
+            .unwrap()
+        };
+        // An invalid regex fails validation now, not at router construction.
+        let error = config("domain(regex:^a{1) -> direct")
+            .validate_detailed()
+            .expect_err("invalid routing domain regex must fail validation");
+        assert_eq!(error.diagnostic.code, "domain-routing-regex");
+        assert_eq!(
+            error.diagnostic.setting.to_string(),
+            "routing.rules[1].domain_regex"
+        );
+        // The entry index follows the offending rule, not the first rule.
+        let error = config("domain(full:example.com) -> direct\n domain(regex:^a{1) -> direct")
+            .validate_detailed()
+            .expect_err("invalid routing domain regex in the second rule must fail validation");
+        assert_eq!(error.diagnostic.code, "domain-routing-regex");
+        assert_eq!(
+            error.diagnostic.setting.to_string(),
+            "routing.rules[2].domain_regex"
+        );
+        // Controls: a valid regex and non-regex domains validate fine.
+        config("domain(regex:^a{1,2}$) -> direct")
+            .validate()
+            .unwrap();
+        config("domain(full:example.com) -> direct")
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn routing_negated_domain_regex_is_compiled_by_validation() {
+        let config = |rule: &str| {
+            honk_config::parser::parse_dae_config(&format!(
+                "routing {{\n {rule}\n fallback: direct\n}}\n"
+            ))
+            .unwrap()
+        };
+        let error = config("!domain(regex:^a{1) -> direct")
+            .validate_detailed()
+            .expect_err("invalid negated routing domain regex must fail validation");
+        assert_eq!(error.diagnostic.code, "domain-routing-regex");
+        assert_eq!(
+            error.diagnostic.setting.to_string(),
+            "routing.rules[1].not.domain_regex"
+        );
+        config("!domain(regex:^a{1,2}$) -> direct")
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
     fn invalid_dns_conjunct_omits_whole_rule() {
         for (matcher, code) in [
             ("", "invalid-dns-rule"),
@@ -101,11 +157,12 @@ mod empty_subgroups {
     #[test]
     fn structured_configs_keep_the_assets_block() {
         let config = parse_dae_config_with_detailed_diagnostics(
-            "group {\n proxy { policy: min_moving_avg }\n}\nassets {\n route: proxy\n subscription {\n  ua: 'clash.meta'\n  interval: 3600s\n  cache: false\n }\n}",
+            "group {\n proxy { policy: min_moving_avg }\n}\nassets {\n route: proxy\n geodata {\n  auto_update: true\n  cron: '0 4 * * *'\n  checksum: false\n }\n subscription {\n  ua: 'clash.meta'\n  interval: 3600s\n  cache: false\n }\n}",
             &mut Vec::new(),
         )
         .unwrap();
         assert_eq!(config.assets.route, "proxy");
+        assert!(config.assets.geodata.cron.is_some());
         for restored in [
             serde_json::from_str::<Config>(&serde_json::to_string(&config).unwrap()).unwrap(),
             serde_yaml::from_str::<Config>(&serde_yaml::to_string(&config).unwrap()).unwrap(),
@@ -974,4 +1031,351 @@ fn subscription_entry_route_is_validated_as_download_detour() {
         error.diagnostic.setting.to_string(),
         "subscriptions[1].download_detour"
     );
+}
+
+mod detour_cycle_group_members {
+    use honk_config::{
+        Config,
+        group::Group,
+        node::{GroupPolicy, Node, OutboundConfig},
+        subscription::Subscription,
+    };
+
+    /// A declared-but-unfetched subscription: its nodes have not joined the
+    /// config yet, so member exhaustion cannot be judged at parse time.
+    fn dummy_subscription() -> Subscription {
+        Subscription {
+            name: "sub".into(),
+            url: "https://example.test/feed".into(),
+            ..Default::default()
+        }
+    }
+
+    /// A SOCKS5 member node. Each node gets its own port: the derived id
+    /// covers address and dial shape but never the name, so two nodes on
+    /// the same address would share an id and the collection check would
+    /// reject them before the cycle walk ever runs.
+    fn member_node(name: &str, detour: Option<&str>, port: u16) -> Node {
+        let mut node = Node {
+            name: name.into(),
+            address: format!("192.0.2.10:{port}"),
+            host: "192.0.2.10".into(),
+            port,
+            outbound: OutboundConfig::Socks5(Default::default()),
+            detour: detour.map(str::to_string),
+            ..Default::default()
+        };
+        node.id = node.derive_id();
+        node
+    }
+
+    fn group(name: &str) -> Group {
+        Group {
+            name: name.into(),
+            policy: GroupPolicy::Selector,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn member_detour_naming_its_own_group_is_a_cycle() {
+        let m = member_node("m", Some("G"), 1080);
+        let mut g = group("G");
+        g.nodes = vec![m.id];
+        let config = Config {
+            nodes: vec![m],
+            groups: vec![g],
+            ..Default::default()
+        };
+        let error = config.validate_detailed().unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
+    }
+
+    #[test]
+    fn member_detour_closing_a_two_step_cycle_is_a_cycle() {
+        let m = member_node("m", Some("H"), 1080);
+        let mut g = group("G");
+        g.nodes = vec![m.id];
+        let mut h = group("H");
+        h.detour = Some("G".into());
+        let config = Config {
+            nodes: vec![m],
+            groups: vec![g, h],
+            ..Default::default()
+        };
+        let error = config.validate_detailed().unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
+    }
+
+    #[test]
+    fn group_walk_reaches_a_member_cycle() {
+        let m = member_node("m", Some("G2"), 1080);
+        let mut g = group("G");
+        g.nodes = vec![m.id];
+        let mut g2 = group("G2");
+        g2.detour = Some("G".into());
+        let config = Config {
+            nodes: vec![m],
+            groups: vec![g, g2],
+            ..Default::default()
+        };
+        let error = config.validate_detailed().unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
+    }
+
+    #[test]
+    fn nested_group_member_cycle_is_rejected() {
+        let m = member_node("m", Some("H"), 1080);
+        let mut g = group("G");
+        g.nodes = vec![m.id];
+        let mut h = group("H");
+        h.groups = vec!["G".into()];
+        let config = Config {
+            nodes: vec![m],
+            groups: vec![g, h],
+            ..Default::default()
+        };
+        let error = config.validate_detailed().unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
+    }
+
+    #[test]
+    fn final_outbound_group_member_cycle_is_rejected() {
+        let m = member_node("m", Some("H"), 1080);
+        let mut g = group("G");
+        g.nodes = vec![m.id];
+        let mut h = group("H");
+        h.final_outbound = Some("G".into());
+        let config = Config {
+            nodes: vec![m],
+            groups: vec![g, h],
+            ..Default::default()
+        };
+        let error = config.validate_detailed().unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
+    }
+
+    #[test]
+    fn member_detour_to_an_unrelated_group_passes() {
+        let m = member_node("m", Some("H"), 1080);
+        let mut g = group("G");
+        g.nodes = vec![m.id];
+        let h = group("H");
+        let config = Config {
+            nodes: vec![m],
+            groups: vec![g, h],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn member_without_a_detour_passes() {
+        let m = member_node("m", None, 1080);
+        let mut g = group("G");
+        g.nodes = vec![m.id];
+        let config = Config {
+            nodes: vec![m],
+            groups: vec![g],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn group_detour_to_a_member_cycle_still_rejected() {
+        let m = member_node("m", Some("G"), 1080);
+        let mut g = group("G");
+        g.nodes = vec![m.id];
+        g.detour = Some("m".into());
+        let config = Config {
+            nodes: vec![m],
+            groups: vec![g],
+            ..Default::default()
+        };
+        let error = config.validate_detailed().unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
+    }
+
+    #[test]
+    fn member_detour_naming_multi_member_group_loads() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", None, 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id, n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn member_detour_group_with_free_subgroup_member_loads() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", None, 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id];
+        g.groups = vec!["H".into()];
+        let mut h = group("H");
+        h.nodes = vec![n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g, h],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn member_detour_diamond_group_loads() {
+        let m = member_node("m", Some("H"), 1080);
+        let n = member_node("n", None, 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id, n.id];
+        let mut h = group("H");
+        h.groups = vec!["G".into()];
+        let mut k = group("K");
+        k.groups = vec!["G".into()];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g, h, k],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn group_detour_to_multi_member_group_loads() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", None, 1081);
+        let mut g = group("G");
+        g.detour = Some("H".into());
+        let mut h = group("H");
+        h.nodes = vec![m.id, n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g, h],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn node_walk_after_trapped_group_outcome_loads() {
+        // Shape A: q -> m -> G, where G also holds the free node n and the
+        // subgroup H, which only points back at G. The walk from m traps H
+        // before n escapes G; the later walk from q re-enters m, so a path
+        // entry leaked by the trapped H walk would reject this config.
+        // Nodes are declared [m, n, q] so m walks first and q last.
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", None, 1081);
+        let q = member_node("q", Some("m"), 1082);
+        let mut g = group("G");
+        g.nodes = vec![m.id, n.id];
+        g.groups = vec!["H".into()];
+        let mut h = group("H");
+        h.groups = vec!["G".into()];
+        let config = Config {
+            nodes: vec![m, n, q],
+            groups: vec![g, h],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn group_detour_after_trapped_subgroup_outcome_loads() {
+        // Shape E: G1 and G2 both detour to O, where O holds m (-> O) and
+        // the free node n plus the subgroup H, which only points back at O.
+        // The walk from G1 traps H before n escapes O; the walk from G2
+        // re-enters O, so a path entry leaked by the trapped H walk would
+        // reject this config.
+        let m = member_node("m", Some("O"), 1080);
+        let n = member_node("n", None, 1081);
+        let mut o = group("O");
+        o.nodes = vec![m.id, n.id];
+        o.groups = vec!["H".into()];
+        let mut h = group("H");
+        h.groups = vec!["O".into()];
+        let mut g1 = group("G1");
+        g1.detour = Some("O".into());
+        let mut g2 = group("G2");
+        g2.detour = Some("O".into());
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![o, h, g1, g2],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn all_members_chain_nodes_still_rejected() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", Some("G"), 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id, n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g],
+            ..Default::default()
+        };
+        let error = config.validate_detailed().unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
+    }
+
+    #[test]
+    fn subgroup_all_chain_nodes_still_rejected() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", Some("G"), 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id];
+        g.groups = vec!["H".into()];
+        let mut h = group("H");
+        h.nodes = vec![n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g, h],
+            ..Default::default()
+        };
+        let error = config.validate_detailed().unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
+    }
+
+    #[test]
+    fn member_detour_deferred_while_subscriptions_unexpanded() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", None, 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id, n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g],
+            subscriptions: vec![dummy_subscription()],
+            ..Default::default()
+        };
+        config.validate_detailed().unwrap();
+        config.validate_assembled().unwrap();
+    }
+
+    #[test]
+    fn all_chain_members_deferred_at_parse_but_rejected_when_assembled() {
+        let m = member_node("m", Some("G"), 1080);
+        let n = member_node("n", Some("G"), 1081);
+        let mut g = group("G");
+        g.nodes = vec![m.id, n.id];
+        let config = Config {
+            nodes: vec![m, n],
+            groups: vec![g],
+            subscriptions: vec![dummy_subscription()],
+            ..Default::default()
+        };
+        // Membership may still grow at parse time, so member exhaustion is
+        // not judged yet; once assembled it is, and every member is trapped.
+        config.validate_detailed().unwrap();
+        let error = config.validate_assembled().unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-node-detour-cycle");
+    }
 }

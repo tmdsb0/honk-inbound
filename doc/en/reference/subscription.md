@@ -69,7 +69,7 @@ Quote-error and block rules are listed in the [dialect reference](./dialect.md).
 | Field | Type | Default | Settable in dae | Meaning |
 | --- | --- | --- | --- | --- |
 | `id` | UUID | random UUID | No | Runtime subscription identity; SIGHUP preserves it when the fetch identity (URL + configured `ua` + headers) matches an existing subscription. |
-| `name` | string | `""` | Yes, as the tag; otherwise the URL host | Display tag and the value used by group `subtag(...)` filters. |
+| `name` | string | `""` | Yes, as the tag; otherwise the URL host | Display tag and the value used by group `subtag(...)` filters and DNS `subtag(...)` rules. |
 | `url` | string | `""` | Yes | HTTP(S) fetch URL. |
 | `sub_type` | enum | `simple` | No | Body parser: `simple`, `clash`, `sip008`, or `custom`. |
 | `update_interval` | u64 | `86400` | Yes, as `interval` | Periodic refresh interval in seconds; `0` disables periodic refresh. |
@@ -239,13 +239,15 @@ Supported spelling aliases normalize before node identity is derived.
 
 | Protocol | Imported options |
 | --- | --- |
-| Hysteria2 | `password`/`auth`; `obfs: salamander` with `obfs-password`; upload/download bandwidth; `ports`/`mport` hopping ranges; `hop-interval`/`mhop`; receive windows; MTU and MTU-discovery settings. |
+| Hysteria2 | `password`/`auth`; `obfs: salamander` with `obfs-password`; upload/download bandwidth; `ports`/`mport`/`port-hopping`/`port_hopping` hopping ranges; `hop-interval`/`mhop`; receive windows; MTU and MTU-discovery settings. |
 | TUIC | UUID/password, congestion control, ALPN, receive windows, MTU. |
 | AnyTLS | `idle-session-check-interval`, `idle-session-timeout`, `min-idle-session`. |
 
 Explicit disabled feature blocks are treated as disabled, not as unsupported active features. `udp: true` is accepted for intrinsically UDP-capable protocols, including VMess, which carries UDP with command-UDP. An explicit UDP restriction is rejected where the node model cannot preserve it.
 
 TUIC permits an absent or empty password. Hysteria2 and Juicity accept an explicit `h3` ALPN matching their fixed runtime selection.
+
+Hysteria2 port-hopping aliases are resolved in this order: `ports`, `mport`, `port-hopping`, then `port_hopping`. Null, empty or whitespace-only text, and empty arrays supply no claim. Supplied strings, finite numbers, or arrays normalize `:` range separators to `-` and compare by their canonical nonzero port set, so equivalent spellings such as `["4000:5000", 6000]` and `6000,4000-5000` or adjacent ranges agree and retain the first non-absent alias's normalized spelling. Conflicting ranges or any invalid, empty-after-normalization, or duplicate-port alias reject the entry even beside a valid alias.
 
 Juicity starts with 8 MiB stream and connection receive windows; adaptive flow control can raise each of them up to 32 MiB. Imported initial-window fields accept absent values, `0`, or `8388608`; other overrides are rejected.
 

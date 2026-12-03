@@ -172,13 +172,13 @@ Clash 将 Score 组表示为 `type: "url_test"`，在 `now` 中报告当前聚�
 
 权威 URLTest 建立失败保留既有的一轮前三候选重赛。重赛的新 deadline 不会创建另一份原始 Score 业务，即使首轮在自己的 deadline 之后才结束。Score 所属建立失败则至多顺序尝试一个不同叶节点，在排名前排除失败 `NodeId`，不要求普通评分先改选。Score 两次尝试共享一个绝对建立 deadline 和物理拨号预算；规范解析保留 Selector 选择，只允许首选真正经过的 final 组边，显示名称不授权兜底。类型化本地拒绝、未准入时容量耗尽、取消和 generation 关闭均为终态；应用负载写入后不重试。
 
-组的 `check_url` 会建立独立的 TCP-only 存活性和延迟状态，键为 `(member tag, check_url)`。失败只会从使用该目标的组中排除该成员。Selector 组忽略 `check_url` 并打印告警。URLTest 在超过 `idle_timeout` 后暂停探测；未设置时使用健康层默认的 30 分钟，下一次真实选择会立即唤醒探测。
+组的 `check_url` 会建立独立的 TCP-only 存活性和延迟状态，key 为 `(member tag, check_url)`。失败只会从使用该目标的组中排除该成员。Selector 组忽略 `check_url` 并打印 warning。任何策略的组在超过 `idle_timeout` 后都会暂停周期探测；未设置时使用健康层默认的 30 分钟，`idle_timeout: 0` 让组在两次选择之间保持空闲且不会触发逐次选路唤醒探测。经由未固定自动组的真实选择会立即唤醒其直接成员及实际遍历到的自动子组，而活跃的 `Selector`（或对应网络已手动固定的自动组）绝不唤醒未选中的直接成员或未选中的子组。Selector 当前选中的节点（TCP 和 UDP 选择）、自动组中手动固定的节点（含该组的自定义 `check_url`）以及非内置 `final` 节点在所属组空闲时仍持续探测。在两次完整周期之间，空闲恢复仅在所属空闲自动组在 IPv4 TCP 或可承载 UDP 的数据 UDP 上已没有任何存活的非内置可达叶节点时才探测被暂停节点（跳过 `DnsUdp` 与未选中的 `Selector` 成员），并在自定义 `check_url` 组全员失效或固定成员失效时执行恢复。与任何非 URLTest 自动组（fallback、roundrobin 等）共享的节点永不暂停：每轮都会无条件探测，延迟持续新鲜，可供比较与切换；只有仅属于 URLTest 组的节点和被 Selector 持有的节点才可能暂停。另外，全量延迟扫描每 `global.latency_check_interval`（默认 300s）运行一次，对全部已注册节点做 TCP 探测且无视暂停，因此即使仅属于 URLTest 组的节点每轮扫描也至少获得一次新鲜延迟记录；首次扫描在启动时运行，因此重启后立即获得记录，无需等满一个周期；退避仍对扫描生效，且扫描从不探测 UDP。扫描还会刷新带前置的组的组观测；无前置的组不需要，因为其显示回退到扫描已刷新的节点全局观测（参见[有界探测](../reference/api.md#有界探测)）。
 
 ## 嵌套组与成员身份
 
 `Group.groups` 指定子组。每个子组只贡献一个候选：该子组策略针对当前网络和地址族选出的叶节点。父组将其作为一个成员排名或固定，不把所有后代合并进父策略。
 
-解析受 `MAX_GROUP_DEPTH = 8` 和每次遍历的 visited set 限制。构造阶段还会对组边执行 DFS，切断每条形成环的边并打印告警，防止异常组图阻塞选择或内省。
+解析受 `MAX_GROUP_DEPTH = 8` 和每次遍历的 visited set 限制。构造阶段还会对组边执行 DFS，切断每条形成环的边并打印告警，防止异常组图阻塞选择或内省。组的空闲探测表只记录各组的直接节点成员与直接节点 `final` 边，使嵌套子组仅在实际遍历到时才被激活。
 
 成员边与显式 `final` 边使用同一个有界递归解析器。子组策略没有合格选择时，
 只沿自己的配置 final 继续；父组仍把该子组视为已选成员。Final 链保留选择链和
@@ -224,11 +224,11 @@ Selector 在候选展开和健康过滤前绑定具体节点或子组成员；�
 
 Go dae 的 TCP=1 会使短暂的探测丢包在 URLTest 选择前将当前节点从候选集中移除，绕过 tolerance 滞后机制。
 
-死亡状态通常需要连续两次探测成功才能恢复。相关链路、地址或路由变化后，`notify_network_change` 会清除旧冷却、预置死亡状态并触发探测，使一次新的成功即可验证恢复。新注册节点有 60 秒宽限期；其间非强制失败会写入记录，但不计入死亡。探测历史为每个节点、域和地址族保留 100 条。
+死亡状态通常需要连续两次探测成功才能恢复。相关链路、地址或路由变化后，`notify_network_change` 会清除旧冷却、预置死亡状态并触发探测，使一次新的成功即可验证恢复。一次成功的手动原生探测与周期探测成功一样计入这两次恢复；参见[有界探测](../reference/api.md#有界探测)。新注册节点有 60 秒宽限期；其间非强制失败会写入记录，但不计入死亡。探测历史为每个节点、域和地址族保留 100 条。
 
 | 探测路径 | 行为 |
 | --- | --- |
-| TCP | 通过节点向 `tcp_check_url` 发送已配置 HTTP 方法；不适用 HTTP 探测时执行裸 TCP 连接。`ProxyHttpProber` 将 HTTP 执行交给 outbound 共享测量路径；只有 `NodeRuntime::is_warm_or_stateless_for(WarmRequirement::Session)` 才复用 runtime，否则探测后关闭 guarded cold runtime。只有成功 warm-path RTT 进入匹配 TCP 地址族状态；setup 与目标交换 failure 更新 liveness/cooldown，但不贡献 latency 或 ranking strike。 |
+| TCP | 通过节点向 `tcp_check_url` 发送已配置 HTTP 方法；不适用 HTTP 探测时执行裸 TCP 连接。`ProxyHttpProber` 将 HTTP 执行交给 outbound 共享测量路径；只有 `NodeRuntime::is_warm_or_stateless_for(WarmRequirement::Session)` 才复用 runtime，否则探测后关闭 guarded cold runtime。只有成功 warm-path RTT 进入匹配 TCP 地址族状态；setup 与目标交换 failure 更新 liveness/cooldown，但不贡献 latency 或 ranking strike。HTTP 探测在节点配置了自身 `dialer-proxy` 前置时经该前置进行，因此只能经前置到达的节点按真实流量的路径被测量；前置不可用时该节点记为不可用。裸 TCP 连接从不走前置。 |
 | UDP 健康 | 通过节点 packet path 向第一个 `udp_check_dns` 目标发送最小 DNS query。它独立检查 `NodeRuntime::is_warm_or_stateless_for(WarmRequirement::Udp)`；该 requirement 未预热时，探测后关闭 guarded cold runtime。成功记录 RTT，并把 `DnsUdp` 与 `DataUdp` 标为存活；失败分别给两个 UDP domain 增加一次 probe failure，除非同周期独立 Score QUIC handshake 成功，此时只让 `DnsUdp` 失败而保持 `DataUdp` 存活。它绝不修改 TCP state。 |
 | Score QUIC 质量 | 每次周期性 UDP 探测都通过每个 Score 叶节点独立执行 ALPN 为 `h3` 的真实 TLS-in-QUIC 握手，目标为第一个配置的 `global.tcp_check_url`，且必须是有效的 HTTPS URL。测得时长提供独立 `DataUdp` 探测质量，不增加业务成功或虚构吞吐；DNS 探测失败而握手成功时仍可恢复 `DataUdp` 活性。缺少 URL 或 URL 不是 HTTPS 时禁用此探测；非 Score 叶节点既不创建此握手，也不创建 Score cell。 |
 | 按组 URL | 用与全局 TCP 探测相同的临时暖路径计时，探测动态解析出的 `(member tag, current leaf)` 对。状态为 TCP-only，连续三次失败即死亡，并使用相同冷却与连续两次成功恢复。重载时 `sync_group_check_urls` 替换有效的组/URL 注册表。 |

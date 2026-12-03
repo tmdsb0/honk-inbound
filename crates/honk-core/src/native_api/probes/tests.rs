@@ -164,6 +164,63 @@ async fn raw_probe_keeps_family_and_typed_health_out_of_http_ranking() {
 }
 
 #[tokio::test]
+async fn manual_node_probe_records_latency_into_node_list_and_collections() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = node(listener.local_addr().unwrap());
+    let id = node.id;
+    let mut config = Config::default();
+    config.nodes.push(node);
+    let state = state(config).await;
+    let peer = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.unwrap();
+    });
+    let input = request(
+        json!({"type":"node","node_id":id.to_string()}),
+        "tcp_connect",
+        json!(["tcp"]),
+        "ipv4",
+    );
+    let plan = capture(&state, serde_json::from_value(input).unwrap())
+        .await
+        .unwrap();
+    let mut plan = prepare(plan).await.unwrap();
+    let (_stop, receiver) = watch::channel(false);
+    execute(
+        &state,
+        &mut plan,
+        Instant::now() + Duration::from_secs(2),
+        receiver,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.result.results.len(), 1);
+    let row = &plan.result.results[0];
+    assert!(row.health_updated);
+    assert_eq!(row.state, "healthy");
+    assert!(row.latency_ms.is_some());
+    assert!(
+        state
+            .alive_set
+            .health_samples(id)
+            .iter()
+            .any(
+                |(sample, _)| sample.measurement == HealthMeasurement::TcpConnect
+                    && sample.ip_version == IpVersion::V4
+                    && sample.latency.is_some()
+            ),
+        "a manual node probe must land in the catalog-visible node list"
+    );
+    assert!(
+        state
+            .alive_set
+            .get_moving_average(id, ProbeDomain::Tcp, IpVersion::V4)
+            .is_some(),
+        "a manual node probe must land in the latency collections"
+    );
+    peer.await.unwrap();
+}
+
+#[tokio::test]
 async fn configured_nondefault_http_port_survives_request_drop_and_replay() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -457,6 +514,11 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                 expected["latency_ms"] = actual["latency_ms"].clone();
             }
             assert_eq!(group["runtime"]["health"], json!(expected));
+            // A front-free group probe also records the leaf in the member's
+            // global observations, so a check_url-less subgroup falls back to
+            // that sample for its member instead of showing nothing. The
+            // subgroup's own group observations stay empty: the probe was
+            // recorded against root, not against the subgroup.
             for name in ["left", "right"] {
                 let unrelated = body(
                     super::super::catalog::group(&state, &identity.groups[name], &uri, &id)
@@ -464,7 +526,19 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                         .unwrap(),
                 )
                 .await;
-                assert_eq!(unrelated["runtime"]["health"], json!([]));
+                let health = unrelated["runtime"]["health"].as_array().unwrap();
+                assert_eq!(health.len(), 1);
+                assert_eq!(health[0]["member_id"], leaf.to_string());
+                assert_eq!(health[0]["measurement"], "http_headers");
+                assert_eq!(health[0]["state"], "healthy");
+                assert!(health[0]["moving_avg_ms"].is_number());
+                assert!(health[0]["avg10_ms"].is_number());
+                assert!(
+                    state
+                        .alive_set
+                        .group_health_observations(Uuid::parse_str(&identity.groups[name]).unwrap())
+                        .is_empty()
+                );
             }
             let nodes = body(
                 super::super::catalog::nodes(&state, &"/api/v1/nodes".parse().unwrap(), &id)
@@ -472,16 +546,256 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                     .unwrap(),
             )
             .await;
-            assert!(
-                nodes["nodes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|node| node["health"] == json!([]))
-            );
+            // The same global write is what the node list shows: the probed
+            // leaf carries its sample, every other node stays empty.
+            for node in nodes["nodes"].as_array().unwrap() {
+                if node["id"] == leaf.to_string() {
+                    let health = node["health"].as_array().unwrap();
+                    assert_eq!(health.len(), 1);
+                    assert_eq!(health[0]["measurement"], "http_headers");
+                    assert_eq!(health[0]["state"], "healthy");
+                } else {
+                    assert_eq!(node["health"], json!([]));
+                }
+            }
         }
         peer.await.unwrap();
     }
+}
+
+/// Minimal loopback VLESS server: reads one request header, answers the
+/// 2-byte response prefix, then relays to the requested target.
+async fn serve_vless(stream: &mut tokio::net::TcpStream) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut version = [0u8; 1];
+    stream.read_exact(&mut version).await?;
+    anyhow::ensure!(version[0] == 0, "unexpected VLESS version");
+    let mut uuid = [0u8; 16];
+    stream.read_exact(&mut uuid).await?;
+    let mut addon_len = [0u8; 1];
+    stream.read_exact(&mut addon_len).await?;
+    let mut addon = vec![0u8; addon_len[0] as usize];
+    stream.read_exact(&mut addon).await?;
+    let mut command = [0u8; 1];
+    stream.read_exact(&mut command).await?;
+    anyhow::ensure!(command[0] == 1, "only the TCP command is supported");
+    let mut port = [0u8; 2];
+    stream.read_exact(&mut port).await?;
+    let mut atyp = [0u8; 1];
+    stream.read_exact(&mut atyp).await?;
+    let target = match atyp[0] {
+        1 => {
+            let mut octets = [0u8; 4];
+            stream.read_exact(&mut octets).await?;
+            SocketAddr::new(IpAddr::V4(octets.into()), u16::from_be_bytes(port))
+        }
+        other => anyhow::bail!("unsupported VLESS address type {other}"),
+    };
+    stream.write_all(&[0, 0]).await?;
+    let mut upstream = tokio::net::TcpStream::connect(target).await?;
+    tokio::io::copy_bidirectional(stream, &mut upstream).await?;
+    Ok(())
+}
+
+async fn spawn_vless_server() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = serve_vless(&mut stream).await;
+            });
+        }
+    });
+    address
+}
+
+/// Minimal loopback SOCKS5 CONNECT relay that records every target it is
+/// asked to reach.
+async fn spawn_socks5_front() -> (SocketAddr, Arc<std::sync::Mutex<Vec<SocketAddr>>>) {
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let sink = Arc::clone(&requested);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let sink = Arc::clone(&sink);
+            tokio::spawn(async move {
+                let _ = serve_socks5(&mut stream, &sink).await;
+            });
+        }
+    });
+    (address, requested)
+}
+
+async fn serve_socks5(
+    stream: &mut tokio::net::TcpStream,
+    sink: &std::sync::Mutex<Vec<SocketAddr>>,
+) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut greeting = [0_u8; 2];
+    stream.read_exact(&mut greeting).await?;
+    let mut methods = vec![0_u8; greeting[1] as usize];
+    stream.read_exact(&mut methods).await?;
+    stream.write_all(&[0x05, 0x00]).await?;
+
+    let mut head = [0_u8; 4];
+    stream.read_exact(&mut head).await?;
+    anyhow::ensure!(head[1] == 0x01, "only CONNECT is supported");
+    let target = read_socks5_address(stream, head[3]).await?;
+    sink.lock().unwrap().push(target);
+    stream
+        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await?;
+    let mut upstream = tokio::net::TcpStream::connect(target).await?;
+    tokio::io::copy_bidirectional(stream, &mut upstream).await?;
+    Ok(())
+}
+
+async fn read_socks5_address(
+    stream: &mut tokio::net::TcpStream,
+    address_type: u8,
+) -> anyhow::Result<SocketAddr> {
+    use tokio::io::AsyncReadExt;
+    match address_type {
+        0x01 => {
+            let mut rest = [0_u8; 6];
+            stream.read_exact(&mut rest).await?;
+            Ok(SocketAddr::new(
+                IpAddr::V4([rest[0], rest[1], rest[2], rest[3]].into()),
+                u16::from_be_bytes([rest[4], rest[5]]),
+            ))
+        }
+        0x03 => {
+            let mut length = [0_u8; 1];
+            stream.read_exact(&mut length).await?;
+            let mut host = vec![0_u8; length[0] as usize];
+            stream.read_exact(&mut host).await?;
+            let mut port = [0_u8; 2];
+            stream.read_exact(&mut port).await?;
+            let address = tokio::net::lookup_host((
+                String::from_utf8_lossy(&host).as_ref(),
+                u16::from_be_bytes(port),
+            ))
+            .await?
+            .next();
+            address.ok_or_else(|| anyhow::anyhow!("domain resolved to nothing"))
+        }
+        other => anyhow::bail!("unknown SOCKS5 address type {other}"),
+    }
+}
+
+#[tokio::test]
+async fn front_group_refresh_writes_group_observations_only_for_front_groups() {
+    // The member must be a protocol that can ride a group front
+    // (`dial_runtime_detoured`): plain VLESS through a SOCKS5 front.
+    let vless_addr = spawn_vless_server().await;
+    let (front_addr, front_targets) = spawn_socks5_front().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/check");
+
+    let mut front = node(front_addr);
+    front.name = "front".into();
+    front.id = front.derive_id();
+    let mut member = Node::from_share_link(&format!(
+        "vless://b5bc10a6-5c72-4fd0-9f62-15c2b9f8a7d3@{vless_addr}?security=none&type=tcp#member"
+    ))
+    .unwrap();
+    member.name = "member".into();
+    member.id = member.derive_id();
+
+    let mut config = Config::default();
+    config.global.tcp_check_url = vec![url];
+    config.nodes.push(front);
+    config.nodes.push(member.clone());
+    config.groups.push(
+        serde_json::from_value(json!({"name":"fronted","nodes":[member.id],"detour":"front"}))
+            .unwrap(),
+    );
+    config
+        .groups
+        .push(serde_json::from_value(json!({"name":"plain","nodes":[member.id]})).unwrap());
+    let state = state(config).await;
+    let identity = state.observation.core.catalog.snapshot();
+    let (_stop, receiver) = watch::channel(false);
+    // Keep serving HTTP probes while the sweep runs: the fronted group is
+    // probed once, and a predicate regression would probe the front-free
+    // group too, so the server must stay alive for both. Count each
+    // connection right after `accept` (before reading headers), so even a
+    // probe that never completes its HTTP exchange is counted.
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let served_for_server = served.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            served_for_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            receive_headers(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    run_front_group_refresh(&state, receiver).await;
+    server.abort();
+    assert_eq!(
+        served.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the fronted group must be probed"
+    );
+
+    // T11: the front group's group observations were refreshed by the sweep,
+    // and the probe rode the front to reach the member's server.
+    let fronted = Uuid::parse_str(&identity.groups["fronted"]).unwrap();
+    let retained = state.alive_set.group_health_observations(fronted);
+    assert_eq!(retained.len(), 1);
+    assert!(retained[0].observation.latency.is_some());
+    assert_eq!(retained[0].observation.warmth, HealthWarmth::Warm);
+    assert_eq!(retained[0].member_id, member.id);
+    assert_eq!(*front_targets.lock().unwrap(), vec![vless_addr]);
+    // Catalog-visible: the panel reads group health from this projection,
+    // which merges the retained group observations above.
+    let id = RequestId("group-refresh".into());
+    let uri = "/api/v1/groups/fronted".parse().unwrap();
+    let fronted_group = body(
+        super::super::catalog::group(&state, &identity.groups["fronted"], &uri, &id)
+            .await
+            .unwrap(),
+    )
+    .await;
+    let health = fronted_group["runtime"]["health"]
+        .as_array()
+        .expect("catalog group health is an array");
+    assert_eq!(health.len(), 1);
+    assert_eq!(health[0]["state"], "healthy");
+    assert_eq!(health[0]["measurement"], "http_headers");
+    assert_eq!(health[0]["warmth"], "warm");
+    assert!(health[0]["latency_ms"].is_number());
+    assert_eq!(health[0]["member_id"], member.id.to_string());
+    // The group probe must not leak into the node collections.
+    assert!(
+        state
+            .alive_set
+            .get_moving_average(member.id, ProbeDomain::Tcp, IpVersion::V4)
+            .is_none(),
+        "group observations must not feed node latency"
+    );
+
+    // T12: the front-free group ran no group probe, so it keeps no group
+    // observations and the panel falls back to the global ones.
+    let plain = Uuid::parse_str(&identity.groups["plain"]).unwrap();
+    assert!(state.alive_set.group_health_observations(plain).is_empty());
+    let uri = "/api/v1/groups/plain".parse().unwrap();
+    let plain_group = body(
+        super::super::catalog::group(&state, &identity.groups["plain"], &uri, &id)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(plain_group["runtime"]["health"], json!([]));
 }
 
 #[tokio::test]

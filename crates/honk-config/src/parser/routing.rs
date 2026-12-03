@@ -102,6 +102,37 @@ impl<'p, 'd, 'a> Expression<'p, 'd, 'a> {
         })
     }
 
+    /// Like [`Self::split`], but a delimiter inside a regex quantifier,
+    /// group or character class does not split. For argument lists that
+    /// carry `regex:` values.
+    pub(super) fn split_pattern_args<'s>(
+        self,
+        delimiter: &'s str,
+    ) -> impl Iterator<Item = Self> + 's
+    where
+        'p: 's,
+        'd: 's,
+    {
+        let mut delimiters = self
+            .parts()
+            .flat_map(move |part| part.delimiter_positions_pattern(delimiter));
+        let mut start = self.span.start;
+        let mut done = false;
+        std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            if let Some(end) = delimiters.next() {
+                let part = self.sub(start, end).trim();
+                start = end + delimiter.len();
+                Some(part)
+            } else {
+                done = true;
+                Some(self.sub(start, self.span.end).trim())
+            }
+        })
+    }
+
     pub(super) fn parentheses(self) -> impl Iterator<Item = (usize, u8)> + 'p
     where
         'd: 'p,
@@ -205,8 +236,10 @@ pub(super) fn parse_section_indexed(
         }
         ordinal += 1;
         let statement = Expression::new(&lines[start..=end]).trim();
+        // The lexer keeps U+000B as a word but `trim` drops it, so the statement can be empty.
+        let anchor = statement.parts().next().unwrap_or(lines[start]);
         start = end + 1;
-        diagnostics.entry_text(statement.parts().next().unwrap(), ordinal);
+        diagnostics.entry_text(anchor, ordinal);
         if let Some(prefix) = ["fallback:", "default:"]
             .into_iter()
             .find(|prefix| statement.starts_with(prefix))
@@ -233,7 +266,7 @@ pub(super) fn parse_section_indexed(
                     location(Some(config.rules.len()), statement);
                     config.rules.push(rule);
                 }
-                Ok(None) => statement.parts().next().unwrap().notice(
+                Ok(None) => anchor.notice(
                     diagnostics,
                     Severity::Warning,
                     "unknown-statement",
@@ -483,7 +516,7 @@ fn parse_call<'p, 'd, 'a>(
     }
     Ok(Some(
         call.sub(call.span.start + 1, position)
-            .split(",")
+            .split_pattern_args(",")
             .map(Expression::unquote)
             .filter(|value| !value.is_empty())
             .collect(),

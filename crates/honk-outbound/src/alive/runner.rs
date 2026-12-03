@@ -14,6 +14,14 @@ pub(super) struct HealthControl {
     failed: bool,
 }
 
+/// Spawn/completion counts shared between a cycle body and its deadline
+/// wrapper, so a truncated cycle can still report how far it got.
+#[derive(Default)]
+struct CycleProgress {
+    spawned: std::sync::atomic::AtomicUsize,
+    completed: std::sync::atomic::AtomicUsize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum HealthCheckError {
     #[error("health checks are stopped")]
@@ -163,7 +171,6 @@ impl AliveDialerSet {
     fn finish_health_probe(&self) {
         let mut control = self.health_control.lock();
         control.active -= 1;
-        control.failed |= std::thread::panicking();
         self.health_changed.notify_waiters();
     }
 
@@ -183,8 +190,8 @@ impl AliveDialerSet {
         {
             let mut tasks = self.external_probes.lock();
             while let Some(result) = tasks.try_join_next() {
-                if result.is_err() {
-                    cancel.report_cleanup_failure();
+                if let Err(error) = result {
+                    Self::log_probe_task_panic(&error);
                 }
             }
             if tasks.len() >= 10 {
@@ -263,8 +270,8 @@ impl AliveDialerSet {
                             tasks.poll_join_next(cx)
                         }
                     }) => {
-                        if matches!(result, Some(Err(_))) {
-                            self.health_worker_failed();
+                        if let Some(Err(error)) = result {
+                            Self::log_probe_task_panic(&error);
                         }
                     }
                 }
@@ -281,26 +288,77 @@ impl AliveDialerSet {
         }
     }
 
+    /// A single probe task dying is not the health loop dying: log a panic
+    /// and keep draining. Cancellation (a dropped or aborted `JoinSet`)
+    /// stays silent. The loop's own death is still terminal and stays with
+    /// `HealthLoopGuard`.
+    fn log_probe_task_panic(error: &tokio::task::JoinError) {
+        if error.is_panic() {
+            tracing::error!(%error, "probe task panicked; continuing without it");
+        }
+    }
+
+    /// Log a cycle cut short by its total deadline, with how far it got.
+    /// The unfinished nodes keep their previous observations and are due
+    /// again next cycle; nothing here is a failure verdict.
+    fn log_cycle_truncated(cycle: &str, progress: &CycleProgress, cycle_deadline: Duration) {
+        let completed = progress
+            .completed
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let spawned = progress.spawned.load(std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(
+            "{cycle} cycle exceeded the total deadline ({cycle_deadline:?}); kept {completed} of {spawned} probe results, the rest stay on their previous observations"
+        );
+    }
+
+    #[cfg(feature = "owned-tasks")]
     fn health_worker_failed(&self) {
         self.health_control.lock().failed = true;
         self.health_mode.send_replace(HealthMode::Stopped);
         self.health_changed.notify_waiters();
     }
-    pub async fn run_health_check_cycle(self: &Arc<Self>, timeout: Duration) {
-        self.run_health_check_cycle_concurrent(timeout, 1).await;
+    pub async fn run_health_check_cycle(
+        self: &Arc<Self>,
+        timeout: Duration,
+        cycle_deadline: Duration,
+    ) {
+        self.run_health_check_cycle_concurrent(timeout, 1, cycle_deadline)
+            .await;
     }
 
     /// Probe only dead protocol families whose exponential backoff elapsed.
     /// This runs between full configured health cycles so a long check
     /// interval cannot turn a transient uplink outage into a long lockout.
-    pub(super) async fn run_recovery_check_cycle_concurrent(
+    /// Suspended nodes only recover when an owning idle automatic group has
+    /// no alive recovery leaf left on `(Tcp, V4)` or `(DataUdp, V4)`.
+    pub(crate) async fn run_recovery_check_cycle_concurrent(
         self: &Arc<Self>,
         timeout: Duration,
         concurrency: usize,
+        cycle_deadline: Duration,
     ) {
-        let Ok(_permit) = self.acquire_health_probe() else {
+        let progress = CycleProgress::default();
+        let truncated = tokio::time::timeout(
+            cycle_deadline,
+            self.run_recovery_check_cycle_inner(timeout, concurrency, &progress),
+        )
+        .await
+        .is_err();
+        if truncated {
+            Self::log_cycle_truncated("recovery", &progress, cycle_deadline);
+        }
+    }
+
+    async fn run_recovery_check_cycle_inner(
+        self: &Arc<Self>,
+        timeout: Duration,
+        concurrency: usize,
+        progress: &CycleProgress,
+    ) {
+        let Ok(permit) = self.acquire_health_probe() else {
             return;
         };
+        let cancel = permit.cancellation();
         let nodes: Vec<_> = self
             .registered
             .read()
@@ -311,24 +369,43 @@ impl AliveDialerSet {
         let mut join_set = tokio::task::JoinSet::new();
 
         for (id, registration) in nodes {
-            if self.is_probe_suspended(id) {
+            if !self.is_node_grouped(&id) {
                 continue;
             }
-            let tcp_due = [IpVersion::V4, IpVersion::V6].into_iter().any(|ipver| {
-                !self.is_alive_for(id, ProbeDomain::Tcp, ipver)
-                    && self.should_probe(id, ProbeDomain::Tcp, ipver)
-            });
-            let udp_due = [ProbeDomain::DataUdp, ProbeDomain::DnsUdp]
-                .into_iter()
-                .any(|domain| {
-                    [IpVersion::V4, IpVersion::V6].into_iter().any(|ipver| {
-                        !self.is_alive_for(id, domain, ipver)
-                            && self.should_probe(id, domain, ipver)
+            // Suspended nodes only recover when an owning idle automatic group
+            // has no alive recovery leaf left on `(Tcp, V4)` or `(DataUdp, V4)`
+            // (TC ignores DnsUdp and allows V6→V4 fallback, never V4→V6).
+            let suspended = self.is_probe_suspended(id);
+            let tcp_due = if suspended {
+                self.needs_idle_recovery(id, ProbeDomain::Tcp)
+                    && !self.is_alive_for(id, ProbeDomain::Tcp, IpVersion::V4)
+                    && self.should_probe(id, ProbeDomain::Tcp, IpVersion::V4)
+            } else {
+                [IpVersion::V4, IpVersion::V6].into_iter().any(|ipver| {
+                    !self.is_alive_for(id, ProbeDomain::Tcp, ipver)
+                        && self.should_probe(id, ProbeDomain::Tcp, ipver)
+                })
+            };
+            let udp_due = if suspended {
+                self.needs_idle_recovery(id, ProbeDomain::DataUdp)
+                    && !self.is_alive_for(id, ProbeDomain::DataUdp, IpVersion::V4)
+                    && self.should_probe(id, ProbeDomain::DataUdp, IpVersion::V4)
+            } else {
+                [ProbeDomain::DataUdp, ProbeDomain::DnsUdp]
+                    .into_iter()
+                    .any(|domain| {
+                        [IpVersion::V4, IpVersion::V6].into_iter().any(|ipver| {
+                            !self.is_alive_for(id, domain, ipver)
+                                && self.should_probe(id, domain, ipver)
+                        })
                     })
-                });
+            };
             if !tcp_due && !udp_due {
                 continue;
             }
+            progress
+                .spawned
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let this = self.clone();
             let permit = semaphore.clone();
             join_set.spawn(async move {
@@ -344,8 +421,285 @@ impl AliveDialerSet {
         }
 
         while let Some(result) = join_set.join_next().await {
-            if result.is_err() {
-                self.health_worker_failed();
+            if let Err(error) = result {
+                Self::log_probe_task_panic(&error);
+            } else {
+                progress
+                    .completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if !cancel.is_cancelled() {
+            self.run_custom_url_recovery_cycle(timeout, concurrency, &cancel, progress)
+                .await;
+        }
+    }
+
+    /// Full latency sweep: probe every registered node on TCP, ignoring
+    /// idle suspension, so nodes that only belong to URLTest groups still
+    /// gain a fresh latency record. Backoff still gates (`should_probe`),
+    /// so a shorter-than-default sweep interval cannot hammer dead nodes;
+    /// UDP is not swept (TCP latency is what selection ranks on).
+    pub async fn run_full_latency_sweep_concurrent(
+        self: &Arc<Self>,
+        timeout: Duration,
+        concurrency: usize,
+        cycle_deadline: Duration,
+    ) {
+        let progress = CycleProgress::default();
+        let truncated = tokio::time::timeout(
+            cycle_deadline,
+            self.run_full_latency_sweep_inner(timeout, concurrency, &progress),
+        )
+        .await
+        .is_err();
+        if truncated {
+            Self::log_cycle_truncated("latency sweep", &progress, cycle_deadline);
+        }
+    }
+
+    async fn run_full_latency_sweep_inner(
+        self: &Arc<Self>,
+        timeout: Duration,
+        concurrency: usize,
+        progress: &CycleProgress,
+    ) {
+        // Held for the whole sweep so probe accounting outlives the cycle.
+        let Ok(_permit) = self.acquire_health_probe() else {
+            return;
+        };
+        let nodes: Vec<_> = self
+            .registered
+            .read()
+            .iter()
+            .map(|(id, node)| (*id, Arc::clone(node)))
+            .collect();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for (id, _registration) in nodes {
+            // Suspension is ignored here by design; only backoff gates.
+            let tcp_due = [IpVersion::V4, IpVersion::V6]
+                .into_iter()
+                .any(|ipver| self.should_probe(id, ProbeDomain::Tcp, ipver));
+            if !tcp_due {
+                continue;
+            }
+            progress
+                .spawned
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let this = self.clone();
+            let permit = semaphore.clone();
+            join_set.spawn(async move {
+                let _permit = permit.acquire().await;
+                this.probe_node(id, timeout).await;
+            });
+        }
+
+        while let Some(result) = join_set.join_next().await {
+            if let Err(error) = result {
+                Self::log_probe_task_panic(&error);
+            } else {
+                progress
+                    .completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    async fn run_custom_url_recovery_cycle(
+        self: &Arc<Self>,
+        timeout: Duration,
+        concurrency: usize,
+        cancel: &ProbeCancellation,
+        progress: &CycleProgress,
+    ) {
+        let group_urls = self.group_check_urls();
+        if group_urls.is_empty() || cancel.is_cancelled() {
+            return;
+        }
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+        let mut join_set = tokio::task::JoinSet::new();
+        let native_epoch = self.health_epoch();
+        for (group, url) in group_urls {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let members = self.url_members_for(&group);
+            if members.is_empty()
+                || members
+                    .iter()
+                    .all(|member| self.is_alive_for_url(&member.tag, &url))
+            {
+                continue;
+            }
+            let idle = self.is_group_idle(&group);
+            let all_dead = !members
+                .iter()
+                .any(|member| self.is_alive_for_url(&member.tag, &url));
+            let pinned = (idle && !all_dead).then(|| self.pinned_url_members_for(&group));
+            if pinned.as_ref().is_some_and(HashSet::is_empty) {
+                continue;
+            }
+            for member in members {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if self.is_alive_for_url(&member.tag, &url)
+                    || !self.should_probe_url(&member.tag, &url)
+                {
+                    continue;
+                }
+                if pinned
+                    .as_ref()
+                    .is_some_and(|pins| !pins.contains(&member.tag))
+                {
+                    continue;
+                }
+                progress
+                    .spawned
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let this = Arc::clone(self);
+                let url = url.clone();
+                let permit = Arc::clone(&semaphore);
+                let native = self.url_probe_context(&group, &member, native_epoch);
+                join_set.spawn(async move {
+                    let _p = permit.acquire().await;
+                    this.probe_node_with_url(&member.tag, member.leaf, &url, timeout, native)
+                        .await;
+                });
+            }
+        }
+        while let Some(result) = join_set.join_next().await {
+            if let Err(error) = result {
+                Self::log_probe_task_panic(&error);
+            } else {
+                progress
+                    .completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    async fn probe_triggered_custom_urls(
+        &self,
+        node_id: Uuid,
+        timeout: Duration,
+        cancel: &ProbeCancellation,
+    ) {
+        let group_urls = self.group_check_urls();
+        if group_urls.is_empty() || cancel.is_cancelled() {
+            return;
+        }
+        let native_epoch = self.health_epoch();
+        let now = Instant::now();
+        for (group, url) in group_urls {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let members = self.url_members_for(&group);
+            if !members.iter().any(|member| member.leaf == node_id) {
+                continue;
+            }
+            let idle = self.is_group_idle(&group);
+            let all_dead = !members
+                .iter()
+                .any(|member| self.is_alive_for_url(&member.tag, &url));
+            let pinned = (idle && !all_dead).then(|| self.pinned_url_members_for(&group));
+            if pinned.as_ref().is_some_and(HashSet::is_empty) {
+                continue;
+            }
+            for member in members {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if member.leaf != node_id {
+                    continue;
+                }
+                if pinned
+                    .as_ref()
+                    .is_some_and(|pins| !pins.contains(&member.tag))
+                {
+                    continue;
+                }
+                if let Some(state) = self
+                    .url_states
+                    .write()
+                    .get_mut(&(member.tag.clone(), url.clone()))
+                {
+                    state.cooldown_until = now;
+                }
+                self.probe_node_with_url(
+                    &member.tag,
+                    member.leaf,
+                    &url,
+                    timeout,
+                    self.url_probe_context(&group, &member, native_epoch),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn probe_woken_custom_url_group(
+        self: &Arc<Self>,
+        group: &str,
+        timeout: Duration,
+        concurrency: usize,
+    ) {
+        let Ok(permit) = self.acquire_health_probe() else {
+            return;
+        };
+        let cancel = permit.cancellation();
+        let Some(url) = self.group_check_urls.read().get(group).cloned() else {
+            return;
+        };
+        let members = self.url_members_for(group);
+        if members.is_empty() || cancel.is_cancelled() {
+            return;
+        }
+        let idle = self.is_group_idle(group);
+        let all_dead = !members
+            .iter()
+            .any(|member| self.is_alive_for_url(&member.tag, &url));
+        let pinned = (idle && !all_dead).then(|| self.pinned_url_members_for(group));
+        if pinned.as_ref().is_some_and(HashSet::is_empty) {
+            return;
+        }
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+        let mut join_set = tokio::task::JoinSet::new();
+        let native_epoch = self.health_epoch();
+        let now = Instant::now();
+        for member in members {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if pinned
+                .as_ref()
+                .is_some_and(|pins| !pins.contains(&member.tag))
+            {
+                continue;
+            }
+            if let Some(state) = self
+                .url_states
+                .write()
+                .get_mut(&(member.tag.clone(), url.clone()))
+            {
+                state.cooldown_until = now;
+            }
+            let this = Arc::clone(self);
+            let url = url.clone();
+            let permit = Arc::clone(&semaphore);
+            let native = self.url_probe_context(group, &member, native_epoch);
+            join_set.spawn(async move {
+                let _p = permit.acquire().await;
+                this.probe_node_with_url(&member.tag, member.leaf, &url, timeout, native)
+                    .await;
+            });
+        }
+        while let Some(result) = join_set.join_next().await {
+            if let Err(error) = result {
+                Self::log_probe_task_panic(&error);
             }
         }
     }
@@ -360,6 +714,25 @@ impl AliveDialerSet {
         self: &Arc<Self>,
         timeout: Duration,
         concurrency: usize,
+        cycle_deadline: Duration,
+    ) {
+        let progress = CycleProgress::default();
+        let truncated = tokio::time::timeout(
+            cycle_deadline,
+            self.run_health_check_cycle_inner(timeout, concurrency, &progress),
+        )
+        .await
+        .is_err();
+        if truncated {
+            Self::log_cycle_truncated("health check", &progress, cycle_deadline);
+        }
+    }
+
+    async fn run_health_check_cycle_inner(
+        self: &Arc<Self>,
+        timeout: Duration,
+        concurrency: usize,
+        progress: &CycleProgress,
     ) {
         let Ok(permit) = self.acquire_health_probe() else {
             return;
@@ -384,10 +757,16 @@ impl AliveDialerSet {
         let mut join_set = tokio::task::JoinSet::new();
 
         for (id, registration) in nodes {
-            // URLTest idle suspension: skip nodes whose groups are all idle
+            // Group idle suspension: skip nodes whose groups are all idle
             // (lazy start: never-active groups start suspended).
             if self.is_probe_suspended(id) {
-                tracing::trace!("Skipping health check for '{}' (URLTest groups idle)", id);
+                tracing::trace!("Skipping health check for '{}' (groups idle)", id);
+                continue;
+            }
+            // The health check only covers nodes that carry traffic; display
+            // coverage for the rest belongs to the latency sweep.
+            if !self.is_node_grouped(&id) {
+                tracing::trace!("Skipping health check for '{}' (not in any group)", id);
                 continue;
             }
             // Stopped nodes are probed too — on their slow max_cooldown
@@ -396,6 +775,9 @@ impl AliveDialerSet {
             if !tcp_due && !self.should_probe(id, ProbeDomain::DataUdp, IpVersion::V4) {
                 continue;
             }
+            progress
+                .spawned
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let this = self.clone();
             let permit = semaphore.clone();
             join_set.spawn(async move {
@@ -413,8 +795,12 @@ impl AliveDialerSet {
         }
 
         while let Some(result) = join_set.join_next().await {
-            if result.is_err() {
-                self.health_worker_failed();
+            if let Err(error) = result {
+                Self::log_probe_task_panic(&error);
+            } else {
+                progress
+                    .completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         if cancel.is_cancelled() {
@@ -429,7 +815,9 @@ impl AliveDialerSet {
         // so nested groups rank correctly even as sub-picks change.
         let native_epoch = self.health_epoch();
         for (group, url) in self.group_check_urls() {
-            if self.is_urltest_group_idle(&group) {
+            let idle = self.is_group_idle(&group);
+            let pinned = idle.then(|| self.pinned_url_members_for(&group));
+            if pinned.as_ref().is_some_and(HashSet::is_empty) {
                 tracing::trace!(
                     "Skipping custom-URL health checks for idle group '{}'",
                     group
@@ -437,48 +825,69 @@ impl AliveDialerSet {
                 continue;
             }
             for member in self.url_members_for(&group) {
+                if pinned
+                    .as_ref()
+                    .is_some_and(|pins| !pins.contains(&member.tag))
+                {
+                    continue;
+                }
                 if !self.should_probe_url(&member.tag, &url) {
                     continue;
                 }
+                progress
+                    .spawned
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let this = self.clone();
                 let url = url.clone();
                 let permit = semaphore.clone();
+                let native = self.url_probe_context(&group, &member, native_epoch);
                 join_set.spawn(async move {
                     let _p = permit.acquire().await;
-                    this.probe_node_with_url(
-                        &member.tag,
-                        member.leaf,
-                        &url,
-                        timeout,
-                        member.native.zip(native_epoch),
-                    )
-                    .await;
+                    this.probe_node_with_url(&member.tag, member.leaf, &url, timeout, native)
+                        .await;
                 });
             }
         }
 
         while let Some(result) = join_set.join_next().await {
-            if result.is_err() {
-                self.health_worker_failed();
+            if let Err(error) = result {
+                Self::log_probe_task_panic(&error);
+            } else {
+                progress
+                    .completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
     pub fn spawn_health_check_loop(
         self: &Arc<Self>,
         interval: Duration,
+        latency_interval: Duration,
         timeout: Duration,
+        cycle_deadline: Duration,
     ) -> tokio::task::JoinHandle<()> {
-        self.spawn_health_check_loop_concurrent(interval, timeout, 10)
+        self.spawn_health_check_loop_concurrent(
+            interval,
+            latency_interval,
+            timeout,
+            10,
+            cycle_deadline,
+        )
     }
 
     /// Spawn periodic, recovery, and emergency probes through bounded worker
     /// pools. Triggered work is node-deduplicated; full periodic cycles and
-    /// dead-node recovery checks remain independently scheduled.
+    /// dead-node recovery checks remain independently scheduled. A slow
+    /// `latency_interval` ticker additionally sweeps every registered node
+    /// regardless of idle suspension, once at startup and then every interval
+    /// (see [`Self::run_full_latency_sweep_concurrent`]).
     pub fn spawn_health_check_loop_concurrent(
         self: &Arc<Self>,
         interval: Duration,
+        latency_interval: Duration,
         timeout: Duration,
         concurrency: usize,
+        cycle_deadline: Duration,
     ) -> tokio::task::JoinHandle<()> {
         let mut control = self.health_control.lock();
         assert!(!control.loop_running, "health loop already running");
@@ -509,25 +918,47 @@ impl AliveDialerSet {
                 recovery_interval,
             );
             recovery_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Full latency sweeps ignore idle suspension, so they run on
+            // their own slow cadence instead of counting full cycles.
+            // The first tick fires at startup so URLTest-only nodes gain a
+            // latency record immediately instead of waiting out a whole
+            // interval after a restart. A zero interval cannot come from
+            // config (validated positive); clamp defensively so a direct
+            // caller cannot panic the ticker.
+            let latency_interval = latency_interval.max(Duration::from_secs(1));
+            let mut latency_ticker =
+                tokio::time::interval_at(tokio::time::Instant::now(), latency_interval);
+            latency_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 if *mode.borrow_and_update() != HealthMode::Running {
                     while let Some(result) = emergency_workers.join_next().await {
-                        if result.is_err() {
-                            this.health_worker_failed();
+                        if let Err(error) = result {
+                            Self::log_probe_task_panic(&error);
                         }
                     }
                     owner.terminal = true;
                     drop(owner);
                     return;
                 }
+                while emergency_workers.len() < concurrency {
+                    let Some(group) = this.take_pending_url_group_wake() else {
+                        break;
+                    };
+                    let this = Arc::clone(&this);
+                    emergency_workers.spawn(async move {
+                        this.probe_woken_custom_url_group(&group, timeout, concurrency)
+                            .await;
+                    });
+                }
                 tokio::select! {
                     biased;
                     _ = mode.changed() => {}
                     Some(result) = emergency_workers.join_next(), if !emergency_workers.is_empty() => {
-                        if result.is_err() {
-                            this.health_worker_failed();
+                        if let Err(error) = result {
+                            Self::log_probe_task_panic(&error);
                         }
                     }
+                    _ = this.url_group_wake_notify.notified(), if emergency_workers.len() < concurrency => {}
                     node = trigger_rx.recv(), if emergency_workers.len() < concurrency => {
                         if let Some(id) = node {
                             {
@@ -543,16 +974,26 @@ impl AliveDialerSet {
                             }
                             let this = Arc::clone(&this);
                             emergency_workers.spawn(async move {
-                                this.probe_node(id, timeout).await;
+                                if let Ok(permit) = this.acquire_health_probe() {
+                                    let cancel = permit.cancellation();
+                                    this.probe_node(id, timeout).await;
+                                    if this.take_trigger_custom_urls(id) {
+                                        this.probe_triggered_custom_urls(id, timeout, &cancel)
+                                            .await;
+                                    }
+                                }
                                 this.finish_trigger_probe(id);
                             });
                         }
                     }
                     _ = ticker.tick() => {
-                        this.run_health_check_cycle_concurrent(timeout, concurrency).await;
+                        this.run_health_check_cycle_concurrent(timeout, concurrency, cycle_deadline).await;
                     }
                     _ = recovery_ticker.tick() => {
-                        this.run_recovery_check_cycle_concurrent(timeout, concurrency).await;
+                        this.run_recovery_check_cycle_concurrent(timeout, concurrency, cycle_deadline).await;
+                    }
+                    _ = latency_ticker.tick() => {
+                        this.run_full_latency_sweep_concurrent(timeout, concurrency, cycle_deadline).await;
                     }
                 }
             }

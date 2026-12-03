@@ -59,6 +59,67 @@ pub(crate) fn transport_error_context(cause: impl std::fmt::Display) -> String {
     format!("QUIC transport error: {cause}")
 }
 
+/// Per-dial detour context: which leg this dial is, and when the whole chain
+/// runs out of time. Created once at the dial entry, threaded down, never
+/// stored on a shared struct (a runtime is shared across concurrent dials;
+/// a dial's hop is not a property of the node). Public because honk-core
+/// constructs a root ctx at its dial entries.
+#[derive(Clone, Copy, Debug)]
+pub struct DetourDialCtx {
+    /// Zero-based detour leg: 0 is the rider's own leg, 1 the front's, …
+    pub hop: usize,
+    /// Absolute deadline for the whole detour dial; every leg waits at most
+    /// what is left of it.
+    pub deadline: tokio::time::Instant,
+}
+
+/// Deepest a detour may nest: four legs, the same cap upstream puts on its
+/// static chains. A cycle past this fails fast instead of burning the dial
+/// timeout one leg at a time.
+pub(crate) const MAX_DETOUR_HOPS: usize = 4;
+
+impl DetourDialCtx {
+    /// A root context for a dial that enters without one (probes, one-shot
+    /// dials): hop 0, deadline three connect timeouts out — the same horizon
+    /// the per-candidate dial timeout and the REALITY setup deadline already
+    /// use, so a leg entered this way is bounded exactly as its caller is.
+    ///
+    /// Public because the control plane (another crate) roots its dial race
+    /// here; the leg-local helpers stay crate-private.
+    pub fn root(connect_timeout: Duration) -> Self {
+        Self {
+            hop: 0,
+            deadline: tokio::time::Instant::now() + connect_timeout * 3,
+        }
+    }
+
+    /// A root context on a deadline the caller already owns: hop 0, the
+    /// caller's overall dial deadline. The control plane roots its race
+    /// here, so every leg of the race shares the one deadline the race
+    /// itself is bounded by.
+    pub fn root_at(deadline: tokio::time::Instant) -> Self {
+        Self { hop: 0, deadline }
+    }
+
+    /// The context the next leg down dials with: one hop further out, the
+    /// same deadline.
+    pub(crate) fn child(&self) -> Self {
+        Self {
+            hop: self.hop + 1,
+            deadline: self.deadline,
+        }
+    }
+
+    /// What this leg may still wait: the nominal timeout, capped at the time
+    /// left on the dial — upstream's `budget()` formula, verbatim.
+    pub(crate) fn budget(&self, connect_timeout: Duration) -> Duration {
+        connect_timeout.min(
+            self.deadline
+                .saturating_duration_since(tokio::time::Instant::now()),
+        )
+    }
+}
+
 /// Which group member carries a detour, on each network a MASQUE tunnel can be
 /// dialled on. The tunnel cache compares the whole signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,9 +195,9 @@ pub struct DetourPath {
     proxies: Arc<ProxyRegistry>,
     generation: Arc<OutboundRuntimeRegistry>,
     target: DetourTarget,
-    /// Whether the node riding this path is itself MASQUE. Only a group
-    /// reaches this field: a node target is judged when it is bound, but a
-    /// group gives no answer until the dial asks.
+    /// Whether the node riding this path is itself MASQUE. A node target is
+    /// judged when it is bound, and again at dial time for a group detour
+    /// naming a node; a group gives no answer until the dial asks.
     rider_is_masque: bool,
 }
 
@@ -153,16 +214,22 @@ impl std::fmt::Debug for DetourPath {
 
 impl DetourPath {
     /// Pin a detour to the generation whose node set named it.
+    ///
+    /// The rider comes along because the pair cannot be judged from the
+    /// target alone: a MASQUE rider must not nest tunnels through a MASQUE
+    /// front, and a node target is only judged at bind time for a node's own
+    /// detour, not for a group detour naming a node.
     pub fn new(
         proxies: Arc<ProxyRegistry>,
         generation: Arc<OutboundRuntimeRegistry>,
         node_id: uuid::Uuid,
+        rider: NodeProtocol,
     ) -> Self {
         Self {
             proxies,
             generation,
             target: DetourTarget::Node(node_id),
-            rider_is_masque: false,
+            rider_is_masque: rider == NodeProtocol::Masque,
         }
     }
 
@@ -204,6 +271,19 @@ impl DetourPath {
         }
     }
 
+    /// A human name for what this path points at, for error reports that
+    /// fail before any front is chosen: the group name, or the node's name.
+    pub(crate) fn target_description(&self) -> String {
+        match &self.target {
+            DetourTarget::Node(node_id) => self
+                .generation
+                .get(node_id)
+                .map(|runtime| runtime.node.name.clone())
+                .unwrap_or_else(|| format!("node:{node_id}")),
+            DetourTarget::Group { name, .. } => name.clone(),
+        }
+    }
+
     /// The member carrying this path on each network, read without advancing
     /// group state (round-robin cursors, URLTest caches, marks).
     ///
@@ -211,7 +291,7 @@ impl DetourPath {
     /// once and every later flow rides that same carrier. A group's current
     /// member can therefore change while the tunnel is still alive, and the
     /// cache must notice that the tunnel belongs to the old front.
-    /// `connect_udp` selects with `ProbeDomain::DataUdp` while a TCP dial uses
+    /// `resolve_udp_carrier` selects with `ProbeDomain::DataUdp` while a TCP dial uses
     /// `Tcp`, so both have to take part in that comparison.
     pub(crate) fn carrier_signature(&self) -> CarrierSignature {
         match &self.target {
@@ -233,7 +313,22 @@ impl DetourPath {
     /// through the node that came back, so one dial is one selection.
     pub(crate) fn resolve(&self, domain: ProbeDomain) -> anyhow::Result<uuid::Uuid> {
         match &self.target {
-            DetourTarget::Node(node_id) => Ok(*node_id),
+            DetourTarget::Node(node_id) => {
+                // A group detour naming a node is judged here, at dial time:
+                // the bind-time check only covers a node's own detour. A
+                // front the generation no longer holds stays pass-through;
+                // the dial fails on it later, as before.
+                if self.rider_is_masque
+                    && let Some(runtime) = self.generation.get(node_id)
+                    && runtime.node.protocol() == NodeProtocol::Masque
+                {
+                    anyhow::bail!(
+                        "detour node {:?} is MASQUE and would nest tunnels",
+                        self.target_description()
+                    );
+                }
+                Ok(*node_id)
+            }
             DetourTarget::Group { name, manager } => {
                 let node = manager
                     .select_node_for_domain(name, domain, IpVersion::V4)
@@ -254,6 +349,64 @@ impl DetourPath {
         }
     }
 
+    /// The front that carries this UDP dial, screened before dialing.
+    ///
+    /// A group front is picked from the group's ordered DataUdp plan: the
+    /// first member passing the composed UDP screen (front capability,
+    /// liveness, and target port policy). A front that cannot hand the rider
+    /// a working UDP transport is skipped for the next member; when none
+    /// passes, the dial fails here instead of burning the dial timeout on a
+    /// front that was never going to answer.
+    ///
+    /// One dial resolves once: the plan is taken a single time, so one dial
+    /// is one selection even when several members are screened.
+    pub(crate) fn resolve_udp_carrier(&self, target: SocketAddr) -> anyhow::Result<uuid::Uuid> {
+        match &self.target {
+            DetourTarget::Node(node_id) => {
+                // No GroupManager on a node-target path, so liveness is not
+                // screened here; the static capability and port policy are,
+                // and a dial failure still teaches the alive set.
+                let runtime = self.generation.get(node_id).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "detour node {node_id} is not in the captured runtime generation"
+                    )
+                })?;
+                let front = &runtime.node;
+                // The pair is judged before capability: a MASQUE rider must
+                // not nest tunnels through a MASQUE front, the same ban the
+                // group branch enforces by skipping the front.
+                if self.rider_is_masque && front.protocol() == NodeProtocol::Masque {
+                    anyhow::bail!(
+                        "detour node {:?} is MASQUE and would nest tunnels",
+                        front.name
+                    );
+                }
+                if !crate::descriptor::node_carries_udp(front)
+                    || !crate::descriptor::udp_target_allowed(front, target.port())
+                {
+                    anyhow::bail!("{}", udp_carry_context(target));
+                }
+                Ok(*node_id)
+            }
+            DetourTarget::Group { name, manager } => {
+                let plan =
+                    manager.selection_plan_for_domain(name, ProbeDomain::DataUdp, IpVersion::V4);
+                if plan.nodes.is_empty() {
+                    anyhow::bail!("detour group {name:?} has no node that can carry this dial");
+                }
+                for front in plan.nodes {
+                    if self.rider_is_masque && front.protocol() == NodeProtocol::Masque {
+                        continue;
+                    }
+                    if manager.front_carries_udp_for(front, target.port()) {
+                        return Ok(front.id);
+                    }
+                }
+                anyhow::bail!("{}", udp_carry_context(target));
+            }
+        }
+    }
+
     /// Open a stream to `target` through the detour node.
     ///
     /// A detour that cannot carry the stream fails the dial. Falling back to
@@ -263,22 +416,104 @@ impl DetourPath {
         &self,
         target: SocketAddr,
         timeout: Duration,
+        ctx: &DetourDialCtx,
     ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
-        let node_id = self.resolve(ProbeDomain::Tcp)?;
-        self.connect_via(node_id, target, timeout).await
+        let node_id = self
+            .resolve(ProbeDomain::Tcp)
+            .map_err(|error| self.wrap_setup_error(error, ctx.hop))?;
+        self.connect_via(node_id, target, timeout, ctx).await
+    }
+
+    /// Wrap a front dial failure per the leg rules: an error that already
+    /// names its hop, or a target refusal, passes through untouched; anything
+    /// else is this leg's failure, tagged with its hop and its front.
+    fn wrap_leg_error(
+        &self,
+        error: anyhow::Error,
+        hop: usize,
+        node_id: uuid::Uuid,
+    ) -> anyhow::Error {
+        if crate::proxy::failed_hop(&error).is_some() || crate::proxy::target_failure(&error) {
+            return error;
+        }
+        let node_name = self
+            .generation
+            .get(&node_id)
+            .map(|runtime| runtime.node.name.clone())
+            .unwrap_or_else(|| node_id.to_string());
+        crate::proxy::DetourHopFailure {
+            hop,
+            node: Some(node_id),
+            node_name,
+            error,
+        }
+        .into()
+    }
+
+    /// Wrap a failure that happened before any front was chosen: the leg
+    /// never started, so there is no node to blame, but the hop still says
+    /// where in the chain the setup gave up.
+    pub(crate) fn wrap_setup_error(&self, error: anyhow::Error, hop: usize) -> anyhow::Error {
+        if crate::proxy::failed_hop(&error).is_some() {
+            return error;
+        }
+        crate::proxy::DetourHopFailure {
+            hop,
+            node: None,
+            node_name: self.target_description(),
+            error,
+        }
+        .into()
     }
 
     /// Open a stream to `target` through the already-resolved front node.
+    ///
+    /// This is the one TCP leg point: `connect` and `connect_raced` both
+    /// funnel through here, so the depth cap, the shared-deadline budget and
+    /// the hop tagging each live in exactly one place. The leg dial is
+    /// wrapped in its budget as a hard timeout — the timeout parameter alone
+    /// cannot bound a front that accepts the connection and then goes silent
+    /// (a SOCKS5 handshake, for one, has fixed per-step timeouts of its own).
     pub(crate) async fn connect_via(
         &self,
         node_id: uuid::Uuid,
         target: SocketAddr,
         timeout: Duration,
+        ctx: &DetourDialCtx,
     ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
-        let stream = self
-            .proxies
-            .dial_runtime(Arc::clone(&self.generation), node_id, target, None, timeout)
-            .await?;
+        if ctx.hop >= MAX_DETOUR_HOPS {
+            anyhow::bail!(crate::proxy::DetourHopFailure {
+                hop: ctx.hop,
+                node: None,
+                node_name: self.target_description(),
+                error: anyhow::anyhow!("detour depth exceeds {MAX_DETOUR_HOPS}"),
+            });
+        }
+        let budget = ctx.budget(timeout);
+        let timed_out = || {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("detour leg dial timed out after {budget:?}"),
+            )
+        };
+        if budget.is_zero() {
+            return Err(self.wrap_leg_error(timed_out().into(), ctx.hop, node_id));
+        }
+        let child = ctx.child();
+        let dial = self.proxies.dial_runtime_ctx(
+            Arc::clone(&self.generation),
+            node_id,
+            target,
+            None,
+            budget,
+            &child,
+        );
+        let stream = match tokio::time::timeout(budget, dial).await {
+            Ok(result) => result.map_err(|error| self.wrap_leg_error(error, ctx.hop, node_id))?,
+            Err(_elapsed) => {
+                return Err(self.wrap_leg_error(timed_out().into(), ctx.hop, node_id));
+            }
+        };
         Ok(stream.stream)
     }
 
@@ -295,30 +530,24 @@ impl DetourPath {
         &self,
         endpoints: &[SocketAddr],
         timeout: Duration,
+        ctx: &DetourDialCtx,
     ) -> anyhow::Result<(Box<dyn AsyncReadWrite>, SocketAddr)> {
-        let node_id = self.resolve(ProbeDomain::Tcp)?;
+        let node_id = self
+            .resolve(ProbeDomain::Tcp)
+            .map_err(|error| self.wrap_setup_error(error, ctx.hop))?;
         crate::address_race::race_resolved_addrs(endpoints, |endpoint| {
             let this = self;
+            let ctx = *ctx;
             async move {
-                this.connect_via(node_id, endpoint, timeout)
+                this.connect_via(node_id, endpoint, timeout, &ctx)
                     .await
                     .map(|stream| (stream, endpoint))
             }
         })
         .await
-        .ok_or_else(|| anyhow::anyhow!("no resolved address to dial"))?
-    }
-
-    /// Open a framed UDP transport to `target` through the detour node.
-    pub async fn connect_udp(
-        &self,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        timeout: Duration,
-    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        let node_id = self.resolve(ProbeDomain::DataUdp)?;
-        self.connect_udp_via(node_id, target, target_domain, timeout)
-            .await
+        .ok_or_else(|| {
+            self.wrap_setup_error(anyhow::anyhow!("no resolved address to dial"), ctx.hop)
+        })?
     }
 
     /// Open a framed UDP transport to `target` through the already-resolved
@@ -330,17 +559,53 @@ impl DetourPath {
         target: SocketAddr,
         target_domain: Option<&str>,
         timeout: Duration,
+        ctx: &DetourDialCtx,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        self.proxies
-            .dial_udp_transport_runtime(
-                Arc::clone(&self.generation),
-                node_id,
-                target,
-                target_domain,
-                timeout,
+        if ctx.hop >= MAX_DETOUR_HOPS {
+            anyhow::bail!(crate::proxy::DetourHopFailure {
+                hop: ctx.hop,
+                node: None,
+                node_name: self.target_description(),
+                error: anyhow::anyhow!("detour depth exceeds {MAX_DETOUR_HOPS}"),
+            });
+        }
+        let budget = ctx.budget(timeout);
+        let timed_out = || {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("detour leg dial timed out after {budget:?}"),
             )
-            .await
+        };
+        if budget.is_zero() {
+            return Err(self.wrap_leg_error(timed_out().into(), ctx.hop, node_id));
+        }
+        let child = ctx.child();
+        let dial = self.proxies.dial_udp_transport_runtime_ctx(
+            Arc::clone(&self.generation),
+            node_id,
+            target,
+            target_domain,
+            budget,
+            &child,
+        );
+        match tokio::time::timeout(budget, dial).await {
+            Ok(result) => result.map_err(|error| self.wrap_leg_error(error, ctx.hop, node_id)),
+            Err(_elapsed) => Err(self.wrap_leg_error(timed_out().into(), ctx.hop, node_id)),
+        }
     }
+}
+
+/// Wrap a named-but-unbound detour refusal as a setup failure of this leg:
+/// the dial never started, so there is no front to blame, but the hop still
+/// says where in the chain the setup gave up.
+pub(crate) fn wrap_unbound_detour(error: anyhow::Error, node: &Node, hop: usize) -> anyhow::Error {
+    crate::proxy::DetourHopFailure {
+        hop,
+        node: None,
+        node_name: node.detour_name().unwrap_or("detour").to_string(),
+        error,
+    }
+    .into()
 }
 
 /// Open the connection to a node's own server: through its detour when the
@@ -355,23 +620,27 @@ pub(crate) async fn connect_server(
     node: &Node,
     detour: Option<&DetourPath>,
     connect_timeout: Duration,
+    ctx: &DetourDialCtx,
 ) -> anyhow::Result<crate::transport_quality::tcp::Carrier> {
-    ensure_bound(node, detour)?;
+    ensure_bound(node, detour).map_err(|error| wrap_unbound_detour(error, node, ctx.hop))?;
     let address = crate::proxy::transport::endpoint_address(node);
     let Some(path) = detour else {
         return Ok(crate::transport_quality::tcp::Carrier::Socket(
             crate::util::connect_outbound(&address, connect_timeout).await?,
         ));
     };
-    let endpoints = resolve_endpoints(&address).await?;
+    let endpoints = resolve_endpoints(&address)
+        .await
+        .map_err(|error| path.wrap_setup_error(error, ctx.hop))?;
     let (stream, _) = path
-        .connect_raced(&endpoints, connect_timeout)
+        .connect_raced(&endpoints, connect_timeout, ctx)
         .await
         .map_err(|error| {
-            anyhow::anyhow!(
+            let context = format!(
                 "node {}: detour could not reach {address}: {error}",
                 node.name
-            )
+            );
+            error.context(context)
         })?;
     Ok(crate::transport_quality::tcp::Carrier::Chained(stream))
 }
@@ -419,6 +688,7 @@ mod tests {
             Arc::new(ProxyRegistry::new()),
             Arc::clone(&generation),
             uuid::Uuid::new_v4(),
+            NodeProtocol::SS,
         );
         let mut node = node_named("back");
         node.detour = Some("front".into());
@@ -431,7 +701,12 @@ mod tests {
     fn the_path_is_pinned_to_one_node() {
         let generation = Arc::new(OutboundRuntimeRegistry::build(&[]).unwrap());
         let node_id = uuid::Uuid::new_v4();
-        let path = DetourPath::new(Arc::new(ProxyRegistry::new()), generation, node_id);
+        let path = DetourPath::new(
+            Arc::new(ProxyRegistry::new()),
+            generation,
+            node_id,
+            NodeProtocol::Trojan,
+        );
         assert!(
             format!("{path:?}").contains(&node_id.to_string()),
             "the debug form names the node it rides: {path:?}"
@@ -512,6 +787,484 @@ mod tests {
             .set_selector_choice("fronts", "front-b", crate::group::SelectorNetworks::Both)
             .unwrap();
         assert_eq!(path.carrier_signature().tcp, Some(second));
+    }
+
+    /// A VLESS front that refuses UDP to 443 is screened out for 443 but not
+    /// for 53: the port policy is part of the UDP screen, so a group detour
+    /// must try the next member instead of burning the dial timeout on a
+    /// front that was never going to answer.
+    #[test]
+    fn udp_carrier_skips_a_front_that_refuses_the_target_port() {
+        use honk_config::node::{Group, GroupPolicy, Udp443Policy, VlessMultiplex};
+
+        let mut reject = Node::from_share_link(
+            "vless://00000000-0000-0000-0000-000000000002@127.0.0.1:443#vless-reject",
+        )
+        .unwrap();
+        reject.vless_mut().unwrap().multiplex = VlessMultiplex::xray(8, 0, Udp443Policy::Reject);
+        reject.id = reject.derive_id();
+        let socks = Node::from_share_link("socks5://127.0.0.1:1080#socks").unwrap();
+        let nodes = vec![reject.clone(), socks.clone()];
+        let group = Group {
+            name: "fronts".into(),
+            policy: GroupPolicy::URLTest,
+            nodes: nodes.iter().map(|node| node.id).collect(),
+            ..Default::default()
+        };
+        let manager = Arc::new(GroupManager::new(std::slice::from_ref(&group), &nodes));
+        // A cold URLTest plan lists every eligible leaf in declaration
+        // order, so the screened-out front is provably first.
+        let plan = manager.selection_plan_for_domain("fronts", ProbeDomain::DataUdp, IpVersion::V4);
+        assert_eq!(
+            plan.nodes.iter().map(|node| node.id).collect::<Vec<_>>(),
+            vec![reject.id, socks.id]
+        );
+        let path = DetourPath::to_group(
+            Arc::new(ProxyRegistry::new()),
+            Arc::new(OutboundRuntimeRegistry::build(&[]).unwrap()),
+            "fronts",
+            Arc::clone(&manager),
+            NodeProtocol::Hysteria2,
+        );
+        assert_eq!(
+            path.resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+                .unwrap(),
+            socks.id,
+            "the 443-rejecting front is skipped for the next member"
+        );
+        assert_eq!(
+            path.resolve_udp_carrier("1.2.3.4:53".parse().unwrap())
+                .unwrap(),
+            reject.id,
+            "the same front carries UDP to a port it allows"
+        );
+    }
+
+    /// When every member is screened out the dial fails at resolution, with
+    /// the same wording a failed dial reports — only sooner. An empty group
+    /// keeps the older wording: nothing was screened, there was nothing.
+    #[test]
+    fn udp_carrier_fails_fast_when_no_member_can_carry_it() {
+        use honk_config::node::{Group, GroupPolicy, Udp443Policy, VlessMultiplex};
+
+        let mut reject = Node::from_share_link(
+            "vless://00000000-0000-0000-0000-000000000002@127.0.0.1:443#vless-reject",
+        )
+        .unwrap();
+        reject.vless_mut().unwrap().multiplex = VlessMultiplex::xray(8, 0, Udp443Policy::Reject);
+        reject.id = reject.derive_id();
+        let group = Group {
+            name: "fronts".into(),
+            policy: GroupPolicy::URLTest,
+            nodes: vec![reject.id],
+            ..Default::default()
+        };
+        let manager = Arc::new(GroupManager::new(
+            std::slice::from_ref(&group),
+            std::slice::from_ref(&reject),
+        ));
+        let path = DetourPath::to_group(
+            Arc::new(ProxyRegistry::new()),
+            Arc::new(OutboundRuntimeRegistry::build(&[]).unwrap()),
+            "fronts",
+            Arc::clone(&manager),
+            NodeProtocol::Hysteria2,
+        );
+        let error = path
+            .resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+            .expect_err("no member can carry UDP to 443")
+            .to_string();
+        assert!(
+            error.contains("detour could not carry UDP to 1.2.3.4:443"),
+            "{error}"
+        );
+
+        let empty = DetourPath::to_group(
+            Arc::new(ProxyRegistry::new()),
+            Arc::new(OutboundRuntimeRegistry::build(&[]).unwrap()),
+            "empty",
+            Arc::new(GroupManager::new(&[], &[])),
+            NodeProtocol::Hysteria2,
+        );
+        let error = empty
+            .resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+            .expect_err("an empty group carries nothing")
+            .to_string();
+        assert!(
+            error.contains("has no node that can carry this dial"),
+            "{error}"
+        );
+    }
+
+    /// A MASQUE rider must not nest tunnels: a MASQUE front is skipped for
+    /// the next member, and when it is the only member the dial fails fast.
+    #[test]
+    fn udp_carrier_skips_a_masque_front_for_a_masque_rider() {
+        use honk_config::node::{Group, GroupPolicy, MasqueConfig, OutboundConfig};
+
+        let masque = Node {
+            name: "masque-front".into(),
+            address: "127.0.0.1:443".into(),
+            host: "127.0.0.1".into(),
+            port: 443,
+            outbound: OutboundConfig::Masque(MasqueConfig {
+                network: Some("quic".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let masque = {
+            let mut node = masque;
+            node.id = node.derive_id();
+            node
+        };
+        let socks = Node::from_share_link("socks5://127.0.0.1:1080#socks").unwrap();
+        let nodes = vec![masque.clone(), socks.clone()];
+        let group = Group {
+            name: "fronts".into(),
+            policy: GroupPolicy::URLTest,
+            nodes: nodes.iter().map(|node| node.id).collect(),
+            ..Default::default()
+        };
+        let manager = Arc::new(GroupManager::new(std::slice::from_ref(&group), &nodes));
+        let path = DetourPath::to_group(
+            Arc::new(ProxyRegistry::new()),
+            Arc::new(OutboundRuntimeRegistry::build(&[]).unwrap()),
+            "fronts",
+            Arc::clone(&manager),
+            NodeProtocol::Masque,
+        );
+        assert_eq!(
+            path.resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+                .unwrap(),
+            socks.id,
+            "a MASQUE front is skipped, not nested"
+        );
+
+        let only_masque = Group {
+            name: "only-masque".into(),
+            policy: GroupPolicy::URLTest,
+            nodes: vec![masque.id],
+            ..Default::default()
+        };
+        let manager = Arc::new(GroupManager::new(
+            std::slice::from_ref(&only_masque),
+            std::slice::from_ref(&masque),
+        ));
+        let path = DetourPath::to_group(
+            Arc::new(ProxyRegistry::new()),
+            Arc::new(OutboundRuntimeRegistry::build(&[]).unwrap()),
+            "only-masque",
+            Arc::clone(&manager),
+            NodeProtocol::Masque,
+        );
+        let error = path
+            .resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+            .expect_err("a lone MASQUE front cannot carry a MASQUE rider")
+            .to_string();
+        assert!(
+            error.contains("detour could not carry UDP to 1.2.3.4:443"),
+            "{error}"
+        );
+    }
+
+    /// A node front has no next member, so the nest ban is a refusal, not a
+    /// skip: a MASQUE front for a MASQUE rider fails the UDP dial here.
+    #[test]
+    fn udp_carrier_refuses_a_masque_node_front_for_a_masque_rider() {
+        let masque = masque_node("masque-front");
+        let generation =
+            Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&masque)).unwrap());
+        let path = DetourPath::new(
+            Arc::new(ProxyRegistry::new()),
+            Arc::clone(&generation),
+            masque.id,
+            NodeProtocol::Masque,
+        );
+        let error = path
+            .resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+            .expect_err("a MASQUE node front cannot carry a MASQUE rider")
+            .to_string();
+        assert!(
+            error.contains("would nest tunnels"),
+            "the refusal names the nest ban: {error}"
+        );
+
+        let trojan_rider = DetourPath::new(
+            Arc::new(ProxyRegistry::new()),
+            Arc::clone(&generation),
+            masque.id,
+            NodeProtocol::Trojan,
+        );
+        assert_eq!(
+            trojan_rider
+                .resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+                .unwrap(),
+            masque.id,
+            "a non-MASQUE rider still uses the MASQUE front"
+        );
+
+        let socks = Node::from_share_link("socks5://127.0.0.1:1080#socks").unwrap();
+        let generation =
+            Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&socks)).unwrap());
+        let path = DetourPath::new(
+            Arc::new(ProxyRegistry::new()),
+            Arc::clone(&generation),
+            socks.id,
+            NodeProtocol::Masque,
+        );
+        assert_eq!(
+            path.resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+                .unwrap(),
+            socks.id,
+            "a MASQUE rider still uses a non-MASQUE front"
+        );
+    }
+
+    /// The TCP arm of the same ban: a MASQUE node front for a MASQUE rider
+    /// refuses at resolution, before any dial.
+    #[test]
+    fn tcp_resolve_refuses_a_masque_node_front_for_a_masque_rider() {
+        let masque = masque_node("masque-front");
+        let generation =
+            Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&masque)).unwrap());
+        let path = DetourPath::new(
+            Arc::new(ProxyRegistry::new()),
+            Arc::clone(&generation),
+            masque.id,
+            NodeProtocol::Masque,
+        );
+        let error = path
+            .resolve(ProbeDomain::Tcp)
+            .expect_err("a MASQUE node front cannot carry a MASQUE rider")
+            .to_string();
+        assert!(
+            error.contains("would nest tunnels"),
+            "the refusal names the nest ban: {error}"
+        );
+
+        let trojan_rider = DetourPath::new(
+            Arc::new(ProxyRegistry::new()),
+            Arc::clone(&generation),
+            masque.id,
+            NodeProtocol::Trojan,
+        );
+        assert_eq!(
+            trojan_rider.resolve(ProbeDomain::Tcp).unwrap(),
+            masque.id,
+            "a non-MASQUE rider still uses the MASQUE front"
+        );
+    }
+
+    /// The group-branch TCP arm, the last untested nest arm: a group whose
+    /// selected front is MASQUE refuses a MASQUE rider at resolution.
+    #[test]
+    fn tcp_resolve_refuses_a_masque_group_front_for_a_masque_rider() {
+        use honk_config::node::{Group, GroupPolicy};
+
+        let masque = masque_node("masque-front");
+        let group = Group {
+            name: "fronts".into(),
+            policy: GroupPolicy::URLTest,
+            nodes: vec![masque.id],
+            ..Default::default()
+        };
+        let manager = Arc::new(GroupManager::new(
+            std::slice::from_ref(&group),
+            std::slice::from_ref(&masque),
+        ));
+        let path = DetourPath::to_group(
+            Arc::new(ProxyRegistry::new()),
+            Arc::new(OutboundRuntimeRegistry::build(&[]).unwrap()),
+            "fronts",
+            Arc::clone(&manager),
+            NodeProtocol::Masque,
+        );
+        let error = path
+            .resolve(ProbeDomain::Tcp)
+            .expect_err("a MASQUE group front cannot carry a MASQUE rider")
+            .to_string();
+        assert!(
+            error.contains("would nest tunnels"),
+            "the refusal names the nest ban: {error}"
+        );
+    }
+
+    /// A node front has no next member: a screened-out front fails the dial
+    /// at resolution, a capable one is returned as-is.
+    #[test]
+    fn udp_carrier_screens_a_single_node_front() {
+        use honk_config::node::{Udp443Policy, VlessMultiplex};
+
+        let mut reject = Node::from_share_link(
+            "vless://00000000-0000-0000-0000-000000000002@127.0.0.1:443#vless-reject",
+        )
+        .unwrap();
+        reject.vless_mut().unwrap().multiplex = VlessMultiplex::xray(8, 0, Udp443Policy::Reject);
+        reject.id = reject.derive_id();
+        let generation =
+            Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&reject)).unwrap());
+        let path = DetourPath::new(
+            Arc::new(ProxyRegistry::new()),
+            Arc::clone(&generation),
+            reject.id,
+            NodeProtocol::VLess,
+        );
+        let error = path
+            .resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+            .expect_err("the lone front refuses UDP to 443")
+            .to_string();
+        assert!(
+            error.contains("detour could not carry UDP to 1.2.3.4:443"),
+            "{error}"
+        );
+        assert_eq!(
+            path.resolve_udp_carrier("1.2.3.4:53".parse().unwrap())
+                .unwrap(),
+            reject.id
+        );
+
+        let socks = Node::from_share_link("socks5://127.0.0.1:1080#socks").unwrap();
+        let generation =
+            Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&socks)).unwrap());
+        let path = DetourPath::new(
+            Arc::new(ProxyRegistry::new()),
+            Arc::clone(&generation),
+            socks.id,
+            NodeProtocol::Socks5,
+        );
+        assert_eq!(
+            path.resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+                .unwrap(),
+            socks.id
+        );
+    }
+
+    /// An SS front that names its own detour cannot carry UDP as a detour
+    /// front — its leaf refuses the dial — so the screen skips it for the
+    /// next member. A front naming `direct`, or none at all, still carries.
+    #[test]
+    fn udp_carrier_skips_a_front_naming_its_own_detour() {
+        use honk_config::node::{Group, GroupPolicy};
+
+        let socks = Node::from_share_link("socks5://127.0.0.1:1080#socks").unwrap();
+        let resolve = |front: Node| {
+            let nodes = vec![front, socks.clone()];
+            let group = Group {
+                name: "fronts".into(),
+                policy: GroupPolicy::URLTest,
+                nodes: nodes.iter().map(|node| node.id).collect(),
+                ..Default::default()
+            };
+            let manager = Arc::new(GroupManager::new(std::slice::from_ref(&group), &nodes));
+            let path = DetourPath::to_group(
+                Arc::new(ProxyRegistry::new()),
+                Arc::new(OutboundRuntimeRegistry::build(&[]).unwrap()),
+                "fronts",
+                Arc::clone(&manager),
+                NodeProtocol::Hysteria2,
+            );
+            path.resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+        };
+
+        let mut ss =
+            Node::from_share_link("ss://aes-128-gcm:test-password@127.0.0.1:8388#ss-a").unwrap();
+        ss.detour = Some("socks".into());
+        ss.id = ss.derive_id();
+        assert_eq!(
+            resolve(ss).unwrap(),
+            socks.id,
+            "the SS front naming a detour is skipped for the next member"
+        );
+
+        let mut ss_direct =
+            Node::from_share_link("ss://aes-128-gcm:test-password@127.0.0.1:8388#ss-a").unwrap();
+        ss_direct.detour = Some("direct".into());
+        ss_direct.id = ss_direct.derive_id();
+        assert_eq!(
+            resolve(ss_direct.clone()).unwrap(),
+            ss_direct.id,
+            "naming `direct` is no detour, so the front still carries"
+        );
+
+        let ss_plain =
+            Node::from_share_link("ss://aes-128-gcm:test-password@127.0.0.1:8388#ss-a").unwrap();
+        assert_eq!(
+            resolve(ss_plain.clone()).unwrap(),
+            ss_plain.id,
+            "an SS front with no detour still carries"
+        );
+    }
+
+    /// When the only member is screened out for naming its own detour the
+    /// dial fails at resolution, with the same wording as any other screened
+    /// front — only sooner.
+    #[test]
+    fn udp_carrier_fails_fast_when_the_only_front_names_a_detour() {
+        use honk_config::node::{Group, GroupPolicy};
+
+        let mut ss =
+            Node::from_share_link("ss://aes-128-gcm:test-password@127.0.0.1:8388#ss-a").unwrap();
+        ss.detour = Some("front".into());
+        ss.id = ss.derive_id();
+        let group = Group {
+            name: "fronts".into(),
+            policy: GroupPolicy::URLTest,
+            nodes: vec![ss.id],
+            ..Default::default()
+        };
+        let manager = Arc::new(GroupManager::new(
+            std::slice::from_ref(&group),
+            std::slice::from_ref(&ss),
+        ));
+        let path = DetourPath::to_group(
+            Arc::new(ProxyRegistry::new()),
+            Arc::new(OutboundRuntimeRegistry::build(&[]).unwrap()),
+            "fronts",
+            Arc::clone(&manager),
+            NodeProtocol::Hysteria2,
+        );
+        let error = path
+            .resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+            .expect_err("no member can carry UDP past its own detour")
+            .to_string();
+        assert!(
+            error.contains("detour could not carry UDP to 1.2.3.4:443"),
+            "{error}"
+        );
+    }
+
+    /// Same skip as T1 for the other leaf-guarded protocol: a SOCKS5 front
+    /// naming its own detour is skipped for the next member.
+    #[test]
+    fn udp_carrier_skips_a_socks5_front_naming_its_own_detour() {
+        use honk_config::node::{Group, GroupPolicy};
+
+        let socks = Node::from_share_link("socks5://127.0.0.1:1080#socks").unwrap();
+        let mut detoured = Node::from_share_link("socks5://127.0.0.1:1081#socks-detour").unwrap();
+        detoured.detour = Some("socks".into());
+        detoured.id = detoured.derive_id();
+        let nodes = vec![detoured.clone(), socks.clone()];
+        let group = Group {
+            name: "fronts".into(),
+            policy: GroupPolicy::URLTest,
+            nodes: nodes.iter().map(|node| node.id).collect(),
+            ..Default::default()
+        };
+        let manager = Arc::new(GroupManager::new(std::slice::from_ref(&group), &nodes));
+        let path = DetourPath::to_group(
+            Arc::new(ProxyRegistry::new()),
+            Arc::new(OutboundRuntimeRegistry::build(&[]).unwrap()),
+            "fronts",
+            Arc::clone(&manager),
+            NodeProtocol::Hysteria2,
+        );
+        assert_eq!(
+            path.resolve_udp_carrier("1.2.3.4:443".parse().unwrap())
+                .unwrap(),
+            socks.id,
+            "the SOCKS5 front naming a detour is skipped for the next member"
+        );
     }
 
     /// Fake DNS wire reply: echo the query, answer with `ips` in the queried family.
@@ -727,6 +1480,7 @@ mod tests {
             Arc::new(ProxyRegistry::default_resolver().unwrap()),
             Arc::clone(&generation),
             front.id,
+            NodeProtocol::SS,
         );
         let mut back = node_named("back");
         back.host = "back.invalid".to_string();
@@ -735,7 +1489,13 @@ mod tests {
         back.detour = Some("direct".into());
         back.id = back.derive_id();
 
-        let dialed = connect_server(&back, Some(&path), Duration::from_secs(5)).await;
+        let dialed = connect_server(
+            &back,
+            Some(&path),
+            Duration::from_secs(5),
+            &DetourDialCtx::root(Duration::from_secs(5)),
+        )
+        .await;
         crate::bootstrap::set_global(None);
         let mut carrier = dialed
             .expect("detour dial reaches the live address although the first resolved one refuses");
@@ -812,7 +1572,13 @@ mod tests {
             back.protocol(),
         );
 
-        let dialed = connect_server(&back, Some(&path), Duration::from_secs(5)).await;
+        let dialed = connect_server(
+            &back,
+            Some(&path),
+            Duration::from_secs(5),
+            &DetourDialCtx::root(Duration::from_secs(5)),
+        )
+        .await;
         crate::bootstrap::set_global(None);
         let mut carrier = dialed.expect(
             "detour dial through a group front reaches the live address although the first resolved one refuses",
@@ -822,5 +1588,360 @@ mod tests {
         // The race tried two addresses but the group was selected once: the
         // next pick is the second member, not the first one again.
         assert_eq!(manager.select_node("front").unwrap().name, "socks-b");
+    }
+
+    /// A port nothing listens on: bind, take the address, drop the listener.
+    async fn closed_port() -> SocketAddr {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    /// A TCP listener that accepts connections and then stays silent forever:
+    /// the peer's handshake waits until its own timeout fires.
+    async fn spawn_silent_tcp() -> SocketAddr {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _stream = stream;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// A dial that dies on its front reports the front, not the rider: the
+    /// error names hop 0 and the front's id, and a direct dial of the same
+    /// node carries no hop tag at all.
+    #[tokio::test]
+    async fn detour_hop_failure_names_the_failing_front() {
+        let mut front = socks5_node("socks-a", closed_port().await);
+        front.id = front.derive_id();
+        let mut rider = socks5_node("rider", spawn_fake_socks5().await);
+        rider.detour = Some("socks-a".into());
+        rider.id = rider.derive_id();
+        let generation =
+            Arc::new(OutboundRuntimeRegistry::build(&[front.clone(), rider.clone()]).unwrap());
+        let path = DetourPath::new(
+            Arc::new(ProxyRegistry::default_resolver().unwrap()),
+            Arc::clone(&generation),
+            front.id,
+            NodeProtocol::Socks5,
+        );
+
+        let error = connect_server(
+            &rider,
+            Some(&path),
+            Duration::from_secs(5),
+            &DetourDialCtx::root(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap_err();
+        let hop = crate::proxy::failed_hop(&error).expect("a front failure is hop-tagged");
+        assert_eq!(hop.hop, 0);
+        assert_eq!(hop.node, Some(front.id));
+        let text = error.to_string();
+        assert!(
+            text.contains("detour hop 0") && text.contains("socks-a"),
+            "{text}"
+        );
+
+        // The same dead node dialled direct carries no hop tag: the tag is a
+        // detour-leg fact, not a property of the failure itself.
+        let direct = connect_server(
+            &front,
+            None,
+            Duration::from_secs(5),
+            &DetourDialCtx::root(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap_err();
+        assert!(crate::proxy::failed_hop(&direct).is_none());
+    }
+
+    /// A second hop that goes silent fails on the shared deadline, not on the
+    /// front's own handshake timeout: the whole two-hop dial returns in well
+    /// under the five seconds the silent leg would otherwise burn.
+    #[tokio::test]
+    async fn detour_second_hop_does_not_wait_out_its_full_timeout() {
+        let mut f2 = socks5_node("f2", spawn_silent_tcp().await);
+        f2.id = f2.derive_id();
+        let mut f1 = socks5_node("f1", spawn_fake_socks5().await);
+        f1.detour = Some("f2".into());
+        f1.id = f1.derive_id();
+        let mut rider = socks5_node("rider", spawn_fake_socks5().await);
+        rider.detour = Some("f1".into());
+        rider.id = rider.derive_id();
+        let generation = Arc::new(
+            OutboundRuntimeRegistry::build(&[f1.clone(), f2.clone(), rider.clone()]).unwrap(),
+        );
+        let proxies = Arc::new(ProxyRegistry::default_resolver().unwrap());
+        let path_to_f2 = Arc::new(DetourPath::new(
+            Arc::clone(&proxies),
+            Arc::clone(&generation),
+            f2.id,
+            NodeProtocol::Socks5,
+        ));
+        assert!(generation.bind_detour(f1.id, Arc::clone(&path_to_f2)));
+        let path_to_f1 = DetourPath::new(
+            proxies,
+            Arc::clone(&generation),
+            f1.id,
+            NodeProtocol::Socks5,
+        );
+
+        let started = std::time::Instant::now();
+        let error = connect_server(
+            &rider,
+            Some(&path_to_f1),
+            Duration::from_secs(5),
+            &DetourDialCtx::root_at(tokio::time::Instant::now() + Duration::from_secs(2)),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "a silent second hop waited {elapsed:?}"
+        );
+        let hop = crate::proxy::failed_hop(&error).expect("a silent second hop is hop-tagged");
+        assert_eq!(hop.hop, 1);
+        assert_eq!(hop.node, Some(f2.id));
+        let timed_out = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+        });
+        assert!(
+            timed_out,
+            "the second hop failed on the shared deadline: {error}"
+        );
+    }
+
+    /// A Trojan node dialing the fake server at `server`: its UDP control
+    /// connection is a TCP stream, so its own detour nests through the TCP leg.
+    fn trojan_node(name: &str, server: SocketAddr) -> Node {
+        Node {
+            name: name.to_string(),
+            host: server.ip().to_string(),
+            address: server.ip().to_string(),
+            port: server.port(),
+            outbound: honk_config::node::OutboundConfig::Trojan(Default::default()),
+            ..Default::default()
+        }
+    }
+
+    /// A MASQUE node with no `ip`/`ipv6` configured: dialing it bails at the
+    /// ADDRESS_ASSIGN check before any handshake, which is what makes a
+    /// refused dial fail fast in tests.
+    fn masque_node(name: &str) -> Node {
+        let mut node = Node {
+            name: name.to_string(),
+            address: "127.0.0.1:443".into(),
+            host: "127.0.0.1".into(),
+            port: 443,
+            outbound: honk_config::node::OutboundConfig::Masque(honk_config::node::MasqueConfig {
+                network: Some("quic".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        node.id = node.derive_id();
+        node
+    }
+
+    /// A UDP leg at the depth cap refuses before dialling: the cap is a leg
+    /// property, not a TCP-only one.
+    #[tokio::test]
+    async fn detour_udp_depth_cap_rejects_at_four_hops() {
+        let mut front = socks5_node("front", closed_port().await);
+        front.id = front.derive_id();
+        let generation = Arc::new(OutboundRuntimeRegistry::build(&[front.clone()]).unwrap());
+        let path = DetourPath::new(
+            Arc::new(ProxyRegistry::default_resolver().unwrap()),
+            Arc::clone(&generation),
+            front.id,
+            NodeProtocol::Trojan,
+        );
+        let target: SocketAddr = "93.184.216.34:80".parse().unwrap();
+        let error = path
+            .connect_udp_via(
+                front.id,
+                target,
+                None,
+                Duration::from_secs(5),
+                &DetourDialCtx {
+                    hop: MAX_DETOUR_HOPS,
+                    deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                },
+            )
+            .await
+            .unwrap_err();
+        let hop = crate::proxy::failed_hop(&error).expect("a cap failure is hop-tagged");
+        assert_eq!(hop.hop, MAX_DETOUR_HOPS);
+        assert!(
+            error.to_string().contains("detour depth exceeds 4"),
+            "{error}"
+        );
+    }
+
+    /// A nested UDP leg shares the caller's deadline: the front's own detour
+    /// leg reports hop 1 on the shared deadline instead of restarting the
+    /// hop count and the deadline.
+    #[tokio::test]
+    async fn detour_udp_nested_leg_shares_the_caller_deadline() {
+        let mut f2 = socks5_node("f2", spawn_silent_tcp().await);
+        f2.id = f2.derive_id();
+        let mut f1 = trojan_node("f1", closed_port().await);
+        f1.detour = Some("f2".into());
+        f1.id = f1.derive_id();
+        let generation =
+            Arc::new(OutboundRuntimeRegistry::build(&[f1.clone(), f2.clone()]).unwrap());
+        let proxies = Arc::new(ProxyRegistry::default_resolver().unwrap());
+        let path_to_f2 = Arc::new(DetourPath::new(
+            Arc::clone(&proxies),
+            Arc::clone(&generation),
+            f2.id,
+            NodeProtocol::Trojan,
+        ));
+        assert!(generation.bind_detour(f1.id, Arc::clone(&path_to_f2)));
+        let path_to_f1 = DetourPath::new(
+            proxies,
+            Arc::clone(&generation),
+            f1.id,
+            NodeProtocol::Trojan,
+        );
+
+        let target: SocketAddr = "93.184.216.34:80".parse().unwrap();
+        let started = std::time::Instant::now();
+        let error = path_to_f1
+            .connect_udp_via(
+                f1.id,
+                target,
+                None,
+                Duration::from_secs(5),
+                &DetourDialCtx::root_at(tokio::time::Instant::now() + Duration::from_millis(300)),
+            )
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "a silent nested UDP leg waited {elapsed:?}"
+        );
+        let hop = crate::proxy::failed_hop(&error).expect("a nested UDP failure is hop-tagged");
+        assert_eq!(hop.hop, 1);
+        let timed_out = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+        });
+        assert!(
+            timed_out,
+            "the nested leg failed on the shared deadline: {error}"
+        );
+    }
+
+    /// An expired deadline fails fast with a hop-tagged timeout and never
+    /// dials. A behaviour pin, not an ablation target: `timeout(0, dial)`
+    /// would give the same observable outcome, so this pins the outcome,
+    /// not the fast path that produces it.
+    #[tokio::test]
+    async fn detour_udp_zero_budget_fails_fast_without_dialing() {
+        let mut front = socks5_node("front", closed_port().await);
+        front.id = front.derive_id();
+        let generation = Arc::new(OutboundRuntimeRegistry::build(&[front.clone()]).unwrap());
+        let path = DetourPath::new(
+            Arc::new(ProxyRegistry::default_resolver().unwrap()),
+            Arc::clone(&generation),
+            front.id,
+            NodeProtocol::Trojan,
+        );
+        let target: SocketAddr = "93.184.216.34:80".parse().unwrap();
+        let error = path
+            .connect_udp_via(
+                front.id,
+                target,
+                None,
+                Duration::from_secs(5),
+                &DetourDialCtx::root_at(tokio::time::Instant::now() - Duration::from_secs(1)),
+            )
+            .await
+            .unwrap_err();
+        let hop = crate::proxy::failed_hop(&error).expect("an expired deadline is hop-tagged");
+        assert_eq!(hop.hop, 0);
+        let timed_out = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+        });
+        assert!(
+            timed_out,
+            "an expired deadline fails with a timeout: {error}"
+        );
+    }
+
+    /// A detour that points back at itself fails fast on the depth cap: two
+    /// nodes naming each other as detours stop at hop 4, long before the dial
+    /// timeout — the cycle never even opens a socket, it just descends.
+    #[tokio::test]
+    async fn detour_depth_cap_rejects_a_cycle_fast() {
+        let mut a = socks5_node("a", spawn_fake_socks5().await);
+        a.detour = Some("b".into());
+        a.id = a.derive_id();
+        let mut b = socks5_node("b", spawn_fake_socks5().await);
+        b.detour = Some("a".into());
+        b.id = b.derive_id();
+        let mut rider = socks5_node("rider", spawn_fake_socks5().await);
+        rider.detour = Some("a".into());
+        rider.id = rider.derive_id();
+        let generation = Arc::new(
+            OutboundRuntimeRegistry::build(&[a.clone(), b.clone(), rider.clone()]).unwrap(),
+        );
+        let proxies = Arc::new(ProxyRegistry::default_resolver().unwrap());
+        let path_to_a = Arc::new(DetourPath::new(
+            Arc::clone(&proxies),
+            Arc::clone(&generation),
+            a.id,
+            NodeProtocol::Socks5,
+        ));
+        let path_to_b = Arc::new(DetourPath::new(
+            Arc::clone(&proxies),
+            Arc::clone(&generation),
+            b.id,
+            NodeProtocol::Socks5,
+        ));
+        assert!(generation.bind_detour(a.id, Arc::clone(&path_to_b)));
+        assert!(generation.bind_detour(b.id, Arc::clone(&path_to_a)));
+
+        let started = std::time::Instant::now();
+        let error = connect_server(
+            &rider,
+            Some(&path_to_a),
+            Duration::from_secs(12),
+            &DetourDialCtx::root(Duration::from_secs(12)),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "a detour cycle burned {elapsed:?}"
+        );
+        let hop = crate::proxy::failed_hop(&error).expect("a cycle failure is hop-tagged");
+        assert_eq!(hop.hop, 4);
+        assert!(
+            error.to_string().contains("detour depth exceeds 4"),
+            "{error}"
+        );
     }
 }

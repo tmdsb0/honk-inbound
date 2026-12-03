@@ -151,10 +151,23 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
             ) {
                 Ok(runtime) => runtime,
                 Err(_) => {
-                    return honk_outbound::alive::HttpProbeResult::SetupFailure(
-                        "invalid node for health probe".into(),
-                    )
-                    .into();
+                    // A node that fails admission can never be dialled, so
+                    // the failure is recorded as unavailable — the same
+                    // calibre the warmup failure uses below. Without the
+                    // observation the health cycle would leave the node with
+                    // no record at all.
+                    return honk_outbound::alive::HttpProbeOutcome {
+                        result: honk_outbound::alive::HttpProbeResult::SetupFailure(
+                            "invalid node for health probe".into(),
+                        ),
+                        observation: Some(honk_outbound::alive::HealthObservation::probe(
+                            ProbeDomain::Tcp,
+                            honk_outbound::alive::HealthMeasurement::HttpHeaders,
+                            target_family(addr),
+                            None,
+                            std::time::SystemTime::now(),
+                        )),
+                    };
                 }
             };
             let warm_feedback = if runtime
@@ -194,10 +207,23 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 if let Some(rejection) = honk_outbound::proxy::packet_rejection(&error) {
                     return honk_outbound::alive::HttpProbeResult::LocalRefusal(rejection).into();
                 }
-                return honk_outbound::alive::HttpProbeResult::SetupFailure(format!(
-                    "warm failed: {error:#}"
-                ))
-                .into();
+                // A warmup failure is a dial-phase failure (the session could
+                // not be established), so it is recorded as unavailable — the
+                // same calibre the measure phase uses for a non-rejection
+                // error. Without the observation the health cycle would leave
+                // the node with no record at all.
+                return honk_outbound::alive::HttpProbeOutcome {
+                    result: honk_outbound::alive::HttpProbeResult::SetupFailure(format!(
+                        "warm failed: {error:#}"
+                    )),
+                    observation: Some(honk_outbound::alive::HealthObservation::probe(
+                        ProbeDomain::Tcp,
+                        honk_outbound::alive::HealthMeasurement::HttpHeaders,
+                        target_family(addr),
+                        None,
+                        std::time::SystemTime::now(),
+                    )),
+                };
             }
 
             let feedback = group_manager
@@ -220,7 +246,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                         connect_timeout,
                         timeout,
                         feedback,
-                        None,
+                        generation.detour_for(node.id),
                     ),
                 )))
                 .await;

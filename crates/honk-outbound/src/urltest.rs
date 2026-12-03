@@ -6,8 +6,9 @@
 //! Every protocol therefore reports the same "already-warm node" latency —
 //! the number real traffic pays through the connection pool. A second request
 //! whose transport fails or times out falls back to the first exchange's time;
-//! rejected response heads and bad decoded status codes never do. Successful measurements
-//! feed the node's latency history in [`AliveDialerSet`].
+//! rejected response heads and bad decoded status codes never do. Successful direct measurements
+//! feed the node's latency history in [`AliveDialerSet`]; a group measurement
+//! taken through a group front is returned to the caller, never recorded.
 //! An arbitrary measurement failure does not alter real dial failure streaks
 //! or establish a node-wide outage; configured health probes own liveness.
 //!
@@ -424,6 +425,53 @@ fn phase_timeout(message: &'static str) -> anyhow::Error {
     std::io::Error::new(std::io::ErrorKind::TimedOut, message).into()
 }
 
+/// Which half of a probe attempt the work died in. A dial that never
+/// finishes means the node never answered; an exchange that stalls only
+/// means it is slow. The probe layer reads this after the future is gone
+/// to decide whether a deadline deserves an unavailable observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbePhase {
+    Dial,
+    Exchange,
+}
+
+/// Shareable probe-phase cell: the dial future flips it once the node
+/// connection is up, and the outcome reader reads it after the future was
+/// dropped by the deadline. The phase lives outside the future so a
+/// deadline drop cannot take the last written phase with it.
+#[derive(Clone, Debug)]
+pub struct ProbePhaseCell {
+    phase: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl ProbePhaseCell {
+    pub fn new() -> Self {
+        Self {
+            phase: Arc::new(std::sync::atomic::AtomicU8::new(ProbePhase::Dial as u8)),
+        }
+    }
+
+    pub fn phase(&self) -> ProbePhase {
+        match self.phase.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => ProbePhase::Exchange,
+            _ => ProbePhase::Dial,
+        }
+    }
+
+    pub fn mark_exchange(&self) {
+        self.phase.store(
+            ProbePhase::Exchange as u8,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+}
+
+impl Default for ProbePhaseCell {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Dial and perform two bounded HTTP exchanges, returning the warm-path RTT.
 /// Uses the request's URI and method; probe headers and the empty body are fixed.
 #[allow(clippy::too_many_arguments)]
@@ -449,6 +497,7 @@ pub async fn measure_http_probe(
         feedback,
         false,
         detour,
+        None,
     )
     .await
 }
@@ -465,6 +514,7 @@ async fn measure_http_probe_mode(
     feedback: Option<ScoreFeedback>,
     cold: bool,
     detour: Option<Arc<DetourPath>>,
+    phase: Option<ProbePhaseCell>,
 ) -> anyhow::Result<ProbeMeasurement> {
     validate_runtime(runtime)?;
     let target = request_target(request)?;
@@ -503,6 +553,12 @@ async fn measure_http_probe_mode(
             .await
             .map_err(|_| phase_timeout("HTTP probe dial timed out"))??;
         reporter_setup(&reporter);
+        // The node connection is up from here on: the target TLS handshake
+        // and the exchanges stall only when the node is slow, not when it
+        // never answered.
+        if let Some(phase) = &phase {
+            phase.mark_exchange();
+        }
         tracing::debug!(node = %node.name, %addr, "HTTP probe dial established");
         let stream = proxy.stream;
         if is_https {
@@ -552,6 +608,7 @@ async fn measure_http_probe_mode(
 /// cancellation and runtime teardown. HTTP/2 is driven inline, so dropping this
 /// future releases its connection without a detached driver task.
 #[cfg(feature = "flow-observation")]
+#[allow(clippy::too_many_arguments)]
 pub async fn measure_pinned_http_probe(
     runtime: &Arc<crate::runtime::NodeRuntime>,
     handler: &dyn TcpOutbound,
@@ -560,9 +617,10 @@ pub async fn measure_pinned_http_probe(
     cold: bool,
     timeout: Duration,
     detour: Option<Arc<DetourPath>>,
+    phase: Option<ProbePhaseCell>,
 ) -> anyhow::Result<ProbeMeasurement> {
     measure_http_probe_mode(
-        runtime, handler, request, addr, None, timeout, timeout, None, cold, detour,
+        runtime, handler, request, addr, None, timeout, timeout, None, cold, detour, phase,
     )
     .await
 }
@@ -582,7 +640,9 @@ fn https_connector() -> anyhow::Result<crate::tls::TlsConnector> {
 
 /// Measure every member of a group concurrently (at most
 /// [`URLTEST_MAX_CONCURRENT`] at a time) and fold the results into the
-/// alive set: successes record measured TCP latency. An arbitrary measurement
+/// alive set: direct successes record measured TCP latency. A measurement
+/// taken through a group front is returned to the caller but never recorded:
+/// that latency belongs to the fronted path, not to the node. An arbitrary measurement
 /// target failing does not establish a real dial failure or node-wide outage.
 ///
 /// Returns one `(node_name, result)` entry per member, in member order.
@@ -627,6 +687,10 @@ async fn urltest_group_impl(
     let timeout = urltest_timeout(timeout);
     let semaphore = Arc::new(tokio::sync::Semaphore::new(URLTEST_MAX_CONCURRENT));
     let url = url.to_string();
+    // The group front is not the node's own path: the caller passes it in
+    // here, while the node's own front is merged one layer down. Capture
+    // the flag before the detour moves into the per-member tasks.
+    let direct = detour.is_none();
     let mut join_set = tokio::task::JoinSet::new();
     for node in members {
         let node = node.clone();
@@ -662,7 +726,9 @@ async fn urltest_group_impl(
                 }
                 None => Err(anyhow!("no handler for protocol {:?}", node.protocol())),
             };
-            if let Ok(latency) = &result {
+            if let Ok(latency) = &result
+                && direct
+            {
                 alive_set.record_probe_latency(node.id, ProbeDomain::Tcp, IpVersion::V4, *latency);
             }
             (node.name.clone(), result)
@@ -672,8 +738,10 @@ async fn urltest_group_impl(
     while let Some(res) = join_set.join_next().await {
         if let Ok(pair) = res {
             results.push(pair);
-        } else {
-            cancel.report_cleanup_failure();
+        } else if res.unwrap_err().is_panic() {
+            // A panicking member must not fail the shared health mode: the
+            // member is simply missing from this round's results.
+            tracing::error!("group probe member task panicked; continuing without it");
         }
     }
     let order: std::collections::HashMap<&str, usize> = members

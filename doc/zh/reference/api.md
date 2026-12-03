@@ -14,7 +14,7 @@
 
 监听器默认关闭，须显式启用 [`experimental.native_api`](./experimental.md#native_api)。`.dae` 仍是配置格式；显式授权后可读取与替换 `-c` 指定的已接受源文件，或以 `--store db` 把修订记录保存在 SQLite 配置数据库中（见[配置数据库](#配置数据库--store-db)）。
 
-原生契约（包括认证、节点与订阅源管理、地理数据及自动策略覆盖）为 [api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f](https://github.com/daeuniverse/api-standardize/tree/e6b0dbab5599689d965bc18a71be67c809d99d0f)。`crates/honk-core/tests/fixtures/native_api_openapi.yaml` 跟踪该契约包。原生运行模式仍未开放，不声明 `full_transparency`。
+原生契约（包括认证、节点与订阅源管理、地理数据及自动策略覆盖）基于 [api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f](https://github.com/daeuniverse/api-standardize/tree/e6b0dbab5599689d965bc18a71be67c809d99d0f)，并包含 `read_only_reason`、geodata cron 计划等本地扩展。`crates/honk-core/tests/fixtures/native_api_openapi.yaml` 定义本地测试使用的契约。原生运行模式仍未开放，不声明 `full_transparency`。
 
 源管理要求真实 `.dae` 启动，写入还需启用 `config_write` 并配置非空 `secret` 或 `password_auth`。可用功能以能力声明和逐源权限为准，不按路由名称推断。
 
@@ -337,7 +337,7 @@ Score 的 `previous_leaf_node_id` 与 `previous_member_id` 分开：叶节点历
 
 `Node.stream_transport` 是可选、可为 null 的字符串，投影已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`（包括 `splithttp` 别名）。无法识别或不适用时，honk 返回 null。该字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 与 TCP/UDP 健康传输字段的含义不变。它不暴露凭据、host、路径、extra 选项或链接。测试固定数据复制 doona 契约包，保留其 `read_only_reason` 扩展（SHA-256 `9f780ba92f13218ed7bc52e9a9af79a960d241ce6552a45522b41c30fc04faa0`）。
+`protocol` 与 TCP/UDP 健康传输字段的含义不变。它不暴露凭据、host、路径、extra 选项或链接。测试固定数据源自 doona 契约包，并包含 `read_only_reason`、geodata cron 计划等本地扩展（本地文件 SHA-256 `444a9e4f6c8d35617cc36590e9d3fb985a164c8fb898cc70696ad1de66b1d0ab`）。
 
 此固定版本不代表已发布的前端版本。
 
@@ -713,7 +713,13 @@ HTTP 使用配置的检查 URL，不跟随重定向。DNS 执行实际 UDP 或�
 
 202 只表示守护进程接管。测量开始前结束的 job 以 `probe_cancelled`、`probe_deadline`、`unsupported_value`（本地解析被拒绝，或节点不能向探测端口转发 UDP）或 `engine_unavailable` 失败。断开 HTTP 不取消任务。
 
-结果保留真实 measurement/family/warmth/时间与健康状态更新是否被当前时期接受。过时代次、取消或期限不伪造成 unhealthy，TCP-connect 不冒充 HTTP 排名样本。最终清理失败时操作以 `probe_cleanup_failed` 失败，`result` 保持 null，已完成的测量放在 `error.details`。
+结果保留真实 measurement/family/warmth/时间与健康状态更新是否被当前时期接受。过时代次、取消或期限不伪造成 unhealthy，TCP-connect 不冒充 HTTP 排名样本。
+
+探测在拨号阶段撞上 30 秒期限——节点始终未应答——记一条 unavailable 观测，面板显示“不可用”而不是留空延迟；健康探测的会话预热失败——会话根本没建立起来——同样记一条 unavailable 观测。连接建立后再超时只证明节点慢，不记观测，节点仍为未知。这只改变显示状态与留存历史，不改变组选择。最终清理失败时操作以 `probe_cleanup_failed` 失败，`result` 保持 null，已完成的测量放在 `error.details`。
+
+已完成的手动探测也会写入节点自身的记录，因此手动测量会显示在节点列表中，而不只在组里。直连测量，或仅经节点自身 `dialer-proxy` 前置的测量，会写入成员的全局健康观测（仅组目标需要这一步——节点目标在行写入时已经写过）；`tcp_connect` 与 `http` 成功时还会按实际地址族写入 TCP 延迟集合，DNS 探测不写延迟。经组前置的测量只留在组观测中，绝不进入节点的全局记录或延迟集合。TCP 连接从不走前置，因此其样本恒为对节点自身的测量。探测 ticket 的注册已不匹配时（探测规划后节点被重新注册），写回会被拒绝，过期 ticket 什么也不写。死亡节点仍需连续两次成功移动平均才会动；第一次成功计入恢复。重载时，探测留存 epoch 在探测状态同步重新武装之前先失效，因此手动探测留存能力在重载后仍然有效。
+
+另外，探测服务按同一 `latency_check_interval` 节奏运行前置组刷新（启动时读取一次，与健康检查循环自身的间隔相同）：对每个流量走前置的组（自身的 `detour:`、从嵌套组继承的前置，或显式的 `direct`）做一次手动风格的 HTTP 组探测，复用手动探测规划路径，因此结果只进入组观测，绝不进入节点集合。刷新用 warm 探测：它仍会经前置建立一条新连接，但上报的延迟是该热连接上的 HTTP 往返，而非拨号加 TLS 握手，因此与手动 warm 探测和节点自身慢刷新的结果一致。若配置的请求因传输错误失败、但初始 HEAD 往返成功，则上报 HEAD 延迟；HEAD 本身传输失败记一条 unavailable 观测，拨号后 HEAD 超时则不记观测。无前置的组跳过：其路径延迟就是节点扫描已刷新的节点延迟，面板对它们回退到全局观测。HTTP 是唯一走前置的探测类型；未配置检查 URL 时规划无法建立，该组跳过。各组逐个探测；周期过慢时跳过下一轮而不排队，且同一时间最多运行一次刷新。健康检查仍会探测这些组的前置成员以确认存活。对带自定义检查 URL 的前置组，健康检查不写组观测——刷新是这类组观测的唯一自动写入者（手动组探测仍会写入，且测的是前置值）。直连节点值不会盖住前置测量，靠的是组健康读取时的合并规则：同一成员的组观测会压住其同 transport、purpose、measurement、family 的节点行，因此直连节点延迟只在组没有任何前置记录时才作为回退显示。失败的刷新不会抹掉之前健康的前置记录——其 unavailable 观测落在另一个槽位，面板继续显示上一次健康的前置值，直到下一次刷新成功。
 
 直接成员中的子组通过其选中的一个叶子节点探测；选择该叶子可能展开后代，除没有子组且未设置 `final` 的 Selector 外，规划图超过 256 项即拒绝。目标组仍受 64 个成员和 256 行结果限制（更大的组可用 `members` 列表分批，每批最多 64 个 ID），`members: "leaves"` 还会在整组图超过 256 项时被拒绝。
 
@@ -824,9 +830,9 @@ action 为 `upstream` 或 `requery` 时，`upstream` 为引擎使用的小写名
 
 真实失败且无节点才是 error，保留旧/缓存节点时为 stale。订阅条目还带有 `download`，即由 `download_detour` 决定的拉取路由，结构与 geodata 路由相同：`route` 为 `routing`、`direct` 或 `group`，`group_id` 为该组在 `GET /groups` 中的 ID，其他路由或组已不存在时为 null。文件与内联条目为 null。
 
-拉取失败时 `last_error.code` 为 `fetch_failed`。订阅的下载路由尚无可用节点时为 `route_unavailable`，见[订阅参考](./subscription.md#拉取持久化与恢复)。配置校验拒绝发布时（例如节点与静态节点重复），`last_error.code` 为 `publication_rejected`，诊断代码写在 `details.diagnostic_code`（例如 `duplicate-node-id`）。
+拉取失败时 `last_error.code` 为 `fetch_failed`。订阅的下载路由尚无可用节点时为 `route_unavailable`，见[订阅参考](./subscription.md#拉取持久化与恢复)。已分类的 `fetch_failed` 错误通过 `details` 给出失败阶段 `stage`（例如 `connection_failed`、`download_timeout`、`tls_failed`、`parse_failed`）、选中的节点 `node` 和选中该节点的组 `group_id`。无效 URL、重定向等未分类失败返回 `details: null`。直连下载、选中节点前的失败，以及无法保留下载归属的解析失败，其 `node` 为 null；没有组归属或对应组已不在目录中时，`group_id` 为 null。配置校验拒绝发布时（例如节点与静态节点重复），`last_error.code` 为 `publication_rejected`，诊断代码写在 `details.diagnostic_code`（例如 `duplicate-node-id`）。
 
-失败的 refresh 操作带相同的 details。列表 `limit` 默认 100、范围 1–1000，快照上限 8 份/30 秒/4 MiB，容量不足时返回 `503 snapshot_unavailable` 并带 `Retry-After`。游标无法识别时同样返回 `410 snapshot_expired`，带不同过滤器或 `limit` 的已识别游标返回 `400 invalid_request`。
+因发布被拒而失败的 refresh 操作带相同的 `details.diagnostic_code`；拉取的 `stage`、`node` 和 `group_id` 只出现在订阅源的 `last_error` 中。列表 `limit` 默认 100、范围 1–1000，快照上限 8 份/30 秒/4 MiB，容量不足时返回 `503 snapshot_unavailable` 并带 `Retry-After`。游标无法识别时同样返回 `410 snapshot_expired`，带不同过滤器或 `limit` 的已识别游标返回 `400 invalid_request`。
 
 启用且有运行 supervisor 的订阅可 POST refresh。订阅已禁用或未挂接 supervisor（`can_refresh: false`）时返回 `404 capability_not_supported`。同订阅源的不同并发 refresh 为 409，保留的幂等重放先于冲突检查。
 
@@ -901,7 +907,7 @@ GET 和成功的 PATCH 响应包含只读 `recording`：`flows`、`logs`、`dns_
 
 激活与订阅协调完成后才以 `201` 返回当前 Node/Provider 和 `Location`。HTTP 断连不取消已入队工作。使用 `--store db` 时，这些操作记录新修订，不重写主文件。
 
-节点名为 1–64 字符，链接最多 8192 字符。订阅源名为 1–64 个 ASCII 字母/数字/`_.-`，HTTP(S) URL 最多 4096 字符。违反结构定义中的长度、匹配模式、枚举或边界要求返回 `400 invalid_request`。
+节点名为 1–64 字符，链接最多 8192 字符。订阅源名为 1–64 个字符，不含控制字符；`[A-Za-z0-9_.-]` 以外的名称加引号写入，配置无法加引号的名称返回 `422 unsupported_value`。HTTP(S) URL 最多 4096 字符。违反结构定义中的长度、匹配模式、枚举或边界要求返回 `400 invalid_request`。
 
 重名返回 409。结构合法但不支持的链接、身份、订阅源 URL scheme 或选项返回 422。新订阅源即使有旧缓存正文，也从零节点、stale、无更新时间开始。
 
@@ -956,15 +962,15 @@ HTTPS 验证证书。直连请求只用配置的数字地址 `global.bootstrap_r
 
 ### Geodata 来源与自动更新
 
-有状态库且 geodata 所有者已初始化时，`resources.geodata.configurable_sources` 为 true，`runtime_settings.fields` 列出 `geodata`，能力还报告 `max_urls: 4`、`interval_hours: {min: 6, max: 168, default: 24}` 与 `lifecycle: {file_values: start, overrides_persist: true}`：仅在启动时读取配置文件的值，修改在重启后保留。无论有无状态库，`checksum` 均为 `sha256sum`。启用原生 API 时总会尝试打开 `<data_dir>/state/honk.db`。
+有状态库且 geodata 所有者已初始化时，`resources.geodata.configurable_sources` 为 true，`runtime_settings.fields` 列出 `geodata`，能力还报告 `max_urls: 4`、`interval_hours: {min: 6, max: 168, default: 24}`（cron 计划下 `interval_hours` 读作该默认值）与 `lifecycle: {file_values: start, overrides_persist: true}`：仅在启动时读取配置文件的值，修改在重启后保留。无论有无状态库，`checksum` 均为 `sha256sum`。启用原生 API 时总会尝试打开 `<data_dir>/state/honk.db`。
 
 数据库模式、启用 `password_auth`、数据库含外来 application ID 或更新模式、或被另一个 honk 实例占用时，打开失败会中止启动。其他打开失败可能在无持久化模式下继续运行。打开成功时，设置存于其中的严格表 `geodata_settings`，重启和激活后保留。
 
 若该表无法打开，监听器仍会启动，记录警告，并且不宣告 geodata 能力。没有状态库或 geodata 所有者时只使用配置文件中的 URL，下列字段均不出现。
 
-此时 `GET /runtime/settings` 包含 `geodata`：`source`、`geosite.urls`、`geoip.urls`、`auto_update`（`enabled`、`interval_hours`）、`download`（`route`、`group_id`）与 `verify_checksum`。只有已存储的设置生效。启动时，`assets.geodata` 设置了下载 URL 的，honk 将其写入已存储的设置，覆盖通过 API 修改的 URL。
+此时 `GET /runtime/settings` 包含 `geodata`：`source`、`geosite.urls`、`geoip.urls`、`auto_update`（`enabled`、`interval_hours`、`cron`）、`download`（`route`、`group_id`）与 `verify_checksum`。只有已存储的设置生效。启动时，`assets.geodata` 设置的下载 URL、出口、`auto_update`、`cron` 或 `checksum`，honk 写入已存储的设置，覆盖通过 API 修改的值。
 
-配置文件未设置 URL 的资产，若列表由先前的配置文件写入则删除，改用内置 URL。若由 API 修改则保留。配置文件的下载 URL 与出口由启动阶段持有。
+配置文件未设置 URL 的资产，若列表由先前的配置文件写入则删除，改用内置 URL。若由 API 修改则保留。更新计划与 `verify_checksum` 同理：配置文件不再设置时，先前配置文件写入的值被删除，恢复默认值；API 修改的值保留。配置文件的下载 URL、出口、更新计划与校验开关由启动阶段持有。
 
 重载改变生效值会因需要重启而被拒绝，因此其他激活不会改动已存储的设置，通过 API 修改的 URL 保持到下次启动。
 
@@ -973,8 +979,6 @@ HTTPS 验证证书。直连请求只用配置的数字地址 `global.bootstrap_r
 | `config` | 已存储的列表全部来自配置文件。 |
 | `override` | 至少一个已存储列表来自 API URL 修改。 |
 | `default` | 没有已存储列表。使用内置 MetaCubeX `meta-rules-dat` 发布文件，先尝试 raw.githubusercontent.com，再尝试 fastly.jsdelivr.net。 |
-
-自动更新默认开启，间隔默认 24 小时。
 
 `download.route` 决定每个 geodata 请求（包括校验文件）的出口。`routing` 为默认值，与用户流量一样遵循路由规则。`group` 始终经过 `group_id` 指定的组，该 ID 即 `GET /groups` 返回的 ID。
 
@@ -994,11 +998,13 @@ HTTPS 验证证书。直连请求只用配置的数字地址 `global.bootstrap_r
 
 `PATCH /runtime/settings` 合并并存储 `geodata`，不触发下载。`urls` 列表含 1–4 个互不相同的 HTTP(S) URL，每个最长 4096 字节，不含用户信息或片段，按回退顺序整体替换原列表。修改一个资产只存储该资产的列表，无论原来的 `source` 是什么，都随之变为 `override`，另一个资产仍取配置文件或内置 URL。
 
-`auto_update` 单独存储，`interval_hours` 取 6–168，配置文件不设置它。`download` 单独存储。`group` 路由必须带 `group_id`，其他路由不能带。
+`auto_update` 单独存储。`interval_hours`（6–168）切换为间隔计划，`cron` 切换为 cron 计划；同一请求同时带两者返回 400，只带 `enabled` 时保留当前计划。cron 计划读作 `interval_hours: 24`，`cron` 为表达式；间隔计划的 `cron` 为 null。`assets.geodata.auto_update` 与 `cron` 在启动时写入它（见 [Assets 参考](./assets.md)）。`download` 单独存储。`group` 路由必须带 `group_id`，其他路由不能带。
 
-ID 不对应当前任何组时返回 `409 state_conflict`。已存储的组被后续激活删除后，`group_id` 读作 null，下载以 `group_unavailable` 失败，直到修改路由。`verify_checksum` 单独存储，配置文件不设置它。
+Cron 语法与日历解析不依赖时区。Geodata 所有者启动时不再拒绝在实际本地时区中没有未来触发时间的显式 cron：不可用的保留计划只警告，更新循环保留重试退避。PATCH 仍拒绝新提交的无未来触发时间的显式 cron，即使 `enabled: false`。保留的计划在启用时接受此检查：不可用的计划仍可通过 PATCH 禁用或修复，有效的文件覆盖值也可以在启动时修复旧的已存储计划。不可用的计划不会被替换为默认值。
 
-`"geodata": null` 删除已存储的设置。配置文件中的 URL 在下次启动时重新写入。顶层 `source` 不受影响。
+ID 不对应当前任何组时返回 `409 state_conflict`。已存储的组被后续激活删除后，`group_id` 读作 null，下载以 `group_unavailable` 失败，直到修改路由。`verify_checksum` 单独存储，`assets.geodata.checksum` 在启动时写入它。
+
+`"geodata": null` 删除已存储的设置。配置文件中的值在下次启动时重新写入。顶层 `source` 不受影响。
 
 `geodata` 与其他字段在同一请求中一起校验，任一部分校验失败则全部不变。匿名回环主体不能修改 `geodata`（`403 permission_denied`）。所有获准访问的调用方都读到原始 URL，仅遮蔽监听凭据。
 若 geodata 已存储后关闭过程阻止记录器设置生效，PATCH 返回 `503 temporarily_unavailable`，并带 `details.geodata_stored: true`；已存储的 geodata 不会回滚。
@@ -1030,21 +1036,23 @@ ID 不对应当前任何组时返回 `409 state_conflict`。已存储的组被�
 
 每个资产的字段只保存在内存中。重启后，在下一次尝试前这些字段为 null，`verified` 为 false。
 
-自动更新默认开启，间隔 24 小时。将 `auto_update.enabled` 设为 `false` 即关闭。启动后从上次记录的检查时间继续计时。
+自动更新默认开启，每天本地时间 03:00（`0 3 * * *`）。将 `auto_update.enabled` 设为 `false` 即关闭。cron 计划在上次记录的检查之后、表达式按系统本地时区给出的第一个时间检查；间隔计划（由 API 设置，或沿用 cron 计划出现前存储的记录）在上次检查后经过间隔时检查。启动后从上次记录的检查时间继续计时。
+
+跳过不存在的本地时间；重复时间仅在第一次出现时触发。若后续时区变化使计划不可用，honk 在进入该状态时发出警告，不再安排未来的计划下载。失败退避独立继续，因此 `next_check_at` 仍可能表示重试时间。`last_error` 继续描述最后一次实际更新尝试。
 
 符合以下任一条件时，首次检查在启动后五分钟加随机延迟时执行：
 
-- 上次检查距今已超过等待时间。
+- 上次检查距今已超过等待时间，或此后已错过 cron 表达式给出的时间。
 - 上次检查时间晚于当前时间，即时钟曾经超前。
 - 没有上次检查记录。
 
-因此重启不会立即触发下载，重启间隔短于更新间隔的主机仍会更新。`POST /geodata/update` 可立即更新。
+因此重启不会立即触发下载，重启间隔短于更新计划的主机仍会更新。`POST /geodata/update` 可立即更新。
 
 自动更新使用同一个 `geodata_update` 操作。自动更新执行期间，手动更新返回 `409 state_conflict`。
 
-自动更新到期时若已有更新在执行，下次时间由该更新的结果决定。每次等待为间隔加 0–60 分钟随机延迟。连续失败后等待 1 小时，每次失败加倍，最长不超过间隔，失败次数在重启后保留。
+自动更新到期时若已有更新在执行，下次时间由该更新的结果决定。每次计划检查加 0–60 分钟随机延迟。连续失败后等待 1 小时，每次失败加倍，不晚于下一次计划检查，失败次数在重启后保留。
 
-成功后恢复正常间隔。
+成功后恢复正常计划。
 
 ### 内嵌 doona 来源
 
@@ -1247,7 +1255,7 @@ WebSocket 升级也可以改用 `?token=<percent-encoded-secret>`。honk 会先�
 
 HTTP/2 驱动任务在完成或取消后释放，因此组扫描不会为每个已测试节点留下新的常驻可复用运行时。
 
-成功测量会更新节点延迟历史。单节点失败返回 `503`，组测量会省略失败成员；任意手动测试目标的失败不会增加真实拨号失败连续计数。
+成功测量会更新节点延迟历史。经组前置测出的组延迟只返回给调用方，不写入记录：那是前置路径的延迟，不是节点的延迟。直连的组测量仍会记录。单节点失败返回 `503`，组测量会省略失败成员；任意手动测试目标的失败不会增加真实拨号失败连续计数。
 
 按需 delay exchange 保留 Alive/API 延迟历史，但不报告业务结果，也不填充配置 Score 比较 cohort。实际的前置 server/session 准备可报告聚合预热建立；不会把调用方 URL 虚构为预热自身目标，也不提供晋升证明。
 

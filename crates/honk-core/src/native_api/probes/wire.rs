@@ -52,6 +52,7 @@ pub(super) async fn execute(
         let sample = outcome.sample;
         let completed = outcome.completed;
         let error = outcome.error;
+        let detour_source = outcome.detour_source;
         let warmth = if sample.is_some() {
             if plan.context.spec.kind == Kind::Http && plan.context.spec.warmth == Warmth::Warm {
                 "warm"
@@ -93,6 +94,17 @@ pub(super) async fn execute(
             observed_at,
             error,
         };
+        if completed {
+            record_manual_probe(
+                &state.alive_set,
+                &candidate.ticket,
+                matches!(plan.context.spec.target, Target::Group { .. }),
+                plan.context.spec.kind,
+                observation,
+                sample,
+                detour_source,
+            );
+        }
         for &index in &candidate.rows {
             let row = &mut plan.result.results[index];
             let context = match &plan.context.spec.target {
@@ -131,6 +143,65 @@ pub(super) async fn execute(
     cleanup
 }
 
+/// Where the front a manual probe rode came from: no front, the node's own
+/// dialer-proxy, or the probed group's named front. Only the first two
+/// describe the node itself, so only they may reach the node's own records;
+/// a group-front measurement must never pollute the node's global record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetourSource {
+    None,
+    NodeOwn,
+    Group,
+}
+
+impl DetourSource {
+    /// The front a probe rode, from which detours resolved: the group's
+    /// named front wins over the node's own dialer-proxy.
+    fn of(group_front: bool, node_front: bool) -> Self {
+        if group_front {
+            Self::Group
+        } else if node_front {
+            Self::NodeOwn
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// Write one completed manual probe into the node's own stores, once per
+/// attempt. Group-front measurements describe the front path, not the node,
+/// so they stop here: the group observations the row loop wrote are their
+/// only record. Direct and node-front measurements reach the member's
+/// global observations (group targets only — node targets already wrote
+/// them per row) and, for TCP connect and HTTP successes, the TCP latency
+/// collections, with the actual address family.
+fn record_manual_probe(
+    alive: &AliveDialerSet,
+    ticket: &ProbeTicket,
+    group_target: bool,
+    kind: Kind,
+    observation: HealthObservation,
+    sample: Option<ProbeMeasurement>,
+    detour_source: DetourSource,
+) {
+    if detour_source == DetourSource::Group {
+        return;
+    }
+    if group_target {
+        alive.complete_probe(ticket, None, observation);
+    }
+    if let Some(sample) = sample
+        && matches!(kind, Kind::TcpConnect | Kind::Http)
+    {
+        alive.record_manual_probe_latency(
+            ticket,
+            ProbeDomain::Tcp,
+            observation.ip_version,
+            sample.latency,
+        );
+    }
+}
+
 pub(super) async fn bounded<T>(
     deadline: Instant,
     mut cancel: watch::Receiver<bool>,
@@ -152,12 +223,15 @@ pub(super) struct AttemptOutcome {
     pub(super) error: Option<&'static str>,
     pub(super) observed_at: SystemTime,
     pub(super) cleanup: Result<(), honk_outbound::runtime::RuntimeCleanupError>,
+    pub(super) detour_source: DetourSource,
 }
 impl AttemptOutcome {
     fn completed(
         result: anyhow::Result<ProbeMeasurement>,
         deadline: Instant,
         cancel: &watch::Receiver<bool>,
+        phase: honk_outbound::urltest::ProbePhase,
+        detour_source: DetourSource,
     ) -> Self {
         match result {
             Ok(sample) => Self {
@@ -166,6 +240,7 @@ impl AttemptOutcome {
                 error: None,
                 observed_at: sample.observed_at,
                 cleanup: Ok(()),
+                detour_source,
             },
             Err(error) => {
                 let io = error
@@ -185,10 +260,20 @@ impl AttemptOutcome {
                 };
                 Self {
                     sample: None,
-                    completed: reason == "probe_failed",
+                    // A deadline in the dial phase means the node never
+                    // answered within the whole probe window, so it records
+                    // an unavailable observation like any other dial failure.
+                    // A deadline after the connection is up proves nothing
+                    // about the node (it may only be slow), so it records no
+                    // observation and stays unknown. A cancelled probe or a
+                    // local packet refusal says nothing about the node either.
+                    completed: matches!(reason, "probe_failed")
+                        || (reason == "deadline"
+                            && phase == honk_outbound::urltest::ProbePhase::Dial),
                     error: Some(reason),
                     observed_at: SystemTime::now(),
                     cleanup: Ok(()),
+                    detour_source,
                 }
             }
         }
@@ -200,6 +285,7 @@ impl AttemptOutcome {
             error: Some("local_refusal"),
             observed_at: SystemTime::now(),
             cleanup: Ok(()),
+            detour_source: DetourSource::None,
         }
     }
 }
@@ -232,7 +318,15 @@ async fn attempt_wire(
         .await
         .map_err(anyhow::Error::from)
         .and_then(|result| result);
-        return AttemptOutcome::completed(result, deadline, &cancel);
+        return AttemptOutcome::completed(
+            result,
+            deadline,
+            &cancel,
+            honk_outbound::urltest::ProbePhase::Dial,
+            // A TCP connect never rides a detour, so its sample is always
+            // a measurement of the node itself.
+            DetourSource::None,
+        );
     }
     let Some(entry) = state.proxy_registry.find(candidate.node.protocol()) else {
         return AttemptOutcome::refused();
@@ -248,20 +342,26 @@ async fn attempt_wire(
     // rider is the candidate's own protocol because the front is resolved per
     // member. A node that names its own front (dialer-proxy) dials through it
     // the same way real flows do; the group's named front, if any, wins.
-    let detour = plan
-        .group
-        .as_ref()
-        .and_then(|group| {
-            crate::control::node_detour::group_detour(
-                &plan.config,
-                &state.proxy_registry,
-                &plan.registry,
-                &plan.manager,
-                group,
-                candidate.node.protocol(),
-            )
-        })
-        .or_else(|| plan.registry.detour_for(candidate.node.id));
+    let group_detour = plan.group.as_ref().and_then(|group| {
+        crate::control::node_detour::group_detour(
+            &plan.config,
+            &state.proxy_registry,
+            &plan.registry,
+            &plan.manager,
+            group,
+            candidate.node.protocol(),
+        )
+    });
+    let node_detour = group_detour
+        .is_none()
+        .then(|| plan.registry.detour_for(candidate.node.id))
+        .flatten();
+    let detour_source = DetourSource::of(group_detour.is_some(), node_detour.is_some());
+    let detour = group_detour.or(node_detour);
+    // The phase cell survives the dial future: a deadline drop discards the
+    // future but not the last phase it wrote, so the outcome reader can tell
+    // a dial that never answered from an exchange that only ran slow.
+    let phase = honk_outbound::urltest::ProbePhaseCell::new();
     let operation = async {
         if plan.spec.kind == Kind::Http {
             let timeout = deadline.saturating_duration_since(Instant::now());
@@ -276,6 +376,7 @@ async fn attempt_wire(
                     plan.spec.warmth == Warmth::Cold,
                     timeout,
                     detour.clone(),
+                    Some(phase.clone()),
                 ),
             )
             .await?
@@ -302,6 +403,7 @@ async fn attempt_wire(
                                 .dial_runtime(Arc::clone(&runtime), addr, None, connect_timeout)
                                 .await?
                         };
+                        phase.mark_exchange();
                         tcp_dns(&mut proxy.stream).await
                     }
                     Transport::Udp => {
@@ -329,6 +431,7 @@ async fn attempt_wire(
                                 )
                                 .await?
                         };
+                        phase.mark_exchange();
                         crate::dns::forwarder::udp_dns_probe(transport.as_ref()).await
                     }
                 }
@@ -358,7 +461,8 @@ async fn attempt_wire(
             "manual probe attempt failed: {error:#}"
         );
     }
-    let mut outcome = AttemptOutcome::completed(result, deadline, &cancel);
+    let mut outcome =
+        AttemptOutcome::completed(result, deadline, &cancel, phase.phase(), detour_source);
     drop(runtime);
     // Never cancel this owner boundary: close must drain every factory/driver
     // admitted before the request deadline, even when the HTTP caller is gone.
@@ -392,9 +496,152 @@ mod tests {
         let (cancel, receiver) = watch::channel(false);
         let error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
         cancel.send_replace(true);
-        let outcome = AttemptOutcome::completed(Err(error), Instant::now(), &receiver);
+        let outcome = AttemptOutcome::completed(
+            Err(error),
+            Instant::now(),
+            &receiver,
+            honk_outbound::urltest::ProbePhase::Dial,
+            DetourSource::None,
+        );
         assert!(outcome.completed);
         assert_eq!(outcome.error, Some("probe_failed"));
+    }
+
+    #[test]
+    fn deadline_in_dial_phase_records_unavailable() {
+        let (_cancel, receiver) = watch::channel(false);
+        let error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        let outcome = AttemptOutcome::completed(
+            Err(error),
+            Instant::now(),
+            &receiver,
+            honk_outbound::urltest::ProbePhase::Dial,
+            DetourSource::None,
+        );
+        assert!(outcome.completed);
+        assert_eq!(outcome.error, Some("deadline"));
+    }
+
+    #[test]
+    fn deadline_in_exchange_phase_stays_unknown() {
+        let (_cancel, receiver) = watch::channel(false);
+        let error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        let outcome = AttemptOutcome::completed(
+            Err(error),
+            Instant::now(),
+            &receiver,
+            honk_outbound::urltest::ProbePhase::Exchange,
+            DetourSource::None,
+        );
+        assert!(!outcome.completed);
+        assert_eq!(outcome.error, Some("deadline"));
+    }
+
+    #[test]
+    fn detour_source_prefers_group_front_over_node_front() {
+        assert_eq!(DetourSource::of(true, true), DetourSource::Group);
+        assert_eq!(DetourSource::of(true, false), DetourSource::Group);
+        assert_eq!(DetourSource::of(false, true), DetourSource::NodeOwn);
+        assert_eq!(DetourSource::of(false, false), DetourSource::None);
+    }
+
+    fn manual_observation() -> HealthObservation {
+        HealthObservation::probe(
+            ProbeDomain::Tcp,
+            HealthMeasurement::TcpConnect,
+            IpVersion::V4,
+            Some(Duration::from_millis(10)),
+            SystemTime::now(),
+        )
+    }
+
+    fn manual_sample() -> ProbeMeasurement {
+        ProbeMeasurement {
+            latency: Duration::from_millis(10),
+            observed_at: SystemTime::now(),
+        }
+    }
+
+    #[test]
+    fn group_front_manual_probe_stays_in_group_observations_only() {
+        let set = AliveDialerSet::new();
+        let node = Uuid::from_u128(1);
+        set.enable_health_history();
+        set.register_node(node, "node".into(), "127.0.0.1:1".into());
+        let ticket = set.probe_ticket(node);
+        let observation = manual_observation();
+        let context = GroupProbeContext {
+            group_id: Uuid::from_u128(2),
+            member_id: node,
+        };
+        assert!(set.complete_probe(&ticket, Some(context), observation));
+        record_manual_probe(
+            &set,
+            &ticket,
+            true,
+            Kind::TcpConnect,
+            observation,
+            Some(manual_sample()),
+            DetourSource::Group,
+        );
+        assert!(
+            set.health_observations(node).is_empty(),
+            "a group-front measurement must not reach the node's global record"
+        );
+        assert_eq!(
+            set.get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4),
+            None,
+            "a group-front measurement must not reach the latency collections"
+        );
+        assert_eq!(set.group_health_observations(context.group_id).len(), 1);
+    }
+
+    #[test]
+    fn direct_manual_probe_writes_global_observations_and_collections() {
+        let set = AliveDialerSet::new();
+        let node = Uuid::from_u128(1);
+        set.enable_health_history();
+        set.register_node(node, "node".into(), "127.0.0.1:1".into());
+        let ticket = set.probe_ticket(node);
+        let observation = manual_observation();
+        record_manual_probe(
+            &set,
+            &ticket,
+            true,
+            Kind::TcpConnect,
+            observation,
+            Some(manual_sample()),
+            DetourSource::None,
+        );
+        assert_eq!(set.health_observations(node), [observation]);
+        assert_eq!(
+            set.get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4),
+            Some(Duration::from_millis(10))
+        );
+    }
+
+    #[test]
+    fn reregistered_node_manual_probe_writes_nothing() {
+        let set = AliveDialerSet::new();
+        let node = Uuid::from_u128(1);
+        set.enable_health_history();
+        set.register_node(node, "node".into(), "127.0.0.1:1".into());
+        let ticket = set.probe_ticket(node);
+        set.register_node(node, "renamed".into(), "127.0.0.1:1".into());
+        record_manual_probe(
+            &set,
+            &ticket,
+            true,
+            Kind::TcpConnect,
+            manual_observation(),
+            Some(manual_sample()),
+            DetourSource::NodeOwn,
+        );
+        assert!(set.health_observations(node).is_empty());
+        assert_eq!(
+            set.get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4),
+            None
+        );
     }
 
     #[tokio::test]

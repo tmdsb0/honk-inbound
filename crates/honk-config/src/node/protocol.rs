@@ -19,6 +19,46 @@ pub struct TlsOptions {
     pub reality_spider_x: Option<String>,
     pub pin_sha256: Option<String>,
     pub alpn: Vec<String>,
+    /// Per-node TLS fingerprint (`fp` share-link parameter), e.g. `chrome`,
+    /// `firefox`, `safari`, `ios`, `android`. `None` falls back to the global
+    /// `tls_implementation`/`utls_imitate` mode. Stored lowercase.
+    pub fingerprint: Option<String>,
+}
+
+/// TLS fingerprints honk can imitate. Mirrors the uTLS profile names clients
+/// use in share links; the outbound TLS stack implements the profiles.
+pub const TLS_FINGERPRINTS: &[&str] = &["chrome", "firefox", "safari", "ios", "android", "edge"];
+
+impl TlsOptions {
+    /// Normalize a share-link `fp` value, or `None` when absent/blank.
+    /// Returns an error naming the value when it is not a known fingerprint.
+    pub(crate) fn normalize_fingerprint(value: Option<&str>) -> Result<Option<String>, String> {
+        let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        let lowered = raw.to_ascii_lowercase();
+        if TLS_FINGERPRINTS.contains(&lowered.as_str()) {
+            Ok(Some(lowered))
+        } else {
+            Err(format!(
+                "unsupported TLS fingerprint '{raw}' (expected one of: {})",
+                TLS_FINGERPRINTS.join(", ")
+            ))
+        }
+    }
+
+    /// Validate the stored fingerprint, if any.
+    pub(super) fn validate_fingerprint(&self) -> Result<(), ValidationFailure> {
+        if let Some(fp) = &self.fingerprint
+            && !TLS_FINGERPRINTS.contains(&fp.as_str())
+        {
+            return Err(ValidationFailure::new(
+                Some("tls_fingerprint"),
+                "unsupported TLS fingerprint",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl TlsOptions {
@@ -38,10 +78,16 @@ impl TlsOptions {
     }
 
     pub(super) fn check_xhttp_alpn(&self) -> Result<(), &'static str> {
-        if self.alpn == ["h2"] {
+        // XHTTP needs h2 on the offer; other protocols may ride along.
+        // Duplicates are not canonical: admission rejects them, and
+        // `normalize_stream_transport` dedupes them first.
+        let mut seen = std::collections::HashSet::new();
+        if self.alpn.iter().any(|proto| proto == "h2")
+            && self.alpn.iter().all(|proto| seen.insert(proto))
+        {
             Ok(())
         } else {
-            Err("XHTTP requires H2-only ALPN")
+            Err("XHTTP requires H2 ALPN")
         }
     }
 
@@ -501,6 +547,12 @@ impl OutboundConfig {
         ]
         .map(identity_field)
         .join("|");
+        // A set fingerprint changes the ClientHello, so it separates the
+        // identity; unset leaves the historical identity untouched.
+        if let Some(fp) = tls.and_then(|tls| tls.fingerprint.as_deref()) {
+            fingerprint.push_str("|tls-fp:");
+            fingerprint.push_str(fp);
+        }
         if let Some(headers) = transport
             .map(|transport| &transport.ws_headers)
             .filter(|headers| !headers.is_empty())

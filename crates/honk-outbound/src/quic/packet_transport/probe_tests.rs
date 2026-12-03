@@ -201,6 +201,43 @@ async fn fronted_cap_carries_observed_1425_byte_handshake_datagram() {
 }
 
 #[tokio::test]
+async fn fronted_cap_carries_observed_1462_byte_datagram() {
+    // A real edge sent a 1462-byte datagram through a detour (IPv4 path
+    // MTU 1472, above the 1452-byte fronted cap). quinn sizes its receive
+    // buffers as max_udp_payload_size * max_receive_segments, so the
+    // adapter buffer here mirrors quinn's sizing: with 1 segment the
+    // datagram is dropped in `poll_recv` and the handshake stalls.
+    let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let socket = TransportQuinnSocket::new(
+        Arc::new(SequencePacketTransport {
+            remote,
+            packets: Mutex::new(std::collections::VecDeque::from([(
+                vec![0u8; 1462],
+                remote,
+            )])),
+            full_cone: false,
+        }),
+        remote,
+    );
+    let capacity =
+        FRONTED_UDP_PAYLOAD_SIZE as usize * quinn::AsyncUdpSocket::max_receive_segments(&*socket);
+    let mut data = vec![0u8; capacity];
+    let mut meta = [quinn::udp::RecvMeta::default()];
+    let received = tokio::time::timeout(
+        Duration::from_secs(1),
+        std::future::poll_fn(|cx| {
+            let mut bufs = [std::io::IoSliceMut::new(&mut data[..])];
+            quinn::AsyncUdpSocket::poll_recv(&*socket, cx, &mut bufs, &mut meta)
+        }),
+    )
+    .await
+    .expect("1462-byte datagram was dropped instead of delivered")
+    .unwrap();
+    assert_eq!(received, 1);
+    assert_eq!(meta[0].len, 1462);
+}
+
+#[tokio::test]
 async fn packet_transport_failures_surface() {
     let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
     let transmit = quinn::udp::Transmit {

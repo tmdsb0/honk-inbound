@@ -228,7 +228,7 @@ copy pump 在读取新输入前先 flush 嗅探或协议设置阶段已缓冲的
 空闲时也会 flush 待发字节。每个方向先使用 8 KiB 缓冲区；第一次读满即判定为大流量，该方向随后改用 65,535 字节缓冲区，使满载 read 恰好容纳一个最大 AnyTLS frame，不拆成 8 KiB write，也不留下单字节尾帧（仅首帧较小）。空闲和小流量连接不会扩容，因此一条空闲连接的 copy 缓冲区是 16 KiB，而不是 128 KiB。
 应用不需要再发一个请求或关闭连接才能送出当前请求。
 
-首次 EOF 后，两条中继路径只限制空闲排空时间：`DRAIN_DEADLINE` 是没有任何字节进展的 30 秒。活跃 survivor 可以运行超过 30 秒；静默 survivor 不能无限持有 accepted socket。
+用户态复制中继从任一源首次返回 EOF 时启动 30 秒空闲计时，涵盖最后一次刷新和写端半关闭。中继每 100 毫秒采样复制进度，但用单调时钟计算空闲时长。如果任务直到期限过后才再次获得调度，这次轮询就结束排空，除非观察到新的非空读取或目的端新接受的字节。这两种进展都会续期；传输层在刷新过程中自行发送数据不会续期。到期时只统计目的端已接受的字节，清理不再等待正常关闭。原生 `splice` 与 copy 中继共用同一 30 秒单调时钟空闲窗口。
 
 客户端不发 FIN 或 RST 就消失的情况单独限制：TPROXY TCP listener 启用 TCP keepalive（空闲 3600 秒、间隔 15 秒、4 次探测），accepted socket 继承该设置。静默的客户端约一小时后结束其 relay；仍在线的空闲客户端会应答探测，因此长时间空闲的连接保持打开。该错误是客户端侧的 `TimedOut`，内核存在待处理的 ICMP/ARP 软错误时则为 `HostUnreachable`／`NetworkUnreachable`；均按取消结算 Score。
 
@@ -246,7 +246,7 @@ NFQUEUE 冷 cell 重建在同一读锁 guard 内保留 conn-state 快照，并�
 
 `splice.rs` 的 `relay_splice` 在普通 `TcpStream` 之间使用双向零拷贝 `splice(2)`，并传播半关闭。每个方向的首次 splice 都会探测能力。在任何字节进入管道前，EINVAL/ENOSYS/EXDEV/EPERM 会触发无损 copy 回退，并设置进程级禁用标志；创建管道失败也会回退到 copy，但不设置该标志。**不得恢复单向 splice**，它曾导致超时。
 
-`relay_auto` 对 TLS 或协议封装的流使用同一个基于 select 的 copy loop。`vision.rs` 将 Direct Vision carrier 的 socket 借给同一个双向引擎。两条路径都会在首次 EOF 时半关闭对端，剩余排空时间只受空闲期限 `DRAIN_DEADLINE` 限制：连续 30 秒没有字节进展才结束，不会截断仍在传输的另一方向。这样可防止无数据传输的对端使任务和套接字长期停留在 CLOSE-WAIT。UDP 使用 `UdpEndpointPool`。
+TLS 或协议封装的流走 `relay_auto` 的用户态复制路径；进入 Direct 模式的 Vision 可以把底层 socket 交给同一套双向 `splice` 引擎。UDP 走 `UdpEndpointPool`。
 
 ## Reload 与运行时 generation
 
@@ -260,7 +260,7 @@ SIGHUP 为每次尝试单独收集诊断。无论加载和配置校验成功与�
 2. 拒绝新的透明代理准入。
 3. 取消 correlator cell 和 token-bound original，推进 UDP initializer epoch，排空 `Initializing` lease，等待 correlator 及已准入的 commit-pump 工作变空，并排空精确 endpoint retirement。
 4. 编译 generation 的 `RoutingPushPlan`；在下述发布 guard 内，只有 compiled plan、learned facts 变化或数据路径健康需要恢复时才调用 `EbpfBackend::publish_routing_plan(&plan, learned_domains)`。后端选择 inactive slot，暂存由该 generation 持有的 IP/source/MAC/domain 事实 map（使用完整的 256 位谓词值），把生成函数附着到每个相关 target，最后切换 `ROUTING_POLICY_ROOT`。调用成功后，原生显式激活使用已经持有的 backend 重置 mode，用户态再于同一串行边界内发布替代出站 registry、DNS runtime pointer、Router、配置、组与 projection snapshot；root 已提交后 mode reset 失败会提交新代为 degraded，并保持准入 fence。
-   发布后，退役旧 generation，替换其 UDP 与 Selector warm coordinator，并同步健康检查节点、URLTest 组及自定义组检查 URL。已提交但 degraded 的 generation 仍完成这些步骤，仅准入继续保持 fence。
+   节点健康登记、组空闲探测表及自定义组检查 URL 在发布 guard 内与运行时 registry 一起发布。释放 guard 后先唤醒新固定的探测目标，再退役旧 generation、替换其 UDP 与 Selector warm coordinator。已提交但 degraded 的 generation 仍完成这些步骤，仅准入继续保持 fence。
    停止 warm coordinator 会取消可能依赖另一 coordinator 的 retention-reconciliation 等待；coordinator 退出前仍会 abort 并 join 自己派发的子任务。QUIC warm 释放与终止关闭在 client 槽位上串行化，即使未启用原生任务所有权也一样；取消释放不会提前清空槽位，终止关闭仍能取得 client。
 5. 开放 pending 准入，最后重开 NFQUEUE。规则派生 feature bit 存在 policy descriptor 中，不再单独发布到静态 flag map。
 
@@ -294,10 +294,10 @@ Selector 与 UDP warm 所有权仍绑定 generation，见[预热所有权](./gro
 | 进程状态 | `global.log_level`、`global.data_dir`、`global.store_subscribe` |
 | DNS listener | `dns.bind` endpoint 或 transport 的语义变更 |
 | Clash API | `experimental.clash_api.external_controller`、`external_ui`、`secret`、`default_mode`；生效的 `assets.ui.url` 和 `assets.ui.route` |
-| 原生 API | 任意 `experimental.native_api` 变更；生效的 `assets.geodata.geosite`、`assets.geodata.geoip`、`assets.geodata.route` |
+| 原生 API | 任意 `experimental.native_api` 变更；生效的 `assets.geodata.geosite`、`assets.geodata.geoip`、`assets.geodata.route`；`assets.geodata.auto_update`、`assets.geodata.cron`、`assets.geodata.checksum` |
 | 持久化 | `experimental.cache_file.enabled`、`store_dns` |
 | NFQUEUE | `global.nfqueue_enable`，已记录数据路径准入前启动降级时除外（[例外说明](../reference/global.md)） |
-| 健康检查与 TLS | `global.check_interval`、生效的第一个 `global.tcp_check_url`、启用 HTTP 检查时的 `global.tcp_check_http_method`、选中的 `global.udp_check_dns` 目标，或原生 TLS/uTLS 模式切换（参见[健康检查重载语义](../reference/global.md#重载健康检查与-tls-模式)） |
+| 健康检查与 TLS | `global.check_interval`、`global.latency_check_interval`、生效的第一个 `global.tcp_check_url`、启用 HTTP 检查时的 `global.tcp_check_http_method`、选中的 `global.udp_check_dns` 目标，或原生 TLS/uTLS 模式切换（参见[健康检查重载语义](../reference/global.md#重载健康检查与-tls-模式)） |
 
 UI 与 geodata 的生效设置包含从 `assets.route` 继承的值；该默认出口的变更若影响任一启动阶段持有的下载出口，则需重启。`assets.subscription` 默认值与订阅条目设置交由订阅协调处理。
 

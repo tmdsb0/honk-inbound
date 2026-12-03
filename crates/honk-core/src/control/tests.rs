@@ -9,10 +9,10 @@ pub(super) mod support;
 #[cfg(all(feature = "ebpf", target_os = "linux"))]
 use support::KernelUdpReplySocketFactory;
 use support::{
-    FailingUdpTestReplySocketFactory, UdpTestHandler, UdpTestMode, addr, assert_udp_outbound,
-    bytes_of, control_plane, dns_query_payload, serve_test_udp, serve_test_udp_to, udp_test_config,
-    udp_test_forwarder, udp_test_handle, udp_test_handle_with_default_pool,
-    udp_test_handle_with_reply_factory, udp_test_node,
+    FailingUdpTestReplySocketFactory, UdpTestHandler, UdpTestMode, UdpTestReplySocketFactory, addr,
+    assert_udp_outbound, bytes_of, control_plane, dns_query_payload, serve_test_udp,
+    serve_test_udp_to, udp_test_config, udp_test_forwarder, udp_test_handle,
+    udp_test_handle_with_default_pool, udp_test_handle_with_reply_factory, udp_test_node,
 };
 
 mod admission;
@@ -2881,6 +2881,386 @@ async fn udp_node_dead_before_production_dial_has_zero_dials_and_sends() {
     assert_eq!(sends.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
+/// Test double that counts detoured UDP dials. The detoured dial returns a
+/// working transport on purpose: a tripwire, not a claim that the rider may
+/// ride a detour. If production ever calls it for a rider the guard should
+/// have refused, the count exposes it.
+#[derive(Debug)]
+struct DetourTripwireHandler {
+    dials: Arc<std::sync::atomic::AtomicUsize>,
+    detoured_dials: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Debug)]
+struct TripwireTransport {
+    relay: SocketAddr,
+}
+
+#[async_trait::async_trait]
+impl honk_outbound::proxy::PacketTransport for TripwireTransport {
+    fn relay_addr(&self) -> SocketAddr {
+        self.relay
+    }
+
+    async fn send_packet(&self, _data: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    async fn recv_packet(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        std::future::pending().await
+    }
+}
+
+#[async_trait::async_trait]
+impl honk_outbound::proxy::TcpOutbound for DetourTripwireHandler {
+    async fn dial(
+        &self,
+        _node: &Node,
+        _target: SocketAddr,
+        _target_domain: Option<&str>,
+        _connect_timeout: Duration,
+    ) -> anyhow::Result<honk_outbound::proxy::ProxyStream> {
+        anyhow::bail!("TCP dial is not used by the UDP lifecycle tests")
+    }
+}
+
+#[async_trait::async_trait]
+impl honk_outbound::proxy::PacketOutbound for DetourTripwireHandler {
+    async fn dial_udp_transport(
+        &self,
+        _node: &Node,
+        target: SocketAddr,
+        _target_domain: Option<&str>,
+        _connect_timeout: Duration,
+    ) -> anyhow::Result<Arc<dyn honk_outbound::proxy::PacketTransport>> {
+        self.dials
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Arc::new(TripwireTransport { relay: target }))
+    }
+
+    async fn dial_udp_transport_runtime_detoured(
+        &self,
+        _runtime: Arc<honk_outbound::runtime::NodeRuntime>,
+        target: SocketAddr,
+        _target_domain: Option<&str>,
+        _connect_timeout: Duration,
+        _detour: &Arc<honk_outbound::proxy::detour::DetourPath>,
+    ) -> anyhow::Result<Arc<dyn honk_outbound::proxy::PacketTransport>> {
+        self.detoured_dials
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Arc::new(TripwireTransport { relay: target }))
+    }
+}
+
+fn tripwire_test_handle(
+    config: Config,
+    dials: Arc<std::sync::atomic::AtomicUsize>,
+    detoured_dials: Arc<std::sync::atomic::AtomicUsize>,
+) -> ControlPlaneHandle {
+    let router =
+        crate::routing::Router::new(&config.routing.rules, &config.routing.default_outbound)
+            .unwrap();
+    let mut registry = honk_outbound::proxy::ProxyRegistry::new();
+    let handler = Arc::new(DetourTripwireHandler {
+        dials,
+        detoured_dials,
+    });
+    registry.register(
+        honk_outbound::proxy::ProtocolEntry::new(
+            honk_config::types::NodeProtocol::Socks5,
+            handler.clone(),
+        )
+        .with_packet(handler.clone()),
+    );
+    // Shadowsocks rides the same tripwire: its TCP can detour since
+    // Tier 4-2, but its UDP has no detoured dial and is still refused
+    // before dialing by the same guard.
+    registry.register(
+        honk_outbound::proxy::ProtocolEntry::new(
+            honk_config::types::NodeProtocol::SS,
+            handler.clone(),
+        )
+        .with_packet(handler),
+    );
+    // The production endpoint pool binds real UDP reply sockets, which the
+    // sandbox blocks (EPERM); the test pool keeps the flow off real sockets,
+    // the same swap `udp_test_handle` makes.
+    let mut control_plane = ControlPlane::new(
+        config,
+        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+        router,
+        Arc::new(registry),
+        crate::dns::DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
+        udp_test_forwarder(),
+    )
+    .unwrap();
+    control_plane.udp_pool = Arc::new(
+        crate::control::udp_endpoint::UdpEndpointPool::with_reply_socket_factory(
+            1,
+            Arc::new(UdpTestReplySocketFactory),
+        ),
+    );
+    control_plane.spawn_handle()
+}
+
+fn tripwire_socks5_node(name: &str, port: u16) -> Node {
+    let mut node = Node {
+        name: name.into(),
+        outbound: honk_config::node::OutboundConfig::from_protocol(
+            honk_config::types::NodeProtocol::Socks5,
+        ),
+        address: "127.0.0.1".into(),
+        port,
+        ..Default::default()
+    };
+    node.id = node.derive_id();
+    node
+}
+
+fn tripwire_ss_node(name: &str, port: u16) -> Node {
+    let mut node = Node {
+        name: name.into(),
+        outbound: honk_config::node::OutboundConfig::from_protocol(
+            honk_config::types::NodeProtocol::SS,
+        ),
+        address: "127.0.0.1".into(),
+        port,
+        ..Default::default()
+    };
+    node.id = node.derive_id();
+    node
+}
+
+/// A Socks5 rider on a group detour is refused before any dial: the guard in
+/// `prepare_udp_candidates` fails the candidate fast, so neither the
+/// protocol dial nor the detoured dial is attempted. The same rider without
+/// a detour dials normally, proving the flow reaches the dial when the guard
+/// does not apply.
+#[tokio::test]
+async fn udp_group_detour_refuses_non_riding_protocol_before_dialing() {
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let detoured_dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ride = tripwire_socks5_node("ride-socks", 9);
+    let front = tripwire_socks5_node("front-socks", 10);
+    let mut ride_group = Group {
+        name: "ride".into(),
+        policy: honk_config::group::GroupPolicy::Selector,
+        nodes: vec![ride.id],
+        ..Default::default()
+    };
+    ride_group.detour = Some("front".into());
+    let mut config = udp_test_config(
+        "ride",
+        vec![ride.clone(), front.clone()],
+        vec![
+            ride_group,
+            Group {
+                name: "front".into(),
+                policy: honk_config::group::GroupPolicy::Selector,
+                nodes: vec![front.id],
+                ..Default::default()
+            },
+        ],
+    );
+    config.ensure_builtin_nodes();
+    let handle = tripwire_test_handle(config, dials.clone(), detoured_dials.clone());
+    serve_test_udp(&handle).await.unwrap();
+    assert_eq!(
+        dials.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "no protocol dial is attempted for a refused rider"
+    );
+    assert_eq!(
+        detoured_dials.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "the detoured dial is never attempted"
+    );
+
+    // Control: the same rider without a detour dials normally.
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let detoured_dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut config = udp_test_config(
+        "ride",
+        vec![ride.clone(), front.clone()],
+        vec![Group {
+            name: "ride".into(),
+            policy: honk_config::group::GroupPolicy::Selector,
+            nodes: vec![ride.id],
+            ..Default::default()
+        }],
+    );
+    config.ensure_builtin_nodes();
+    let handle = tripwire_test_handle(config, dials.clone(), detoured_dials.clone());
+    serve_test_udp(&handle).await.unwrap();
+    assert_eq!(
+        dials.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "the rider dials when no detour applies"
+    );
+    assert_eq!(
+        detoured_dials.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "no detoured dial without a detour"
+    );
+
+    // Shadowsocks is refused the same way: its TCP can ride a detour, but
+    // its UDP has no detoured dial, so the guard still refuses it before
+    // any dial is attempted.
+    let ss_ride = tripwire_ss_node("ride-ss", 11);
+    let ss_front = tripwire_ss_node("front-ss", 12);
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let detoured_dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut ss_ride_group = Group {
+        name: "ride".into(),
+        policy: honk_config::group::GroupPolicy::Selector,
+        nodes: vec![ss_ride.id],
+        ..Default::default()
+    };
+    ss_ride_group.detour = Some("front".into());
+    let mut config = udp_test_config(
+        "ride",
+        vec![ss_ride.clone(), ss_front.clone()],
+        vec![
+            ss_ride_group,
+            Group {
+                name: "front".into(),
+                policy: honk_config::group::GroupPolicy::Selector,
+                nodes: vec![ss_front.id],
+                ..Default::default()
+            },
+        ],
+    );
+    config.ensure_builtin_nodes();
+    let handle = tripwire_test_handle(config, dials.clone(), detoured_dials.clone());
+    serve_test_udp(&handle).await.unwrap();
+    assert_eq!(
+        dials.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "no protocol dial is attempted for a refused SS rider"
+    );
+    assert_eq!(
+        detoured_dials.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "the detoured dial is never attempted for a refused SS rider"
+    );
+
+    // Control: the same SS rider without a detour dials normally.
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let detoured_dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut config = udp_test_config(
+        "ride",
+        vec![ss_ride.clone(), ss_front.clone()],
+        vec![Group {
+            name: "ride".into(),
+            policy: honk_config::group::GroupPolicy::Selector,
+            nodes: vec![ss_ride.id],
+            ..Default::default()
+        }],
+    );
+    config.ensure_builtin_nodes();
+    let handle = tripwire_test_handle(config, dials.clone(), detoured_dials.clone());
+    serve_test_udp(&handle).await.unwrap();
+    assert_eq!(
+        dials.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "the SS rider dials when no detour applies"
+    );
+    assert_eq!(
+        detoured_dials.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "no detoured dial without a detour"
+    );
+}
+
+/// A handle with the production proxy handlers, not the detour tripwire:
+/// the tripwire returns a working transport without resolving the detour,
+/// so only a real handler can surface an empty-group setup failure.
+fn real_udp_test_handle(config: Config) -> ControlPlaneHandle {
+    let router =
+        crate::routing::Router::new(&config.routing.rules, &config.routing.default_outbound)
+            .unwrap();
+    let mut control_plane = ControlPlane::new(
+        config,
+        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+        router,
+        Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap()),
+        crate::dns::DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
+        udp_test_forwarder(),
+    )
+    .unwrap();
+    // The production endpoint pool binds real UDP reply sockets, which the
+    // sandbox blocks (EPERM); the test pool keeps the flow off real sockets,
+    // the same swap `udp_test_handle` makes.
+    control_plane.udp_pool = Arc::new(
+        crate::control::udp_endpoint::UdpEndpointPool::with_reply_socket_factory(
+            1,
+            Arc::new(UdpTestReplySocketFactory),
+        ),
+    );
+    control_plane.spawn_handle()
+}
+
+/// A Trojan rider on an empty detour group is charged for the setup
+/// failure: the detoured UDP dial resolves the group before any socket,
+/// so two preparations strike-demote the rider in DataUdp. Socks5/SS/VLESS
+/// riders must not be used here: the guard in `prepare_udp_candidates`
+/// refuses them with a plain error that already demotes via the `None` arm.
+#[tokio::test]
+async fn udp_detour_setup_failure_demotes_rider() {
+    let mut ride = Node {
+        name: "ride-trojan".into(),
+        outbound: honk_config::node::OutboundConfig::from_protocol(
+            honk_config::types::NodeProtocol::Trojan,
+        ),
+        address: "127.0.0.1".into(),
+        port: 10443,
+        ..Default::default()
+    };
+    ride.id = ride.derive_id();
+    let mut ride_group = Group {
+        name: "ride".into(),
+        policy: honk_config::group::GroupPolicy::Selector,
+        nodes: vec![ride.id],
+        ..Default::default()
+    };
+    ride_group.detour = Some("empty".into());
+    let mut config = udp_test_config(
+        "ride",
+        vec![ride.clone()],
+        vec![
+            ride_group,
+            Group {
+                name: "empty".into(),
+                policy: honk_config::group::GroupPolicy::Selector,
+                nodes: vec![],
+                ..Default::default()
+            },
+        ],
+    );
+    config.ensure_builtin_nodes();
+    let handle = real_udp_test_handle(config);
+    assert!(
+        !handle
+            .alive_set
+            .is_failure_demoted(ride.id, ProbeDomain::DataUdp, IpVersion::V4),
+        "a fresh rider carries no strike"
+    );
+    serve_test_udp(&handle).await.unwrap();
+    assert!(
+        !handle
+            .alive_set
+            .is_failure_demoted(ride.id, ProbeDomain::DataUdp, IpVersion::V4),
+        "one setup failure is below the two-failure strike threshold"
+    );
+    serve_test_udp(&handle).await.unwrap();
+    assert!(
+        handle
+            .alive_set
+            .is_failure_demoted(ride.id, ProbeDomain::DataUdp, IpVersion::V4),
+        "the second consecutive setup failure must strike-demote the rider"
+    );
+}
+
 #[tokio::test]
 async fn udp_dns_udp_liveness_keeps_explicit_node_selectable_in_production() {
     let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3885,7 +4265,7 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
         is_eligible: Arc::new(|_| true),
         on_dial_error: {
             let errors = errors.clone();
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             })
         },
@@ -4011,7 +4391,7 @@ async fn udp_stagger_drain_counts_error_but_rejection_prevents_winner() {
         is_eligible: Arc::new(|_| true),
         on_dial_error: {
             let errors = errors.clone();
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             })
         },
@@ -4069,7 +4449,7 @@ async fn udp_stagger_authoritative_prepares_only_the_current_node_without_delay(
     let callbacks = UdpStaggerCallbacks {
         allows_target: Arc::new(|_| true),
         is_eligible: Arc::new(|_| true),
-        on_dial_error: Arc::new(|_| panic!("authoritative success must not report an error")),
+        on_dial_error: Arc::new(|_, _| panic!("authoritative success must not report an error")),
         on_attempt: {
             let attempts = attempts.clone();
             Arc::new(move || {
@@ -4127,7 +4507,7 @@ async fn udp_stagger_authoritative_failure_preserves_fixed_metric_zeros() {
         is_eligible: Arc::new(|_| true),
         on_dial_error: {
             let errors = errors.clone();
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             })
         },
@@ -4186,7 +4566,7 @@ async fn udp_stagger_all_dial_failures_report_health_without_cancellation() {
         is_eligible: Arc::new(|_| true),
         on_dial_error: {
             let errors = errors.clone();
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             })
         },
@@ -4252,7 +4632,7 @@ async fn udp_stagger_rechecks_eligibility_before_accepting_prepared_transport() 
                     || !became_ineligible.load(std::sync::atomic::Ordering::SeqCst)
             })
         },
-        on_dial_error: Arc::new(|_| panic!("prepared success is not a dial error")),
+        on_dial_error: Arc::new(|_, _| panic!("prepared success is not a dial error")),
         on_attempt: {
             let attempts = attempts.clone();
             Arc::new(move || {

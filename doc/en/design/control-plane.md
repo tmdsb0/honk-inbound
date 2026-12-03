@@ -243,7 +243,7 @@ new input, and flush pending writes whenever input becomes idle. Each direction
 starts with an 8 KiB buffer; the first read that fills it marks a bulk flow, and that direction then uses a 65,535-byte buffer, so saturated reads fit one maximum AnyTLS frame rather than fragmenting into 8 KiB writes or leaving a one-byte tail (only the first frame is small). Idle and chatty flows never grow, so a held connection costs 16 KiB of copy buffers instead of 128 KiB. Buffering never
 requires the application to send another request or close before its current request leaves.
 
-Both relay paths half-close the peer at first EOF and bound only idle drain time: `DRAIN_DEADLINE` is 30 seconds without a byte of progress. An active survivor may run longer than 30 seconds; a silent survivor cannot pin accepted sockets indefinitely.
+The copy relay starts a 30-second idle window at the first source EOF, before the final flush and write-side shutdown. It samples copy progress every 100 ms but measures idle time with a monotonic clock. If polling is delayed past the deadline, the next poll ends the drain unless it observes a nonempty read or a destination-accepted write. Either renews the window; activity inside a pending transport flush does not. On expiry the totals include only destination-accepted bytes, and cleanup does not wait again for graceful shutdown. Native splice now shares the copy relay's 30-second monotonic idle window.
 
 A client that disappears without FIN or RST is bounded separately: the TPROXY TCP listeners enable TCP keepalive (3600 s idle, 15 s interval, 4 probes) and accepted sockets inherit it. A silent client ends its relay after about an hour; a live idle client answers the probes, so long idle connections stay open. Its error is a client-side `TimedOut`, or `HostUnreachable`/`NetworkUnreachable` when the kernel had a pending ICMP/ARP soft error; all settle Score as cancellation.
 
@@ -261,7 +261,7 @@ After a real relay completes, the TCP owner settles its actual Score outcome and
 
 `splice.rs`: `relay_splice` uses bidirectional zero-copy `splice(2)` and half-close propagation between plain `TcpStream`s. The first splice in each direction probes capability. EINVAL/ENOSYS/EXDEV/EPERM before any bytes are staged trigger lossless copy fallback and set the process-wide latch. Pipe creation failure falls back to copying without setting the latch. **Never restore unidirectional splice** (caused timeouts).
 
-`relay_auto` uses the same select-based copy loop for TLS/protocol-wrapped streams. `vision.rs` lends a Direct Vision carrier's socket to the same bidirectional engine. Both paths half-close the peer at first EOF and bound remaining drain by **idle** `DRAIN_DEADLINE`: 30s without byte progress, never cutting an active survivor. This prevents silent peers pinning tasks/sockets in CLOSE-WAIT. UDP uses `UdpEndpointPool`.
+`relay_auto` copies TLS or protocol-wrapped streams in userspace. A Direct Vision carrier can lend its socket to the same bidirectional splice engine. UDP uses `UdpEndpointPool`.
 
 ## Reload and runtime generations
 
@@ -275,7 +275,7 @@ The common reload transaction normalizes the candidate's effective NFQUEUE value
 2. Reject new transparent admission.
 3. Cancel correlator cells and token-bound originals, advance the UDP initializer epoch, drain `Initializing` leases, wait for the correlator and admitted commit-pump work to become empty, and drain exact endpoint retirements.
 4. Under the publication guards below, call `EbpfBackend::publish_routing_plan(&plan, learned_domains)` when the compiled plan or learned facts changed, or datapath health requires recovery. The backend stages the inactive slot's generation-owned facts and generated functions and switches `ROUTING_POLICY_ROOT` last. A native explicit activation then resets mode using the already-owned backend, before publishing the replacement registry, DNS pointer, router, config, groups and projection. A post-root mode-reset failure commits the new generation as degraded and leaves admission fenced.
-   After publication, retire the old generation, replace its UDP and Selector warm coordinators, and synchronize health-check nodes, URLTest groups and custom group check URLs. A committed-degraded generation still completes these steps; only admission remains fenced.
+   Node health registrations, the group idle-probe table, and custom group check URLs are published under the publication guards with the runtime registry. After releasing those guards, wake newly fixed probe targets, retire the old generation, and replace its UDP and Selector warm coordinators. A committed-degraded generation still completes these steps; only admission remains fenced.
    Stopping a warm coordinator cancels retention-reconciliation waits that could depend on the other coordinator; dispatched child work is still aborted and joined before the coordinator exits. QUIC warm release and terminal close serialize on the client slot, including with native task ownership disabled; cancellation leaves the client available to terminal close.
 5. Reopen pending admission and NFQUEUE last. Rule-derived feature bits live in the policy descriptor, not a separately published static-flags map.
 
@@ -309,10 +309,10 @@ The current process-scoped consumers reject a SIGHUP reload when any of these va
 | Process state | `global.log_level`, `global.data_dir`, `global.store_subscribe` |
 | DNS listener | Semantic `dns.bind` endpoint or transport change |
 | Clash API | `experimental.clash_api.external_controller`, `external_ui`, `secret`, `default_mode`; effective `assets.ui.url` and `assets.ui.route` |
-| Native API | Any `experimental.native_api` change; effective `assets.geodata.geosite`, `assets.geodata.geoip`, `assets.geodata.route` |
+| Native API | Any `experimental.native_api` change; effective `assets.geodata.geosite`, `assets.geodata.geoip`, `assets.geodata.route`; `assets.geodata.auto_update`, `assets.geodata.cron`, `assets.geodata.checksum` |
 | Persistence | `experimental.cache_file.enabled`, `store_dns` |
 | NFQUEUE | `global.nfqueue_enable`, except after a recorded pre-admission startup downgrade ([exception](../reference/global.md)) |
-| Health probes and TLS | `global.check_interval`, the effective first `global.tcp_check_url`, `global.tcp_check_http_method` when HTTP probing is enabled, the selected `global.udp_check_dns` target, or a native TLS/uTLS mode change ([health-check reload semantics](../reference/global.md#reloading-health-checks-and-tls-mode)) |
+| Health probes and TLS | `global.check_interval`, `global.latency_check_interval`, the effective first `global.tcp_check_url`, `global.tcp_check_http_method` when HTTP probing is enabled, the selected `global.udp_check_dns` target, or a native TLS/uTLS mode change ([health-check reload semantics](../reference/global.md#reloading-health-checks-and-tls-mode)) |
 
 The effective UI and geodata settings include the fallback from `assets.route`; changing that fallback requires restart when it changes either startup-owned download route. `assets.subscription` defaults and individual subscription options are handled by subscription reconciliation.
 

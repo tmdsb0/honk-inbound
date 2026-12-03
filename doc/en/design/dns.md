@@ -133,9 +133,9 @@ observe the same typed source, including `PacketRejection::Capacity`.
 
 ### Hosts snapshot
 
-Generation construction reads every repeatable `use_host` source once and merges them in declaration order. `true` selects `/etc/hosts`, whose parser indexes exact names and aliases; a path selects an OxiDNS-compatible exact, domain-suffix, regexp, and keyword rule file. Later definitions replace earlier matching definitions. Exact and longest-suffix lookups take precedence over ordered regexp and keyword matches. Query handling performs no file I/O.
+Generation construction reads every repeatable `use_host` source once and merges them in declaration order. `true` selects `/etc/hosts`, whose parser indexes exact names and aliases; a path selects an OxiDNS-compatible exact, domain-suffix, regexp, and keyword rule file. Later definitions replace earlier matching definitions. Exact and longest-suffix lookups take precedence over ordered regexp and keyword matches. A rule-file target may instead be one domain name: the matched name is then an alias. Loading rejects loops and chains longer than eight aliases after merging all sources. A query composes the CNAME chain with the target's answer from a nested pass through the whole pipeline. Query handling performs no file I/O.
 
-Only IN-class A and AAAA queries use the snapshot. A known name with no address in the requested family returns `NOERROR`/NODATA and never leaks to an upstream. A host answer has a 60-second TTL, bypasses positive cache reuse, and still produces the normal routing-projection outcome. The snapshot is immutable for its generation; edit its source and send SIGHUP to publish a replacement. A load or parse failure aborts startup or the reload before publication.
+Only IN-class A and AAAA queries use the snapshot. An address entry with no address in the requested family returns `NOERROR`/NODATA and never leaks to an upstream. Local address records and generated alias CNAMEs use a 60-second TTL; copied target records retain the target's own TTL policy. Hosts answers bypass positive cache reuse; a nested alias target lookup keeps the caller's cache policy. The composed outcome still passes through normal routing projection. Alias composition preserves the final target's `TC` and full RCODE; an extended error that a non-EDNS client cannot represent becomes `SERVFAIL` without records. Derived queries accept one question, no answer or authority records, and at most one additional OPT, preserving ID, all flags, type, class and exact OPT class/TTL/options while independently encoding its root owner. Unsupported sections fail before target I/O without stripping or original-name fallback. The snapshot is immutable for its generation; edit its source and send SIGHUP to publish a replacement. A load or parse failure aborts startup or the reload before publication.
 
 ### Address-family strategy
 
@@ -171,7 +171,7 @@ nodes and explicitly policy-denied targets skip resolution entirely.
 
 ### DNS routing
 
-Conditions within one rule are ANDed; arguments inside one condition are ORed; each condition can be negated. The compiled condition model covers qname, qtype, request-only source IP, upstream name, and response IP. Rules are evaluated in source order and stop on the first match. An unknown source makes both `sip(...)` and `!sip(...)` false, and response rules reject `sip` during configuration.
+Conditions within one rule are ANDed; arguments inside one condition are ORed; each condition can be negated. The compiled condition model covers qname, qtype, request-only source IP, request-only subscription tag, upstream name, and response IP. Rules are evaluated in source order and stop on the first match. An unknown source makes both `sip(...)` and `!sip(...)` false, and response rules reject `sip` during configuration. Likewise `subtag(...)` and `!subtag(...)` are false for every query except a [node server host](../reference/dns.md#node-server-hosts) lookup, which evaluates only `subtag()` rules.
 
 | Phase | Inputs used by policy | Actions |
 | --- | --- | --- |

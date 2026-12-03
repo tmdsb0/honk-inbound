@@ -623,7 +623,16 @@ impl quinn::AsyncUdpSocket for TransportQuinnSocket {
     }
 
     fn max_receive_segments(&self) -> usize {
-        1
+        // A detour delivers whole UDP datagrams inside a stream transport,
+        // so they are not shrunk to the path MTU: a real edge sent a
+        // 1462-byte datagram while the 1452-byte fronted cap sizes each
+        // receive buffer. quinn sizes receive buffers as
+        // max_udp_payload_size * max_receive_segments, so report 2 segments
+        // to get 2904-byte buffers and stop dropping legitimate datagrams
+        // that exceed the send MTU. This only affects receive buffer sizing;
+        // the adapter still delivers one datagram per poll_recv call and
+        // never coalesces.
+        2
     }
 
     fn may_fragment(&self) -> bool {

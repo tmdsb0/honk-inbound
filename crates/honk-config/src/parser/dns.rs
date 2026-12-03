@@ -286,6 +286,8 @@ pub(super) fn parse_section(
         }
     }
 
+    prune_noncompliant_subtag_rules(&mut cfg, diagnostics);
+
     Ok(cfg)
 }
 
@@ -694,6 +696,7 @@ fn parse_dns_conditions(
         let name = inner.sub(0, open).raw();
         if !matches!(name, "qname" | "qtype" | "sip")
             && !(is_response && matches!(name, "upstream" | "ip"))
+            && !(!is_response && name == "subtag")
         {
             let code = if matches!(name, "sub" | "node" | "subnode") {
                 "unsupported-dns-condition"
@@ -728,7 +731,7 @@ fn parse_dns_conditions(
             );
         }
         let args: Vec<_> = arguments
-            .split(",")
+            .split_pattern_args(",")
             .map(Text::unquote)
             .filter(|arg| !arg.raw().is_empty())
             .collect();
@@ -748,6 +751,14 @@ fn parse_dns_conditions(
                     return Vec::new();
                 };
                 crate::dns::DnsCond::Qtype { not, types }
+            }
+            "subtag" => {
+                let tags = parse_dns_subtag_args(arguments);
+                if tags.is_empty() {
+                    invalid_dns_rule(diagnostics, route_kind, ordinal, "invalid-dns-rule");
+                    return Vec::new();
+                }
+                crate::dns::DnsCond::Subtag { not, tags }
             }
             "sip" => {
                 let args: Vec<_> = args.into_iter().map(|arg| arg.raw().to_owned()).collect();
@@ -772,6 +783,50 @@ fn parse_dns_conditions(
         conds.push(condition);
     }
     conds
+}
+
+/// Drop non-compliant `subtag()` request rules with a warning instead of
+/// failing the load: before `subtag()` was parsed, such a rule was inert, so
+/// a load that used to succeed must keep succeeding with the rule omitted.
+/// Validation stays a hard-fail backstop for hand-built configs.
+fn prune_noncompliant_subtag_rules(cfg: &mut DnsConfig, diagnostics: &mut ParserDiagnostics<'_>) {
+    // Warnings carry each rule's original 1-based position, so collect the
+    // rejections before removing anything.
+    let rejections: Vec<(usize, &'static str, &'static str, &'static str)> = cfg
+        .routing
+        .request
+        .rules
+        .iter()
+        .enumerate()
+        .filter_map(|(index, rule)| {
+            cfg.subtag_rule_rejection(rule)
+                .map(|(code, field, message)| (index, code, field, message))
+        })
+        .collect();
+    if rejections.is_empty() {
+        return;
+    }
+    for &(index, code, field, message) in &rejections {
+        // Built directly, not via `emit`: `emit` stamps the sink's current
+        // entry (the last parsed statement), not this rule's position.
+        let mut warning = DetailedDiagnostic::warning(
+            code,
+            diagnostics.source(),
+            SettingPath::new("dns")
+                .field("routing")
+                .field("request")
+                .field("rules")
+                .index(index + 1)
+                .field(field),
+            SafeValue::Ordinal(index + 1),
+            message,
+        );
+        warning.entry_index = Some(index + 1);
+        diagnostics.output.push(warning);
+    }
+    for &(index, _, _, _) in rejections.iter().rev() {
+        cfg.routing.request.rules.remove(index);
+    }
 }
 
 fn invalid_dns_rule(
@@ -850,6 +905,30 @@ fn parse_dns_qname_args(args: &[Text<'_, '_>]) -> Vec<crate::dns::DnsDomainMatch
         }
     }
     matchers
+}
+
+/// Parse subtag(args) like the group filter: exact, `keyword:` or `regex:`.
+/// Arguments keep their quotes so a quoted argument is an exact tag.
+fn parse_dns_subtag_args(arguments: Text<'_, '_>) -> Vec<crate::dns::DnsTagMatcher> {
+    use crate::dns::DnsTagMatcher;
+    let mut tags = Vec::new();
+    for a in arguments.split_pattern_args(",") {
+        let a = a.trim();
+        let raw = a.raw();
+        let (prefix, matcher): (&str, fn(String) -> DnsTagMatcher) = if raw.starts_with("keyword:")
+        {
+            ("keyword:", DnsTagMatcher::Keyword)
+        } else if raw.starts_with("regex:") {
+            ("regex:", DnsTagMatcher::Regex)
+        } else {
+            ("", DnsTagMatcher::Exact)
+        };
+        let value = a.sub(prefix.len(), raw.len()).trim().unquote().raw();
+        if !value.is_empty() {
+            tags.push(matcher(value.to_owned()));
+        }
+    }
+    tags
 }
 
 /// Parse ip(...) args into (cidrs, geoip_codes).

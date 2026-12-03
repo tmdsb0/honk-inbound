@@ -130,6 +130,25 @@ fn native_api_settings_require_restart() {
 }
 
 #[test]
+fn geodata_schedule_and_checksum_keys_require_restart() {
+    let current = Config::default();
+    for (field, value) in [
+        ("auto_update", serde_json::json!(false)),
+        ("cron", serde_json::json!("0 4 * * *")),
+        ("checksum", serde_json::json!(false)),
+    ] {
+        let mut replacement = current.clone();
+        replacement.assets.geodata =
+            serde_json::from_value(serde_json::json!({ field: value })).unwrap();
+        assert_eq!(
+            restart_required_changes(&current, &replacement),
+            ["assets.geodata"],
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn edits_to_removed_cache_file_keys_do_not_require_restart() {
     let current = Config::default();
     let mut replacement = current.clone();
@@ -505,7 +524,8 @@ fn nested_final_only_leaf_is_health_registered_and_keeps_probe_ownership() {
     let mut config = nested_final_config();
     let primary = config.nodes[0].id;
     let backup = config.nodes[1].id;
-    let alive = AliveDialerSet::new();
+    let unused = config.nodes[2].id;
+    let alive = Arc::new(AliveDialerSet::new());
     sync_health_check_nodes(&alive, &config);
     assert_eq!(
         alive
@@ -513,28 +533,29 @@ fn nested_final_only_leaf_is_health_registered_and_keeps_probe_ownership() {
             .keys()
             .copied()
             .collect::<std::collections::BTreeSet<_>>(),
-        [primary, backup].into_iter().collect()
+        [primary, backup, unused].into_iter().collect()
     );
 
     for group in &mut config.groups {
         group.policy = GroupPolicy::URLTest;
     }
-    alive.sync_urltest_groups(&urltest_group_registrations(&config));
+    alive.sync_idle_groups(&idle_group_registrations(&config));
     assert!(alive.is_probe_suspended(backup));
 
     config.groups[0].policy = GroupPolicy::Selector;
     config.groups[2].groups.push("root".into());
-    alive.sync_urltest_groups(&urltest_group_registrations(&config));
+    alive.sync_idle_groups(&idle_group_registrations(&config));
+    assert!(alive.is_probe_suspended(backup));
+    // A node `final` keeps probing while its groups are idle.
+    GroupManager::with_alive_set(&config.groups, &config.nodes, Some(Arc::clone(&alive)))
+        .publish_selected_probe_nodes();
     assert!(!alive.is_probe_suspended(backup));
 
     config.groups[2].final_outbound = None;
     sync_health_check_nodes(&alive, &config);
-    assert!(!alive.registered_nodes().contains_key(&backup));
+    assert!(alive.registered_nodes().contains_key(&backup));
 
-    for (name, id) in [
-        ("direct", honk_config::config::DIRECT_NODE_ID),
-        ("block", honk_config::config::BLOCK_NODE_ID),
-    ] {
+    for name in ["direct", "block"] {
         config.groups[2].final_outbound = Some(name.into());
         sync_health_check_nodes(&alive, &config);
         assert_eq!(
@@ -543,9 +564,190 @@ fn nested_final_only_leaf_is_health_registered_and_keeps_probe_ownership() {
                 .keys()
                 .copied()
                 .collect::<std::collections::BTreeSet<_>>(),
-            [primary, id].into_iter().collect()
+            [primary, backup, unused].into_iter().collect()
         );
     }
+}
+
+#[test]
+fn ungrouped_nodes_stay_registered_after_reload() {
+    let mut config = Config::default();
+    let grouped = canonical_socks5("grouped", "127.0.0.1", 1, None);
+    let ungrouped = canonical_socks5("ungrouped", "127.0.0.1", 2, None);
+    let grouped_id = grouped.id;
+    let ungrouped_id = ungrouped.id;
+    config.nodes.push(grouped);
+    config.nodes.push(ungrouped);
+    config.groups.push(honk_config::group::Group {
+        name: "g".into(),
+        nodes: vec![grouped_id],
+        ..Default::default()
+    });
+    let alive = Arc::new(AliveDialerSet::new());
+    sync_health_check_nodes(&alive, &config);
+    assert!(alive.registered_nodes().contains_key(&grouped_id));
+    assert!(alive.registered_nodes().contains_key(&ungrouped_id));
+    assert!(alive.is_node_grouped(&grouped_id));
+    assert!(!alive.is_node_grouped(&ungrouped_id));
+
+    // Dropping the group keeps both nodes registered; the grouped set empties.
+    config.groups.clear();
+    sync_health_check_nodes(&alive, &config);
+    assert!(alive.registered_nodes().contains_key(&grouped_id));
+    assert!(alive.registered_nodes().contains_key(&ungrouped_id));
+    assert!(!alive.is_node_grouped(&grouped_id));
+    assert!(!alive.is_node_grouped(&ungrouped_id));
+
+    // Removing a node from the config still unregisters it.
+    config.nodes.retain(|node| node.id != ungrouped_id);
+    sync_health_check_nodes(&alive, &config);
+    assert!(!alive.registered_nodes().contains_key(&ungrouped_id));
+    assert!(alive.registered_nodes().contains_key(&grouped_id));
+
+    // Built-in nodes never register.
+    config.ensure_builtin_nodes();
+    sync_health_check_nodes(&alive, &config);
+    assert!(
+        !alive
+            .registered_nodes()
+            .contains_key(&honk_config::config::DIRECT_NODE_ID)
+    );
+    assert!(
+        !alive
+            .registered_nodes()
+            .contains_key(&honk_config::config::BLOCK_NODE_ID)
+    );
+}
+
+struct RecordingHttpProber {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<uuid::Uuid>>>,
+}
+
+impl honk_outbound::alive::HttpProber for RecordingHttpProber {
+    fn probe_http(
+        &self,
+        node_id: uuid::Uuid,
+        _addr: std::net::SocketAddr,
+        _url: &str,
+        _timeout: std::time::Duration,
+        _cancel: honk_outbound::alive::ProbeCancellation,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = honk_outbound::alive::HttpProbeOutcome>
+                + Send
+                + 'static,
+        >,
+    > {
+        self.calls.lock().unwrap().push(node_id);
+        Box::pin(async {
+            honk_outbound::alive::HttpProbeResult::WarmSuccess(std::time::Duration::from_millis(5))
+                .into()
+        })
+    }
+}
+
+#[tokio::test]
+async fn latency_sweep_probes_ungrouped_nodes() {
+    use honk_outbound::alive::{IpVersion, ProbeDomain};
+    use std::time::Duration;
+
+    let mut config = Config::default();
+    let grouped = canonical_socks5("grouped", "127.0.0.1", 1, None);
+    let ungrouped = canonical_socks5("ungrouped", "127.0.0.1", 2, None);
+    let grouped_id = grouped.id;
+    let ungrouped_id = ungrouped.id;
+    config.nodes.push(grouped);
+    config.nodes.push(ungrouped);
+    config.groups.push(honk_config::group::Group {
+        name: "g".into(),
+        nodes: vec![grouped_id],
+        ..Default::default()
+    });
+    let alive = Arc::new(AliveDialerSet::new());
+    sync_health_check_nodes(&alive, &config);
+    alive.sync_grouped_nodes(&[grouped_id]);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    alive
+        .set_http_probe(
+            Arc::new(RecordingHttpProber {
+                calls: Arc::clone(&calls),
+            }),
+            "http://127.0.0.1/".into(),
+            "HEAD".into(),
+        )
+        .await;
+
+    alive
+        .run_full_latency_sweep_concurrent(
+            Duration::from_secs(1),
+            4,
+            honk_outbound::alive::HEALTH_CYCLE_DEADLINE,
+        )
+        .await;
+
+    let mut probed: Vec<uuid::Uuid> = calls.lock().unwrap().clone();
+    probed.sort();
+    let mut expected = vec![grouped_id, ungrouped_id];
+    expected.sort();
+    assert_eq!(probed, expected);
+    assert!(
+        alive
+            .get_moving_average(grouped_id, ProbeDomain::Tcp, IpVersion::V4)
+            .is_some()
+    );
+    assert!(
+        alive
+            .get_moving_average(ungrouped_id, ProbeDomain::Tcp, IpVersion::V4)
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn manual_probe_writes_back_for_ungrouped_nodes() {
+    use honk_outbound::alive::{HealthMeasurement, HealthObservation, IpVersion, ProbeDomain};
+    use std::time::{Duration, SystemTime};
+
+    let mut config = Config::default();
+    let grouped = canonical_socks5("grouped", "127.0.0.1", 1, None);
+    let ungrouped = canonical_socks5("ungrouped", "127.0.0.1", 2, None);
+    let grouped_id = grouped.id;
+    let ungrouped_id = ungrouped.id;
+    config.nodes.push(grouped);
+    config.nodes.push(ungrouped);
+    config.groups.push(honk_config::group::Group {
+        name: "g".into(),
+        nodes: vec![grouped_id],
+        ..Default::default()
+    });
+    let alive = Arc::new(AliveDialerSet::new());
+    sync_health_check_nodes(&alive, &config);
+    alive.enable_health_history();
+    let sample = HealthObservation::probe(
+        ProbeDomain::Tcp,
+        HealthMeasurement::TcpConnect,
+        IpVersion::V4,
+        Some(Duration::from_millis(1)),
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+    );
+    let ticket = alive.probe_ticket(ungrouped_id);
+    assert!(alive.complete_probe(&ticket, None, sample));
+    assert!(!alive.health_observations(ungrouped_id).is_empty());
+    // Acceptance-state check, not ablation evidence: recording the TCP
+    // latency only passes same_registration, which (None, None) satisfies,
+    // so it would pass even without registration. The observation assertion
+    // above is the ablation evidence.
+    let ticket = alive.probe_ticket(ungrouped_id);
+    assert!(alive.record_manual_probe_latency(
+        &ticket,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        Duration::from_millis(1)
+    ));
+    assert!(
+        alive
+            .get_moving_average(ungrouped_id, ProbeDomain::Tcp, IpVersion::V4)
+            .is_some()
+    );
 }
 
 #[test]
@@ -2157,6 +2359,54 @@ async fn valid_reload_commits() {
     ));
 }
 
+#[cfg(feature = "native-api")]
+#[tokio::test]
+async fn reload_keeps_manual_probe_retention_armed() {
+    use honk_outbound::alive::{HealthMeasurement, HealthObservation, IpVersion, ProbeDomain};
+    use std::time::{Duration, SystemTime};
+
+    let mut config = Config::default();
+    config.ensure_builtin_nodes();
+    config.global.nfqueue_enable = false;
+    config.experimental.native_api.enabled = true;
+    config.experimental.native_api.allow_anonymous_loopback = true;
+    let node = canonical_socks5("reload-probe", "127.0.0.1", 9, None);
+    let node_id = node.id;
+    config.nodes.push(node);
+    config.groups.push(honk_config::group::Group {
+        name: "reload-probe-group".into(),
+        nodes: vec![node_id],
+        ..Default::default()
+    });
+    let mut cp = control_plane(config.clone());
+    let _native = crate::native_api::observation::NativeObservation::attach(&mut cp).await;
+    let sample = |second: u64| {
+        HealthObservation::probe(
+            ProbeDomain::Tcp,
+            HealthMeasurement::TcpConnect,
+            IpVersion::V4,
+            Some(Duration::from_millis(1)),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(second),
+        )
+    };
+    let ticket = cp.alive_set.probe_ticket(node_id);
+    assert!(cp.alive_set.complete_probe(&ticket, None, sample(1)));
+    let mut reloaded = config.clone();
+    reloaded.global.check_tolerance_ms += 1;
+    assert!(
+        cp.apply_runtime_config(reloaded, Default::default(), &DrainTracker::new())
+            .await
+            .accepted()
+    );
+    // A ticket taken after the reload must still complete: the reload
+    // invalidates the old epoch and the probe-state sync re-arms a new one.
+    // Invalidating after the sync used to leave the epoch empty, so every
+    // manual probe after any reload was silently dropped.
+    let ticket = cp.alive_set.probe_ticket(node_id);
+    assert!(cp.alive_set.complete_probe(&ticket, None, sample(2)));
+    assert!(!cp.alive_set.health_observations(node_id).is_empty());
+}
+
 #[tokio::test]
 async fn identical_effective_reload_retains_runtime_identity_and_writes_nothing() {
     let cp = test_cp().await;
@@ -2821,6 +3071,41 @@ async fn changed_hosts_file_rebuilds_reload_snapshot() {
 }
 
 #[tokio::test]
+async fn bad_alias_chain_reload_is_rejected_and_keeps_the_old_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("hosts.rules");
+    std::fs::write(&path, "full:reload.invalid 192.0.2.1\n").unwrap();
+    let cp = test_cp().await;
+    let mut config = Config::default();
+    config.dns.hosts = vec![path.to_string_lossy().into_owned()];
+
+    assert!(
+        cp.apply_runtime_config(config.clone(), Default::default(), &DrainTracker::new())
+            .await
+            .accepted()
+    );
+    let first_forwarder = cp.dns_controller.forwarder();
+    let first = first_forwarder.hosts_snapshot();
+    let first_hosts = first.hosts().unwrap();
+    let first_fingerprint = first.fingerprint();
+
+    std::fs::write(&path, "full:a.test b.test\nfull:b.test a.test\n").unwrap();
+    assert_eq!(
+        cp.apply_runtime_config(config, Default::default(), &DrainTracker::new())
+            .await,
+        ReloadOutcome::Rejected
+    );
+    let second = cp.dns_controller.forwarder().hosts_snapshot();
+
+    assert!(Arc::ptr_eq(
+        &first_forwarder,
+        &cp.dns_controller.forwarder()
+    ));
+    assert_eq!(first_fingerprint, second.fingerprint());
+    assert!(Arc::ptr_eq(&first_hosts, &second.hosts().unwrap()));
+}
+
+#[tokio::test]
 async fn client_subnet_reload_injects_upstream_query() {
     let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let cp = test_cp().await;
@@ -3466,11 +3751,14 @@ fn udp_warm_candidates_do_not_mutate_group_selection_state() {
         ..Default::default()
     };
     let alive = Arc::new(crate::outbound::AliveDialerSet::new());
-    alive.register_urltest_group(
-        "cold-urltest",
-        std::slice::from_ref(&cold.id),
-        Some(Duration::from_secs(60)),
-    );
+    alive.sync_idle_groups(&[honk_outbound::alive::IdleGroupRegistration {
+        name: "cold-urltest".into(),
+        members: vec![cold.id],
+        idle_timeout: Some(Duration::from_secs(60)),
+        kind: honk_outbound::alive::IdleGroupKind::Automatic,
+        tcp_recovery_members: vec![cold.id],
+        udp_recovery_members: vec![cold.id],
+    }]);
     let manager =
         GroupManager::with_alive_set(&config.groups, &config.nodes, Some(Arc::clone(&alive)));
     // Advance LB once and set the fallback pin before observing warm-up.
@@ -3498,7 +3786,7 @@ fn udp_warm_candidates_do_not_mutate_group_selection_state() {
             alive.report_unavailable_forced(fallback_a.id, domain, ipver);
         }
     }
-    assert!(alive.is_urltest_group_idle("cold-urltest"));
+    assert!(alive.is_group_idle("cold-urltest"));
     let runtime = honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap();
 
     assert_eq!(
@@ -3506,7 +3794,7 @@ fn udp_warm_candidates_do_not_mutate_group_selection_state() {
         vec![lb_a.id, lb_b.id, lb_c.id, cold.id, fallback_b.id],
         "per-group top-three plus cold URLTest and the live fallback leaf,              UUID-deduplicated across V4/V6"
     );
-    assert!(alive.is_urltest_group_idle("cold-urltest"));
+    assert!(alive.is_group_idle("cold-urltest"));
     assert_eq!(
         manager
             .get_fallback_selection_for_network("fallback", crate::group::SelectionNetwork::Udp,),

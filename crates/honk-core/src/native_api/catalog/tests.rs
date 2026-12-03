@@ -248,11 +248,15 @@ fn native_reads_do_not_rotate_load_balance_wake_urltest_or_train_score() {
     })
     .collect();
     let alive = Arc::new(AliveDialerSet::new());
-    alive.register_urltest_group(
-        "urltest",
-        &config.groups[1].nodes,
-        Some(Duration::from_secs(60)),
-    );
+    alive.sync_idle_groups(&[honk_outbound::alive::IdleGroupRegistration {
+        name: "urltest".into(),
+        members: config.groups[1].nodes.clone(),
+        idle_timeout: Some(Duration::from_secs(60)),
+        kind: honk_outbound::alive::IdleGroupKind::Automatic,
+        // Config nodes are never builtins, so recovery is the member list.
+        tcp_recovery_members: config.groups[1].nodes.clone(),
+        udp_recovery_members: config.groups[1].nodes.clone(),
+    }]);
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive.clone()));
     let untouched = GroupManager::with_alive_set(
         &config.groups,
@@ -267,7 +271,7 @@ fn native_reads_do_not_rotate_load_balance_wake_urltest_or_train_score() {
             group_value(&manager, group, &identity, &alive, true);
         }
     }
-    assert!(alive.is_urltest_group_idle("urltest"));
+    assert!(alive.is_group_idle("urltest"));
     assert!(
         manager
             .peek_selection("urltest", SelectionNetwork::Tcp)
@@ -286,7 +290,7 @@ fn native_reads_do_not_rotate_load_balance_wake_urltest_or_train_score() {
 }
 
 #[test]
-fn group_health_falls_back_by_member_and_full_measurement_key() {
+fn group_health_falls_back_by_member_and_measurement_key() {
     use honk_outbound::alive::{
         GroupProbeContext, HealthMeasurement, HealthPurpose, HealthState, HealthTransport,
         HealthWarmth, ProbeDomain,
@@ -297,6 +301,9 @@ fn group_health_falls_back_by_member_and_full_measurement_key() {
     for (name, check_url) in [
         ("other", None),
         ("custom", Some("https://example.test/".into())),
+        ("coldcase", None),
+        ("warmcase", None),
+        ("unavailcase", None),
     ] {
         config.groups.push(Group {
             name: name.into(),
@@ -311,106 +318,80 @@ fn group_health_falls_back_by_member_and_full_measurement_key() {
     alive.enable_health_history();
     alive.register_node(node.id, node.name.clone(), "127.0.0.1:1".into());
     let ticket = alive.probe_ticket(node.id);
+    let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    // Node observations. The three http rows share one key
+    // (HttpHeaders/Tcp/Data/IPv4) and differ only in warmth; the live node
+    // row is the unknown one.
     let tcp = HealthObservation::probe(
         ProbeDomain::Tcp,
         HealthMeasurement::TcpConnect,
         IpVersion::V4,
         Some(Duration::from_millis(12)),
-        SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+        at(1),
     );
-    let http = HealthObservation {
-        measurement: HealthMeasurement::HttpHeaders,
-        ..tcp
+    let http_unknown = HealthObservation::probe(
+        ProbeDomain::Tcp,
+        HealthMeasurement::HttpHeaders,
+        IpVersion::V4,
+        Some(Duration::from_millis(388)),
+        at(2),
+    );
+    let http_warm = HealthObservation {
+        warmth: HealthWarmth::Warm,
+        latency: Some(Duration::from_millis(98)),
+        observed_at: at(3),
+        ..http_unknown
+    };
+    let http_cold = HealthObservation {
+        warmth: HealthWarmth::Cold,
+        latency: Some(Duration::from_millis(1200)),
+        observed_at: at(4),
+        ..http_unknown
+    };
+    let http_v6 = HealthObservation {
+        ip_version: IpVersion::V6,
+        latency: Some(Duration::from_millis(12)),
+        observed_at: at(5),
+        ..http_unknown
     };
     let dns = HealthObservation {
         measurement: HealthMeasurement::DnsRoundTrip,
         purpose: HealthPurpose::Dns,
+        latency: Some(Duration::from_millis(12)),
+        observed_at: at(6),
         ..tcp
     };
     let udp_dns = HealthObservation {
         transport: HealthTransport::Udp,
+        latency: Some(Duration::from_millis(12)),
+        observed_at: at(7),
         ..dns
+    };
+    let data_udp_dns = HealthObservation {
+        purpose: HealthPurpose::Data,
+        latency: Some(Duration::from_millis(12)),
+        observed_at: at(8),
+        ..udp_dns
     };
     let global = [
         tcp,
-        http,
-        HealthObservation {
-            warmth: HealthWarmth::Warm,
-            ..http
-        },
-        HealthObservation {
-            ip_version: IpVersion::V6,
-            ..http
-        },
+        http_unknown,
+        http_warm,
+        http_cold,
+        http_v6,
         dns,
         udp_dns,
-        HealthObservation {
-            purpose: HealthPurpose::Data,
-            ..udp_dns
-        },
+        data_udp_dns,
     ];
     for sample in global {
         assert!(alive.complete_probe(&ticket, None, sample));
     }
-    for sample in [http, udp_dns] {
-        assert!(alive.complete_probe(
-            &ticket,
-            Some(GroupProbeContext {
-                group_id: identity.groups["parent"].parse().unwrap(),
-                member_id: node.id,
-            }),
-            HealthObservation {
-                state: HealthState::Unavailable,
-                latency: None,
-                error: Some("probe_failed"),
-                ..sample
-            },
-        ));
-    }
-    let rows = group_health(
-        &manager,
-        manager.group("parent").unwrap(),
-        &identity,
-        &alive,
-    );
-    assert_eq!(rows.len(), global.len());
-    for row in &rows {
-        assert_eq!(row["member_id"], node.id.to_string());
-        assert_eq!(row["resolved_leaf_node_id"], node.id.to_string());
-        let scoped = row["ip_version"] == "ipv4"
-            && row["warmth"] == "cold"
-            && (row["measurement"] == "http_headers"
-                || row["transport"] == "udp" && row["purpose"] == "dns");
-        assert_eq!(row["state"], if scoped { "unavailable" } else { "healthy" });
-        assert_eq!(
-            row["latency_ms"],
-            if scoped { Value::Null } else { json!(12.0) }
-        );
-        for field in ["moving_avg_ms", "avg10_ms"] {
-            assert_eq!(row[field], row["latency_ms"], "{field}");
-        }
-    }
-    for sample in global {
-        assert!(rows.iter().any(|row| {
-            row["transport"] == json!(sample.transport)
-                && row["purpose"] == json!(sample.purpose)
-                && row["measurement"] == json!(sample.measurement)
-                && row["ip_version"]
-                    == if sample.ip_version == IpVersion::V4 {
-                        "ipv4"
-                    } else {
-                        "ipv6"
-                    }
-                && row["warmth"] == json!(sample.warmth)
-        }));
-    }
+
+    // (b) control: with no group rows the node rows are merged.
     let other = group_health(&manager, manager.group("other").unwrap(), &identity, &alive);
     assert_eq!(other.len(), global.len());
-    assert!(
-        other
-            .iter()
-            .all(|row| row["state"] == "healthy" && row["latency_ms"] == json!(12.0))
-    );
+    assert!(other.iter().all(|row| row["state"] == "healthy"));
+    // A group with an explicit check_url never merges node rows.
     assert!(
         group_health(
             &manager,
@@ -420,6 +401,135 @@ fn group_health_falls_back_by_member_and_full_measurement_key() {
         )
         .is_empty()
     );
+
+    // Per-key helper: rows for HttpHeaders/Tcp/Data/IPv4 of this member.
+    fn key_rows<'a>(rows: &'a [Value], member_id: &str) -> Vec<&'a Value> {
+        rows.iter()
+            .filter(|row| {
+                row["member_id"] == member_id
+                    && row["transport"] == "tcp"
+                    && row["purpose"] == "data"
+                    && row["measurement"] == "http_headers"
+                    && row["ip_version"] == "ipv4"
+            })
+            .collect()
+    }
+    let member = node.id.to_string();
+    let group_context = |name: &str| GroupProbeContext {
+        group_id: identity.groups[name].parse().unwrap(),
+        member_id: node.id,
+    };
+
+    // (a) a healthy cold group row suppresses the node rows of any warmth
+    // for the same key (this step ablates: cold != unknown/warm).
+    assert!(alive.complete_probe(
+        &ticket,
+        Some(group_context("coldcase")),
+        HealthObservation {
+            warmth: HealthWarmth::Cold,
+            latency: Some(Duration::from_millis(1400)),
+            observed_at: at(10),
+            ..http_unknown
+        },
+    ));
+    let coldcase = group_health(
+        &manager,
+        manager.group("coldcase").unwrap(),
+        &identity,
+        &alive,
+    );
+    let key = key_rows(&coldcase, &member);
+    assert_eq!(key.len(), 1);
+    assert_eq!(key[0]["warmth"], "cold");
+    assert_eq!(key[0]["state"], "healthy");
+    assert_eq!(key[0]["latency_ms"], json!(1400.0));
+    assert_eq!(coldcase.len(), 6);
+
+    // (c) an unavailable group row (unknown warmth) suppresses the healthy
+    // node rows for the same key; that key's output row is unavailable.
+    // (Does not ablate: both rows are unknown warmth, so the old dedup
+    // already suppressed the node row.)
+    assert!(alive.complete_probe(
+        &ticket,
+        Some(group_context("unavailcase")),
+        HealthObservation {
+            state: HealthState::Unavailable,
+            latency: None,
+            error: Some("probe_failed"),
+            observed_at: at(11),
+            ..http_unknown
+        },
+    ));
+    let unavailcase = group_health(
+        &manager,
+        manager.group("unavailcase").unwrap(),
+        &identity,
+        &alive,
+    );
+    let key = key_rows(&unavailcase, &member);
+    assert_eq!(key.len(), 1);
+    assert_eq!(key[0]["warmth"], "unknown");
+    assert_eq!(key[0]["state"], "unavailable");
+    assert_eq!(key[0]["latency_ms"], Value::Null);
+    assert_eq!(unavailcase.len(), 6);
+
+    // (c1) a healthy warm group row alone suppresses the unknown node row
+    // for the same key (this step ablates: warm != unknown).
+    assert!(alive.complete_probe(
+        &ticket,
+        Some(group_context("warmcase")),
+        HealthObservation {
+            warmth: HealthWarmth::Warm,
+            latency: Some(Duration::from_millis(89)),
+            observed_at: at(12),
+            ..http_unknown
+        },
+    ));
+    let warmcase = group_health(
+        &manager,
+        manager.group("warmcase").unwrap(),
+        &identity,
+        &alive,
+    );
+    let key = key_rows(&warmcase, &member);
+    assert_eq!(key.len(), 1);
+    assert_eq!(key[0]["warmth"], "warm");
+    assert_eq!(key[0]["state"], "healthy");
+    assert_eq!(key[0]["latency_ms"], json!(89.0));
+    assert_eq!(warmcase.len(), 6);
+
+    // (c2) a failed refresh then writes an unavailable group row (unknown
+    // warmth) into a different slot; the warm healthy row stays, so the
+    // panel keeps showing it (stale-healthy). This pins storage behaviour,
+    // not the catalog fix, so it does not ablate.
+    assert!(alive.complete_probe(
+        &ticket,
+        Some(group_context("warmcase")),
+        HealthObservation {
+            state: HealthState::Unavailable,
+            latency: None,
+            error: Some("probe_failed"),
+            observed_at: at(13),
+            ..http_unknown
+        },
+    ));
+    let warmcase = group_health(
+        &manager,
+        manager.group("warmcase").unwrap(),
+        &identity,
+        &alive,
+    );
+    let key = key_rows(&warmcase, &member);
+    assert_eq!(key.len(), 2);
+    assert!(key.iter().any(|row| row["warmth"] == "warm"
+        && row["state"] == "healthy"
+        && row["latency_ms"] == json!(89.0)));
+    assert!(key.iter().any(|row| row["warmth"] == "unknown"
+        && row["state"] == "unavailable"
+        && row["latency_ms"] == Value::Null));
+    assert_eq!(warmcase.len(), 7);
+
+    // Group observations must not leak into the node collections.
     assert_eq!(alive.health_observations(node.id), global);
 }
 

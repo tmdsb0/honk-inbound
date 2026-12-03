@@ -216,6 +216,10 @@ impl AliveDialerSet {
 
             let mut family_ok = false;
             let mut family_failed = false;
+            // A family whose addresses were all locally refused carries no
+            // node evidence either way; without this marker the end-of-family
+            // failure below would charge the node for a local refusal.
+            let mut family_refused_only = true;
             for a in family_addrs {
                 let outcome = prober
                     .probe_http(node_id, *a, &check_url, timeout, cancel.clone())
@@ -252,14 +256,22 @@ impl AliveDialerSet {
                         );
                         any_ok = true;
                         family_ok = true;
+                        family_refused_only = false;
                         break;
                     }
                     HttpProbeResult::LocalRefusal(error) => {
+                        // Cancellation still aborts the probe outright; any
+                        // other local refusal only skips this address so the
+                        // remaining addresses and the other family still run.
+                        if error == crate::proxy::PacketRejection::Cancelled {
+                            return any_ok;
+                        }
                         tracing::debug!(%error, "HTTP health probe locally refused");
-                        return any_ok;
+                        continue;
                     }
                     HttpProbeResult::SetupFailure(error) => {
                         family_failed = true;
+                        family_refused_only = false;
                         tracing::debug!(
                             "HTTP health check establishment failed for node '{}' via {}: {}",
                             node_name,
@@ -269,6 +281,7 @@ impl AliveDialerSet {
                     }
                     HttpProbeResult::ExchangeFailure(error) => {
                         family_failed = true;
+                        family_refused_only = false;
                         tracing::debug!(
                             "HTTP health check warm exchange failed for node '{}' via {}: {}",
                             node_name,
@@ -278,7 +291,7 @@ impl AliveDialerSet {
                     }
                 }
             }
-            if !family_ok {
+            if !family_ok && !family_refused_only {
                 self.apply_probe_result(node_id, Some(registered), ProbeDomain::Tcp, ipver, None);
             }
         }
@@ -355,6 +368,10 @@ impl AliveDialerSet {
 
         let mut any_ok = false;
         let mut failed = false;
+        // All addresses locally refused carries no node evidence; without
+        // this marker the loop-end failure below would charge the member
+        // for a local refusal.
+        let mut refused_only = true;
         for a in addrs.into_iter().take(3) {
             let outcome = prober
                 .probe_http(leaf, a, url, timeout, cancel.clone())
@@ -386,14 +403,22 @@ impl AliveDialerSet {
                     );
                     self.record_url_probe_success(tag, url, elapsed);
                     any_ok = true;
+                    refused_only = false;
                     break;
                 }
                 HttpProbeResult::LocalRefusal(error) => {
+                    // Cancellation still aborts the probe outright; any other
+                    // local refusal only skips this address so the remaining
+                    // addresses still run.
+                    if error == crate::proxy::PacketRejection::Cancelled {
+                        return false;
+                    }
                     tracing::debug!(%error, "Custom HTTP health probe locally refused");
-                    return false;
+                    continue;
                 }
                 HttpProbeResult::SetupFailure(error) => {
                     failed = true;
+                    refused_only = false;
                     tracing::debug!(
                         "HTTP health check establishment failed for member '{}' (leaf '{}') via {} (url={}): {}",
                         tag,
@@ -405,6 +430,7 @@ impl AliveDialerSet {
                 }
                 HttpProbeResult::ExchangeFailure(error) => {
                     failed = true;
+                    refused_only = false;
                     tracing::debug!(
                         "HTTP health check warm exchange failed for member '{}' (leaf '{}') via {} (url={}): {}",
                         tag,
@@ -416,7 +442,7 @@ impl AliveDialerSet {
                 }
             }
         }
-        if !any_ok {
+        if !any_ok && !refused_only {
             tracing::debug!(
                 "Member '{}' (leaf '{}') failed HTTP health check against custom URL '{}'",
                 tag,

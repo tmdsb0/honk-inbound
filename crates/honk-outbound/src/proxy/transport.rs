@@ -65,18 +65,20 @@ pub(crate) async fn wrap_transport(
     node: &Node,
     tcp: Option<TcpStream>,
     connect_timeout: std::time::Duration,
-    detour: Option<&DetourPath>,
+    detour: Option<&std::sync::Arc<DetourPath>>,
+    ctx: &crate::proxy::detour::DetourDialCtx,
 ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
     if node.is_xhttp() {
         let owner = crate::runtime::NodeRuntime::try_ephemeral_guarded(node)?;
         let runtime = owner.runtime();
-        let stream = wrap_transport_runtime(&runtime, tcp, connect_timeout, detour).await?;
+        let stream = wrap_transport_runtime(&runtime, tcp, connect_timeout, detour, ctx).await?;
         return Ok(Box::new(crate::proxy::RuntimeOwnedIo {
             inner: stream,
             _owner: owner,
         }));
     }
-    let stream = maybe_tls_wrap(node, tcp, connect_timeout, detour).await?;
+    let stream =
+        maybe_tls_wrap(node, tcp, connect_timeout, detour.map(|d| d.as_ref()), ctx).await?;
     wrap_after_tls(node, stream).await
 }
 
@@ -85,10 +87,11 @@ pub(crate) async fn wrap_transport_runtime(
     runtime: &std::sync::Arc<crate::runtime::NodeRuntime>,
     tcp: Option<TcpStream>,
     connect_timeout: std::time::Duration,
-    detour: Option<&DetourPath>,
+    detour: Option<&std::sync::Arc<DetourPath>>,
+    ctx: &crate::proxy::detour::DetourDialCtx,
 ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
     let (stream, preparation) =
-        prepare_transport_runtime(runtime, tcp, connect_timeout, detour).await?;
+        prepare_transport_runtime(runtime, tcp, connect_timeout, detour, ctx).await?;
     preparation.commit()?;
     Ok(stream)
 }
@@ -99,13 +102,49 @@ pub(crate) async fn prepare_transport_runtime(
     runtime: &std::sync::Arc<crate::runtime::NodeRuntime>,
     tcp: Option<TcpStream>,
     connect_timeout: std::time::Duration,
-    detour: Option<&DetourPath>,
+    detour: Option<&std::sync::Arc<DetourPath>>,
+    ctx: &crate::proxy::detour::DetourDialCtx,
 ) -> anyhow::Result<(Box<dyn AsyncReadWrite>, TransportPreparation)> {
     if let Some(xhttp) = &runtime.xhttp {
-        let (stream, preparation) = xhttp.prepare(runtime, tcp, connect_timeout).await?;
+        // A flow riding a detour other than the node's own must not use the
+        // node's shared carriers: a session opened through one front would
+        // serve a flow meant for another path. Give it a private runtime
+        // with fresh pools, the same shape AnyTLS uses for its detoured
+        // dials. A flow riding the node's own bound detour follows the same
+        // fixed front the shared pool already uses, so it keeps pooling.
+        // The private runtime's pools never get bind_dial_admission, so its
+        // demand dials fall back to ambient admission; harmless here, the
+        // same shape as the AnyTLS private pool.
+        let bound = runtime.detour();
+        let own_detour = detour.is_some_and(|d| {
+            bound
+                .as_ref()
+                .is_some_and(|bound| std::sync::Arc::ptr_eq(d, bound))
+        });
+        let transport = match detour {
+            Some(_) if !own_detour => xhttp::XhttpRuntime::new(&runtime.node)
+                .expect("an XHTTP runtime implies an XHTTP node"),
+            _ => std::sync::Arc::clone(xhttp),
+        };
+        let (stream, preparation) = transport
+            .prepare(
+                runtime,
+                tcp,
+                connect_timeout,
+                detour.map(std::sync::Arc::clone),
+                *ctx,
+            )
+            .await?;
         return Ok((stream, TransportPreparation(Some(preparation))));
     }
-    let stream = maybe_tls_wrap(&runtime.node, tcp, connect_timeout, detour).await?;
+    let stream = maybe_tls_wrap(
+        &runtime.node,
+        tcp,
+        connect_timeout,
+        detour.map(|d| d.as_ref()),
+        ctx,
+    )
+    .await?;
     Ok((
         wrap_after_tls(&runtime.node, stream).await?,
         TransportPreparation::none(),
@@ -142,8 +181,9 @@ pub(crate) async fn maybe_tls_wrap(
     tcp: Option<TcpStream>,
     connect_timeout: std::time::Duration,
     detour: Option<&DetourPath>,
+    ctx: &crate::proxy::detour::DetourDialCtx,
 ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
-    match maybe_tls_wrap_concrete(node, tcp, connect_timeout, detour).await? {
+    match maybe_tls_wrap_concrete(node, tcp, connect_timeout, detour, ctx).await? {
         MaybeTls::Tls(stream) => Ok(Box::new(crate::tls::BatchRead::new(stream))),
         MaybeTls::Plain(stream) => Ok(stream),
     }
@@ -162,6 +202,7 @@ pub(crate) async fn maybe_tls_wrap_concrete(
     tcp: Option<TcpStream>,
     connect_timeout: std::time::Duration,
     detour: Option<&DetourPath>,
+    ctx: &crate::proxy::detour::DetourDialCtx,
 ) -> anyhow::Result<MaybeTls> {
     let tls = node.tls().unwrap();
     if !tls.alpn.is_empty()
@@ -175,7 +216,8 @@ pub(crate) async fn maybe_tls_wrap_concrete(
     // A node that names a detour must ride it. Dialling the direct path
     // because the binding is missing would send its traffic out of the real
     // interface while looking like a normal connection.
-    crate::proxy::detour::ensure_bound(node, detour)?;
+    crate::proxy::detour::ensure_bound(node, detour)
+        .map_err(|error| crate::proxy::detour::wrap_unbound_detour(error, node, ctx.hop))?;
     let address = endpoint_address(node);
     // The dialled peer rides along with the carrier: a detour hands back a
     // chained carrier (a byte stream), not a socket, so `peer_addr()` cannot
@@ -185,13 +227,14 @@ pub(crate) async fn maybe_tls_wrap_concrete(
         if let Some(path) = detour {
             let endpoints = crate::proxy::detour::resolve_endpoints(&address).await?;
             let (stream, endpoint) = path
-                .connect_raced(&endpoints, connect_timeout)
+                .connect_raced(&endpoints, connect_timeout, ctx)
                 .await
                 .map_err(|error| {
-                    anyhow::anyhow!(
+                    let context = format!(
                         "node {}: detour could not reach {address}: {error}",
                         node.name
-                    )
+                    );
+                    error.context(context)
                 })?;
             // The block's error type has to be pinned here: the detour dial
             // returns before the surrounding `?` conversions have anything to
@@ -233,14 +276,24 @@ pub(crate) async fn maybe_tls_wrap_concrete(
                 tcp.peer_addr()?
             };
             let tcp = ObservedTcp::new_carrier(tcp);
-            let chrome = crate::tls::chrome_mode();
+            let fingerprint = crate::tls::fingerprint_for_node(node);
+            // Chromium fingerprints lead with the MLKEM hybrid key share;
+            // other fingerprints (iOS/Safari/Firefox) lead with X25519 only,
+            // which servers that reject the hybrid group require. Without an
+            // explicit per-node fingerprint the historical hybrid-first
+            // default stands.
+            let hybrid_first = crate::tls::reality_hybrid_first(node);
             let mut tls_stream = match crate::reality::reality_connect_with_key_shares(
-                tcp, &reality, chrome, true, alpn,
+                tcp,
+                &reality,
+                fingerprint,
+                hybrid_first,
+                alpn,
             )
             .await
             {
                 Ok(stream) => stream,
-                Err(error) if error.is::<crate::reality::RealityMaskCertificate>() => {
+                Err(error) if crate::reality::reality_mask_certificate(&error) => {
                     // The failed handshake has dropped its SSL/TCP before admission
                     // transfers. Supplied sockets cannot spend another dial's credit.
                     let replacement = async {
@@ -262,11 +315,12 @@ pub(crate) async fn maybe_tls_wrap_concrete(
                         let tcp = match detour {
                             Some(path) => ObservedTcp::new_carrier(
                                 crate::transport_quality::tcp::Carrier::Chained(
-                                    path.connect(peer, budget).await.map_err(|error| {
-                                        std::io::Error::other(format!(
+                                    path.connect(peer, budget, ctx).await.map_err(|error| {
+                                        let context = format!(
                                             "node {}: detour could not re-dial {peer}: {error}",
                                             node.name
-                                        ))
+                                        );
+                                        error.context(context)
                                     })?,
                                 ),
                             ),
@@ -280,7 +334,18 @@ pub(crate) async fn maybe_tls_wrap_concrete(
                             ),
                         };
                         crate::reality::reality_connect_with_key_shares(
-                            tcp, &reality, chrome, false, alpn,
+                            tcp,
+                            &reality,
+                            fingerprint,
+                            // The retry flips the first attempt's key shares.
+                            // The flip runs in both directions: hybrid-first
+                            // to classical, and X25519-only to hybrid for
+                            // fingerprints that lead with X25519; keep the
+                            // expression instead of a literal so it stays
+                            // correct if the first attempt's default ever
+                            // changes.
+                            !hybrid_first,
+                            alpn,
                         )
                         .await
                     };

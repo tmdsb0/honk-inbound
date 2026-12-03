@@ -36,6 +36,76 @@ impl TcpOutbound for MockHandler {
     }
 }
 
+/// Mock handler that panics while dialling the node named "panic", so a
+/// group probe can lose one member task to a panic.
+struct PanickingMemberHandler;
+
+#[async_trait::async_trait]
+impl TcpOutbound for PanickingMemberHandler {
+    async fn dial(
+        &self,
+        node: &Node,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        _connect_timeout: Duration,
+    ) -> anyhow::Result<ProxyStream> {
+        if node.name == "panic" {
+            panic!("group member probe panicked");
+        }
+        let stream = tokio::net::TcpStream::connect(target).await?;
+        Ok(ProxyStream {
+            stream: Box::new(stream),
+            target_addr: target,
+            target_domain: target_domain.map(|s| s.to_string()),
+        })
+    }
+}
+
+/// Mock handler that also accepts a detour leg: the default
+/// `dial_runtime_detoured` refuses, but detour-capable protocols (SS TCP,
+/// VLESS, ...) open the leg through the front. The gate under test is keyed
+/// on the group-detour parameter, not on the handler's path, so this models
+/// a capable protocol by dialling the target directly.
+struct FrontedMockHandler;
+
+#[async_trait::async_trait]
+impl TcpOutbound for FrontedMockHandler {
+    async fn dial(
+        &self,
+        node: &Node,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        _connect_timeout: Duration,
+    ) -> anyhow::Result<ProxyStream> {
+        if node.name == "bad" {
+            return Err(anyhow!("simulated dial failure"));
+        }
+        let stream = tokio::net::TcpStream::connect(target).await?;
+        Ok(ProxyStream {
+            stream: Box::new(stream),
+            target_addr: target,
+            target_domain: target_domain.map(|s| s.to_string()),
+        })
+    }
+
+    async fn dial_runtime_detoured(
+        &self,
+        runtime: Arc<crate::runtime::NodeRuntime>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        connect_timeout: Duration,
+        _detour: &Arc<crate::proxy::detour::DetourPath>,
+    ) -> anyhow::Result<ProxyStream> {
+        self.dial(
+            runtime.node.as_ref(),
+            target,
+            target_domain,
+            connect_timeout,
+        )
+        .await
+    }
+}
+
 struct DelayedDialHandler {
     delay: Duration,
 }
@@ -975,4 +1045,136 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
         alive_set.record_dial_failure(member.id, ProbeDomain::Tcp, IpVersion::V4);
         assert!(alive_set.is_failure_demoted(member.id, ProbeDomain::Tcp, IpVersion::V4));
     }
+}
+
+/// A group member whose probe task panics must not fail the shared health
+/// mode: the surviving member's result stays, and health checks keep working.
+#[tokio::test]
+async fn group_probe_member_panic_does_not_fail_health_mode() {
+    let addr = spawn_mock_http_server().await;
+    let url = format!("http://{addr}/");
+    let mut registry = ProxyRegistry::new();
+    registry.register(crate::proxy::ProtocolEntry::new(
+        NodeProtocol::Socks5,
+        Arc::new(PanickingMemberHandler),
+    ));
+    let registry = Arc::new(registry);
+    let alive_set = Arc::new(AliveDialerSet::new());
+    let members = vec![make_node("good"), make_node("panic")];
+    let runtime = Arc::new(crate::runtime::OutboundRuntimeRegistry::build(&members).unwrap());
+    // A real shared cancel: `Default::default()` carries no health mode,
+    // so a cleanup failure through it would be a no-op and the bug
+    // unobservable.
+    let cancel = alive_set.acquire_health_probe().unwrap().cancellation();
+    let results = urltest_group_impl(
+        &members,
+        &runtime,
+        &registry,
+        &alive_set,
+        &url,
+        Duration::from_secs(5),
+        None,
+        cancel,
+        None,
+    )
+    .await;
+    assert!(
+        results
+            .iter()
+            .any(|(name, result)| name == "good" && result.is_ok()),
+        "the surviving member's result must still be collected: {results:?}"
+    );
+    assert!(
+        alive_set.acquire_health_probe().is_ok(),
+        "a panicking group member must not fail the shared health mode"
+    );
+}
+
+/// T7: a Clash group delay measured through a group front returns its
+/// latency to the caller but must not change the node's latency record;
+/// the same measurement with no front still records.
+#[tokio::test]
+async fn urltest_group_fronted_delay_does_not_record_node_latency() {
+    let addr = spawn_mock_http_server().await;
+    let url = format!("http://{addr}/");
+    let front = make_node("front");
+    let member = make_node("good");
+    let mut registry = ProxyRegistry::new();
+    registry.register(crate::proxy::ProtocolEntry::new(
+        NodeProtocol::Socks5,
+        Arc::new(FrontedMockHandler),
+    ));
+    let registry = Arc::new(registry);
+    let alive_set = Arc::new(AliveDialerSet::new());
+    let generation = Arc::new(
+        crate::runtime::OutboundRuntimeRegistry::build(&[front.clone(), member.clone()]).unwrap(),
+    );
+    let group = honk_config::group::Group {
+        id: uuid::Uuid::new_v4(),
+        name: "fronted".into(),
+        policy: honk_config::group::GroupPolicy::URLTest,
+        nodes: vec![member.id],
+        ..Default::default()
+    };
+    let group_manager = Arc::new(GroupManager::new(&[group], std::slice::from_ref(&member)));
+    let members = vec![member.clone()];
+    let moving_average =
+        || alive_set.get_moving_average(member.id, ProbeDomain::Tcp, IpVersion::V4);
+    let last_latency = || alive_set.get_last_latency(member.id, ProbeDomain::Tcp, IpVersion::V4);
+
+    assert_eq!(moving_average(), None);
+
+    // A direct group measurement still records.
+    let results = urltest_group_with_feedback(
+        &members,
+        &generation,
+        &registry,
+        &alive_set,
+        &url,
+        Duration::from_secs(5),
+        Arc::clone(&group_manager),
+        Default::default(),
+        None,
+    )
+    .await;
+    assert!(
+        results[0].1.is_ok(),
+        "direct group measurement must succeed: {:?}",
+        results[0].1
+    );
+    let direct_average = moving_average();
+    assert!(
+        direct_average.is_some(),
+        "direct group measurement must record latency"
+    );
+    let direct_last = last_latency();
+    assert!(direct_last.is_some());
+
+    // The same measurement through the group's front still returns its
+    // latency to the caller, but must leave the node record untouched.
+    let detour = Some(Arc::new(DetourPath::new(
+        Arc::clone(&registry),
+        Arc::clone(&generation),
+        front.id,
+        NodeProtocol::Socks5,
+    )));
+    let results = urltest_group_with_feedback(
+        &members,
+        &generation,
+        &registry,
+        &alive_set,
+        &url,
+        Duration::from_secs(5),
+        group_manager,
+        Default::default(),
+        detour,
+    )
+    .await;
+    assert!(
+        results[0].1.is_ok(),
+        "fronted group measurement must succeed: {:?}",
+        results[0].1
+    );
+    assert_eq!(moving_average(), direct_average);
+    assert_eq!(last_latency(), direct_last);
 }

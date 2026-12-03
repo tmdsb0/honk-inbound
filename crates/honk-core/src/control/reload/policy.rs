@@ -94,6 +94,9 @@ pub(crate) fn restart_required_changes(
     if old_global.check_interval_secs != new_global.check_interval_secs {
         changed.push(field!("global.check_interval"));
     }
+    if old_global.latency_check_interval_secs != new_global.latency_check_interval_secs {
+        changed.push(field!("global.latency_check_interval"));
+    }
     let old_http = http_probe_inputs(old_global);
     let new_http = http_probe_inputs(new_global);
     if old_http.map(|input| input.0) != new_http.map(|input| input.0) {
@@ -172,6 +175,9 @@ pub(crate) fn restart_required_changes(
     }
     if current.experimental.native_api != candidate.experimental.native_api {
         changed.push(field!("experimental.native_api"));
+    }
+    if current.assets.geodata != candidate.assets.geodata {
+        changed.push(field!("assets.geodata"));
     }
     if serde_json::to_value(&current.experimental.cache_file).ok()
         != serde_json::to_value(&candidate.experimental.cache_file).ok()

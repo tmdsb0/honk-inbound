@@ -8,8 +8,9 @@ use axum::{
 use honk_config::{Config, node::Node};
 use honk_outbound::{
     alive::{
-        GroupProbeContext, HealthMeasurement, HealthObservation, HealthPurpose, HealthState,
-        HealthTransport, HealthWarmth, IpVersion, ProbeDomain, ProbeMeasurement, ProbeTicket,
+        AliveDialerSet, GroupProbeContext, HealthMeasurement, HealthObservation, HealthPurpose,
+        HealthState, HealthTransport, HealthWarmth, IpVersion, ProbeDomain, ProbeMeasurement,
+        ProbeTicket,
     },
     group::{GroupManager, GroupMember, SelectionNetwork},
     runtime::OutboundRuntimeRegistry,
@@ -363,6 +364,21 @@ impl ProbeService {
         tokio::spawn(async move {
             let mut jobs = JoinSet::new();
             let mut clean = true;
+            // The node sweep lives in the outbound health loop; front-group
+            // observations refresh here, where the manual probe planning path
+            // lives. The interval is read once at start — restart-required,
+            // like the health loop's own interval.
+            let latency_interval = {
+                let config = state.config.read().await;
+                Duration::from_secs(config.global.latency_check_interval_secs)
+                    .max(Duration::from_secs(1))
+            };
+            let mut latency_ticker = tokio::time::interval_at(
+                tokio::time::Instant::now() + latency_interval,
+                latency_interval,
+            );
+            latency_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut refresh: Option<JoinHandle<()>> = None;
             loop {
                 if *stop.borrow() {
                     break;
@@ -402,7 +418,24 @@ impl ProbeService {
                         let state = Arc::clone(&state);
                         jobs.spawn(async move { owner.run_job(&state, job, cancel).await });
                     }
+                    _ = latency_ticker.tick() => {
+                        // At most one refresh runs at a time; a slow cycle
+                        // skips the next tick instead of queueing. A paused
+                        // service skips the tick as well.
+                        if owner.running()
+                            && refresh.as_ref().is_none_or(|task| task.is_finished())
+                        {
+                            let state = Arc::clone(&state);
+                            let cancel = owner.gate.lock().cancel.subscribe();
+                            refresh = Some(tokio::spawn(async move {
+                                run_front_group_refresh(&state, cancel).await;
+                            }));
+                        }
+                    }
                 }
+            }
+            if let Some(task) = refresh {
+                task.abort();
             }
             {
                 let mut gate = owner.gate.lock();
@@ -514,6 +547,65 @@ impl ProbeService {
         };
         self.operations.fail(id, code, message, details);
         Ok(())
+    }
+}
+
+/// Refresh group observations for every group whose flows ride a front.
+///
+/// One manual-style HTTP group probe per front group, reusing the manual
+/// probe planning path, so each result lands in group observations only —
+/// never in node collections. Front-free groups are skipped: their path
+/// latency is the node latency the node sweep already refreshed, and the
+/// panel falls back to the global observations for them.
+///
+/// HTTP is the only probe kind that rides the front (`wire::attempt_wire`
+/// connects raw for `TcpConnect`); without a configured check URL the plan
+/// cannot be built and the group is skipped. Groups are probed one at a
+/// time; a slow cycle is skipped by the caller's ticker rather than queued.
+pub(crate) async fn run_front_group_refresh(state: &Arc<NativeState>, stop: watch::Receiver<bool>) {
+    if state.require_running().is_err() {
+        return;
+    }
+    let config: Arc<Config> = state.config.read().await.clone();
+    let identity = state.observation.core.catalog.snapshot();
+    let front: Vec<(String, String)> = identity
+        .groups
+        .iter()
+        .filter(|(name, _)| crate::control::node_detour::group_has_detour(&config, name))
+        .map(|(name, id)| (name.clone(), id.clone()))
+        .collect();
+    for (name, group_id) in front {
+        if *stop.borrow() || state.require_running().is_err() {
+            return;
+        }
+        let request = ProbeRequest {
+            target: Target::Group {
+                group_id: group_id.clone(),
+            },
+            kind: Kind::Http,
+            transport: vec![Transport::Tcp],
+            ip_version: RequestedFamily::Any,
+            warmth: Warmth::Warm,
+            members: None,
+        };
+        if planning::validate(&request).is_err() {
+            continue;
+        }
+        let deadline = Instant::now() + DEADLINE;
+        let Ok(plan) = capture(state, request).await else {
+            tracing::debug!(group = %name, "skipping front-group refresh: plan refused");
+            continue;
+        };
+        let Ok(mut plan) = prepare(plan).await else {
+            tracing::debug!(group = %name, "skipping front-group refresh: preparation refused");
+            continue;
+        };
+        if execute(state, &mut plan, deadline, stop.clone())
+            .await
+            .is_err()
+        {
+            tracing::warn!(group = %name, "front-group refresh cleanup failed");
+        }
     }
 }
 

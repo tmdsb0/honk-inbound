@@ -226,10 +226,33 @@ static DESCRIPTORS: &[ProtocolDescriptor] = &[
     },
 ];
 
+/// Whether the node carries UDP over its own protocol.
+///
+/// The fork has no `Chain` protocol, so there is no tunneled exit to consider;
+/// UDP capability is the per-protocol descriptor predicate.
+#[inline]
+pub fn node_carries_udp(node: &Node) -> bool {
+    (descriptor(node.protocol()).supports_udp)(node)
+}
+
 /// Target policy only; absent UDP capability is handled separately by callers.
 pub fn udp_target_allowed(node: &Node, port: u16) -> bool {
     node.vless()
         .is_none_or(|vless| !vless.udp_enabled() || vless.udp_path(port).is_some())
+}
+
+/// Whether the node names its own detour and so cannot serve as a UDP
+/// detour front.
+///
+/// Shadowsocks and SOCKS5 refuse a UDP dial up front when the node names a
+/// detour (see the guards in the Shadowsocks UDP transport and the SOCKS5
+/// UDP opener): the packet would leave the real interface while the TCP
+/// path rides the front. `direct` names no detour and is exempt, exactly
+/// like the leaf guards; every other protocol rides its own detour, so only
+/// these two are excluded.
+pub fn own_detour_blocks_udp_front(node: &Node) -> bool {
+    matches!(node.protocol(), NodeProtocol::SS | NodeProtocol::Socks5)
+        && node.detour_name().is_some_and(|name| name != "direct")
 }
 
 pub fn descriptor(protocol: NodeProtocol) -> &'static ProtocolDescriptor {

@@ -125,7 +125,7 @@ proxies:
 - 也识别 `masque://host:port` 形式的手写分享链接；WARP 所需的密钥等字段请以订阅 YAML 提供。
 - 内置网页界面（本组织编译的 doona `v0.1.0-rc.4`）支持对 MASQUE 节点做延迟测试。探针使用独立的高位 TUN 槽位，不会抢占业务隧道的 TUN 设备与默认路由。
 - 一个 MASQUE tunnel 就是一条到端点的 carrier 连接，因此**每条路径各自持有 tunnel**（各自的 TUN 设备与默认路由 metric）。走前置与直连的流量不会共用同一个 tunnel。
-- 节点级 detour 指向另一个 MASQUE 节点会被忽略并告警（会嵌套 tunnel）；组级 detour 也应避免把 MASQUE 节点当前置。
+- MASQUE rider 永不嵌套 tunnel：组 detour 指向 MASQUE 节点时，MASQUE 成员的拨号在 TCP 与 UDP 上都会在拨号时被拒绝（`detour node … is MASQUE and would nest tunnels`）；节点自身的 detour 指向另一个 MASQUE 节点仍在绑定时被忽略并告警。
 
 ## 6. 热切换与重载
 
@@ -140,10 +140,21 @@ proxies:
 
 | 协议 | TCP 组 detour | UDP 组 detour |
 | --- | --- | --- |
-| SOCKS5 / Shadowsocks / Trojan / VMess / VLESS（普通流） / AnyTLS | 支持 | 支持（AnyTLS 为私有 session） |
+| SOCKS5 / Trojan / VMess / VLESS（普通流） / AnyTLS | 支持 | 支持（AnyTLS 为私有 session） |
+| Shadowsocks | 支持（TCP 握手走已连通的前置流） | 拨号前拒绝（UDP 没有可骑的流） |
 | Hysteria2 / TUIC / Juicity | 支持 | 支持（私有 QUIC client） |
 | MASQUE | 支持 | 支持（每路径独立 tunnel，socket 持有 tunnel） |
 | VLESS H2 / Cool / XUDP | 明确拒绝 | 明确拒绝 |
+
+UDP 拨号前会先筛一遍前置：按（末端协议的 UDP 需求 × 前置的 UDP 能力 × 目标端口）逐个检查组内候选前置，筛掉不能用的、换下一个；自身命名了 detour 的 Shadowsocks / SOCKS5 前置也会被筛掉（它的叶函数会直接拒掉这次 UDP 拨号），组改试下一个成员，写 `direct` 的仍可载；全部筛掉时立即报错 `detour could not carry UDP to …`，不等满拨号超时。
+
+XHTTP 也走组 detour：走组 detour 的每次拨号为该连接单独建载体会话走前置，不与节点共享池里的会话混用（走节点自身 detour 的仍共享池）；Trojan / VMess 的 UDP 控制连接同样走这条载体。
+
+Shadowsocks 作末端时，TCP 握手在已连通的前置流上跑，不再要求真实 socket；UDP 没有流可骑，走组 detour 的 UDP 仍在拨号前拒绝。Shadowsocks 作前置（carrier）不受影响，仍按原来的直接拨号走。
+
+节点级 detour 同理：带 `dialer-proxy` 的 Shadowsocks / SOCKS5 节点，UDP 拨号在发包前拒绝（`node …: shadowsocks/socks5 UDP cannot carry detour …`），不会静默直连；TCP 仍走前置。其他协议的节点级 detour 由绑定检查兜底，绑定缺失时同样拒绝。
+
+拨号失败时会按 hop 标出是哪一跳出的错：`detour hop 0` 是末端到第一前置，`detour hop 1` 是第一前置到它的前置，依此类推；目标本身拒绝仍属目标失败，不计 hop。例如 `node back: detour could not reach back.invalid:1234: detour hop 0 (socks-a): dial tcp …` 表示第一前置 socks-a 拨不通。整条链共用一个 deadline，每条 leg 最多等 `min(connect_timeout, 剩余时间)`，静默的第二跳不会烧满自己的超时；detour 成环（A 指 B、B 指 A）时 4 跳即报错 `detour depth exceeds 4`，不再等满拨号超时。加载时环检测也走组的直接成员，但只在组选不到链外节点时才拒绝：成员节点的 detour 指回自己所在的组、且组内所有成员、嵌套组、fallback 与自身 detour 都困在链里时，配置在加载时就被拒绝（`invalid-node-detour-cycle`）；否则配置正常加载，只有持续落到链上节点的拨号才会在 4 跳上限处失败。失败记在真正出问题的前置头上，不会把末端节点标成不可用；但还没选出前置就失败的 setup 失败（如前置组为空、detour 未绑定、达到 4 跳上限）则记在末端节点头上。REALITY 掩码证书重拨仍走同一条 detour leg（同一前置、同一 hop），不产生新 leg。UDP 腿同样共用这一个 deadline 与 4 跳上限。
 
 - 不支持的协议会**拒绝拨号并记日志**，不会静默直连；日志出现 `cannot carry a detour` 时请换协议或去掉该组的 `detour:`。
 - honk 自身发起的流量（DoH、订阅 / geodata 下载）由各自的 `route` / `download_detour` 控制，**不受组 detour 影响**。

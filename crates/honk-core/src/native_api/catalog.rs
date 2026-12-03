@@ -407,7 +407,6 @@ fn group_health(
                         && retained.observation.purpose == sample.purpose
                         && retained.observation.measurement == sample.measurement
                         && retained.observation.ip_version == sample.ip_version
-                        && retained.observation.warmth == sample.warmth
                 }) {
                     continue;
                 }

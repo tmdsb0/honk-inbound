@@ -14,7 +14,7 @@ Enable the opt-in `native-api` Cargo feature with `--features native-api` (or `n
 
 The listener remains disabled until you enable [`experimental.native_api`](./experimental.md#native_api). `.dae` remains the configuration format. Source administration edits the `-c` files, or with `--store db` records revisions in a SQLite configuration db ([Configuration db](#configuration-db---store-db)).
 
-The native contract, including authentication, node/provider management, geodata and automatic-policy overrides, is [api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f](https://github.com/daeuniverse/api-standardize/tree/e6b0dbab5599689d965bc18a71be67c809d99d0f). `crates/honk-core/tests/fixtures/native_api_openapi.yaml` tracks this bundle. Native runtime mode remains gated, and `full_transparency` is not advertised.
+The native contract, including authentication, node/provider management, geodata and automatic-policy overrides, is based on [api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f](https://github.com/daeuniverse/api-standardize/tree/e6b0dbab5599689d965bc18a71be67c809d99d0f), with local extensions including `read_only_reason` and geodata cron schedules. `crates/honk-core/tests/fixtures/native_api_openapi.yaml` defines the locally tested contract. Native runtime mode remains gated, and `full_transparency` is not advertised.
 
 Source administration requires a captured `.dae` startup. Writes additionally require `config_write` and either a nonempty secret or `password_auth`. Discover current capabilities and source permissions rather than inferring availability from route names.
 
@@ -354,7 +354,7 @@ Unrepresentable or oversized text and step/byte overflow remain explicit partial
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan/VMess/VLESS configuration: `tcp`, `ws`, `grpc` or `xhttp` (including the `splithttp` alias). Honk returns null when unrecognized or inapplicable. It describes configured transport, not negotiation or health.
 
-`protocol` and TCP/UDP health transport keep their existing meanings. It exposes no credentials, host, path, extra options or link. The fixture copies the doona contract bundle with its `read_only_reason` extension (SHA-256 `9f780ba92f13218ed7bc52e9a9af79a960d241ce6552a45522b41c30fc04faa0`).
+`protocol` and TCP/UDP health transport keep their existing meanings. It exposes no credentials, host, path, extra options or link. The fixture derives from the doona contract bundle with local extensions including `read_only_reason` and geodata cron schedules (local fixture SHA-256 `444a9e4f6c8d35617cc36590e9d3fb985a164c8fb898cc70696ad1de66b1d0ab`).
 
 This pin does not identify a published frontend release.
 
@@ -775,6 +775,12 @@ Admission returns 202 with a `queued` operation at once, even while four jobs ar
 
 Results preserve member-to-leaf associations even when execution is deduplicated, actual measurement/family/warmth, and whether current-generation health accepted the result. Raw TCP latency is not HTTP ranking evidence. Cancelled, unavailable and obsolete work does not become a fake unhealthy sample.
 
+A probe that hits the 30-second deadline while still dialing — the node never answered — records an unavailable observation, so the panel shows the node as unavailable instead of leaving its latency blank. A health probe whose session warmup fails — the session could not be established at all — likewise records an unavailable observation. A probe that times out after the connection is up only proves the node is slow, so it records no observation and the node stays unknown. This changes only the displayed state and retained history; it does not change group selection.
+
+Completed manual probes also feed the node's own records, so a manual measurement shows up in the node list instead of only in the group. A direct measurement, or one that rode only the node's own `dialer-proxy` front, is written to the member's global health observations (group targets only — node targets already wrote them) and, for `tcp_connect` and `http` successes, to the TCP latency collections with the actual address family; DNS probes write no latency. A measurement taken through a group front stays in the group's observations only and never reaches the node's global record or its latency collections. A TCP connect never rides a front, so its sample is always a measurement of the node itself. The write is refused when the probe ticket's registration no longer matches — the node was re-registered since the probe was planned — so a stale ticket writes nothing. A dead node still needs two consecutive successes before its moving average moves; the first success counts toward that recovery. On reload, the probe-retention epoch is invalidated before the probe-state sync re-arms it, so manual-probe retention stays armed after a reload.
+
+Separately, the probe service runs a front-group refresh on the same `latency_check_interval` cadence (read once at start, like the health loop's own interval): one manual-style HTTP group probe per group whose flows ride a front — its own `detour:`, a front inherited from a nested group, or an explicit `direct` — reusing the manual probe planning path, so each result lands in group observations only and never in node collections. The refresh probes warm: it still dials a fresh connection through the front, but the reported latency is the HTTP exchange round-trip on that warmed connection, not the dial plus TLS handshake, so it matches a manual warm probe and the node's own slow refresh. If the configured request fails with a transport error but the initial HEAD round succeeds, the HEAD latency is reported; a HEAD transport failure records an unavailable observation, while a HEAD timeout after the dial phase records nothing. Front-free groups are skipped: their path latency is the node latency the node sweep already refreshed, and the panel falls back to the global observations for them. HTTP is the only probe kind that rides a front, and without a configured check URL the plan cannot be built, so such a group is skipped. Groups are probed one at a time; a slow cycle is skipped rather than queued, and at most one refresh runs at a time. The health cycle still probes these groups' members for liveness. For a fronted group with a custom check URL it writes no group observation — the refresh is the only automatic writer of such a group's observations (a manual group probe still writes, with a fronted value). A direct node value cannot shadow a fronted measurement because of how group health is read: a group observation for a member suppresses that member's node rows for the same transport, purpose, measurement and family, so the direct node latency is only shown when the group has no fronted record. A failed refresh does not erase an earlier healthy fronted record — its unavailable observation lands in a separate slot, and the panel keeps showing the last healthy fronted value until the next successful refresh.
+
 Selection observations do not advance policy state. If final cleanup fails, the operation fails with `probe_cleanup_failed`: `result` stays null and the completed measurements are in `error.details`.
 
 A child group among the direct members is probed through one selected leaf. Selection can expand descendants; the planner rejects graphs above 256 entries. A Selector without subgroups or `final` is exempt from that planner limit.
@@ -922,9 +928,9 @@ Subscription rows carry `download`, derived from `download_detour` and shaped li
 
 File and inline rows report null for `download`.
 
-A failed fetch reports `last_error.code` `fetch_failed`, or `route_unavailable` when the subscription's download route has no usable node yet. See the [subscription reference](./subscription.md#fetch-persistence-and-recovery). A publication that configuration validation rejects, such as a node that duplicates a static node, reports `publication_rejected` with the diagnostic in `details.diagnostic_code` (for example `duplicate-node-id`).
+A failed fetch reports `last_error.code` `fetch_failed`, or `route_unavailable` when the subscription's download route has no usable node yet. See the [subscription reference](./subscription.md#fetch-persistence-and-recovery). For classified `fetch_failed` errors, `details` gives the failing `stage` (such as `connection_failed`, `download_timeout`, `tls_failed` or `parse_failed`), the selected `node`, and its selecting group's `group_id`. Unclassified failures, such as invalid URLs or redirects, have `details: null`. `node` is null for direct downloads, failures before node selection, and parse failures whose download attribution is unavailable. `group_id` is null when attribution has no group or that group no longer exists in the catalog. A publication that configuration validation rejects, such as a node that duplicates a static node, reports `publication_rejected` with the diagnostic in `details.diagnostic_code` (for example `duplicate-node-id`).
 
-A failed refresh operation carries the same details.
+A refresh operation that fails on a rejected publication carries the same `details.diagnostic_code`; the fetch `stage`, `node` and `group_id` appear only in the provider's `last_error`.
 
 `POST /providers/{id}/refresh` takes an empty body and optional `Idempotency-Key`, returning a 202 operation. Success requires actual revision-authorized runtime publication, not just fetch or cache write. Disconnecting HTTP does not cancel admitted work.
 
@@ -958,7 +964,7 @@ An unadvertised option (such as `cache` without its store) returns `422 unsuppor
 
 `201` with the live Node/Provider and its `Location` is returned only after activation and subscription reconciliation. HTTP disconnect does not cancel queued work. With `--store db`, these actions record a new revision instead of rewriting the main file.
 
-Node names are 1–64 characters and links at most 8192 characters. Provider names are 1–64 ASCII letters/digits/`_.-`, with an HTTP(S) URL of at most 4096 characters. Schema length/pattern/enum/bound violations return `400 invalid_request`.
+Node names are 1–64 characters and links at most 8192 characters. Provider names are 1–64 characters without control characters; a name outside `[A-Za-z0-9_.-]` is written quoted, and one the configuration cannot quote returns `422 unsupported_value`. Provider URLs are HTTP(S) and at most 4096 characters. Schema length/pattern/enum/bound violations return `400 invalid_request`.
 
 Duplicate names return 409. Structurally valid but unsupported links, identities, provider URL schemes or options return 422. New providers start with zero nodes, stale status and no update time, even if an old cached body exists.
 
@@ -1019,23 +1025,21 @@ An update that reaches activation sets `runtime.last_reload`. A failure before a
 
 ### Geodata sources and automatic updates
 
-With a state db and an initialized geodata owner, `resources.geodata.configurable_sources` is true and `runtime_settings.fields` lists `geodata`. The capability then also reports `max_urls: 4`, `interval_hours: {min: 6, max: 168, default: 24}` and `lifecycle: {file_values: start, overrides_persist: true}`: file values are taken at startup only, and a patch lasts across restarts. `checksum` is `sha256sum` with or without a state db.
+With a state db and an initialized geodata owner, `resources.geodata.configurable_sources` is true and `runtime_settings.fields` lists `geodata`. The capability then also reports `max_urls: 4`, `interval_hours: {min: 6, max: 168, default: 24}` (the default is what `interval_hours` reads under a cron schedule) and `lifecycle: {file_values: start, overrides_persist: true}`: file values are taken at startup only, and a patch lasts across restarts. `checksum` is `sha256sum` with or without a state db.
 
 The native API tries to open `<data_dir>/state/honk.db` whenever it is enabled. A failed open aborts startup in db mode, with `password_auth`, for a foreign application ID or newer schema, or when another honk instance holds the database. Other failures may continue without persistence.
 
 When it opens, the settings live in its strict `geodata_settings` row and survive restarts and activations. If that row cannot be opened the listener still starts, logs a warning and advertises no geodata capability. Without a state db or geodata owner, only the configuration file's URLs apply and none of the fields below appear.
 
-`GET /runtime/settings` then carries `geodata`: `source`, `geosite.urls`, `geoip.urls`, `auto_update` (`enabled`, `interval_hours`), `download` (`route`, `group_id`) and `verify_checksum`. The stored settings are the only ones in force. At startup, when `assets.geodata` names a download URL, honk writes it into the stored settings over a patched one.
+`GET /runtime/settings` then carries `geodata`: `source`, `geosite.urls`, `geoip.urls`, `auto_update` (`enabled`, `interval_hours`, `cron`), `download` (`route`, `group_id`) and `verify_checksum`. The stored settings are the only ones in force. At startup, when `assets.geodata` names a download URL, a route, `auto_update`, `cron` or `checksum`, honk writes it into the stored settings over a patched one.
 
-If the file names no URL for an asset, a URL list from an earlier file is deleted and built-in URLs apply. A patched list is kept. Configuration download URLs and routes are startup-owned. A reload that changes their effective values is rejected as restart-required, so other activations never touch the stored settings and a patch lasts until the next startup.
+If the file names no URL for an asset, a URL list from an earlier file is deleted and built-in URLs apply. A patched list is kept. The schedule and `verify_checksum` follow the same rule: a value an earlier file wrote is deleted when the file no longer names it, so the default applies, and a patched value is kept. Configuration download URLs, routes, schedule and checksum switch are startup-owned. A reload that changes their effective values is rejected as restart-required, so other activations never touch the stored settings and a patch lasts until the next startup.
 
 | `source` | Meaning |
 | --- | --- |
 | `config` | Every stored list came from the configuration file. |
 | `override` | At least one stored list came from a URL patch. |
 | `default` | No list is stored. Built-in MetaCubeX `meta-rules-dat` release files apply, from raw.githubusercontent.com first and fastly.jsdelivr.net second. |
-
-Automatic updates are on by default, with a 24-hour interval.
 
 `download.route` selects the route for every geodata request, including checksums: `routing`, the default, follows the routing rules like user traffic. `group` forces the group in `group_id`, the ID `GET /groups` reports. `direct` dials the host over the bypass mark with the bootstrap resolver.
 
@@ -1057,11 +1061,13 @@ See the [assets reference](./assets.md).
 
 `PATCH /runtime/settings` merges `geodata` and stores it without downloading. A `urls` list has 1–4 distinct HTTP(S) URLs of at most 4096 bytes, without userinfo or fragment, and replaces the whole list in fallback order. Patching one asset stores only that list, so `source` becomes `override`, whatever it was, and the other asset keeps following the file or the built-in URLs.
 
-`auto_update` is stored on its own, with `interval_hours` from 6 to 168, and the file never sets it. `download` is stored on its own. `group_id` is required for `group` and refused otherwise, and an id that is not a current group returns `409 state_conflict`.
+`auto_update` is stored on its own. `interval_hours` (6 to 168) switches to an interval schedule and `cron` to a cron schedule; both in one patch return 400, and `enabled` alone keeps the current schedule. A cron schedule reads `interval_hours: 24` and its expression as `cron`; an interval reads `cron: null`. `assets.geodata.auto_update` and `cron` seed it ([assets reference](./assets.md)). `download` is stored on its own. `group_id` is required for `group` and refused otherwise, and an id that is not a current group returns `409 state_conflict`.
 
-A stored group that a later activation removes reads `group_id: null`, and its downloads fail with `group_unavailable` until the route changes. `verify_checksum` is stored on its own, and the file never sets it. `"geodata": null` deletes the stored row.
+Cron grammar and calendar parsing are zone-independent. Geodata owner startup no longer rejects an explicit cron with no future occurrence in the actual local zone: an unavailable retained plan only warns, and the update loop keeps its retry backoff. PATCH still rejects a newly submitted explicit cron with no future occurrence, even with `enabled: false`. A retained schedule is checked when enabled: an unavailable one can still be disabled or repaired by PATCH, and a valid file override can repair an old stored plan at startup. Unavailable plans are not replaced with defaults.
 
-The file's URLs are written again at the next startup. The top-level `source` is unaffected. A geodata patch with other fields is validated as one request, and validation failures leave everything unchanged.
+A stored group that a later activation removes reads `group_id: null`, and its downloads fail with `group_unavailable` until the route changes. `verify_checksum` is stored on its own, and `assets.geodata.checksum` seeds it. `"geodata": null` deletes the stored row.
+
+The file's values are written again at the next startup. The top-level `source` is unaffected. A geodata patch with other fields is validated as one request, and validation failures leave everything unchanged.
 
 The anonymous loopback principal cannot patch `geodata` (`403 permission_denied`). Every admitted caller reads the URLs as written, with listener secrets masked.
 If shutdown prevents recorder settings from landing after geodata was stored, PATCH returns `503 temporarily_unavailable` with `details.geodata_stored: true`; the stored geodata is not rolled back.
@@ -1109,19 +1115,21 @@ A failure with `checksum_unavailable` or `checksum_mismatch` logs a warning that
 
 Per-asset fields remain in memory only. After restart they are null, and `verified` is false, until the next attempt.
 
-Automatic updates are on by default, every 24 hours. `auto_update.enabled: false` stops them. After startup the schedule continues from the last recorded check.
+Automatic updates are on by default, daily at 03:00 local time (`0 3 * * *`). `auto_update.enabled: false` stops them. A cron schedule checks at the first time the expression names after the last recorded check, in the system's local time zone; an interval schedule, set by a patch or kept from a record stored before cron schedules, checks the interval after it. After startup the schedule continues from the last recorded check.
+
+Nonexistent local times are skipped; repeated times fire only at their first occurrence. If a later time-zone change makes the schedule unavailable, honk warns when entering that state and queues no future scheduled download. Failure backoff continues independently; `next_check_at` can therefore still name a retry. `last_error` continues to describe the last actual update attempt.
 
 The first check runs five minutes plus the random delay after startup if the previous check:
 
-- Is older than the wait.
+- Is older than the wait, or a time the cron expression names has passed since it.
 - Lies in the future because the clock ran ahead.
 - Does not exist.
 
-Restart therefore never downloads immediately. A host that restarts more often than the interval still updates. `POST /geodata/update` fetches immediately.
+Restart therefore never downloads immediately. A host that restarts more often than the schedule still updates. `POST /geodata/update` fetches immediately.
 
-Automatic updates queue the same `geodata_update` operation. A manual update while one runs returns `409 state_conflict`. If an update is running when an automatic update becomes due, its outcome determines the schedule. Each wait is the interval plus up to 60 minutes of random delay. After consecutive failures the wait is one hour, doubling per failure, never longer than the interval, and the count survives restarts.
+Automatic updates queue the same `geodata_update` operation. A manual update while one runs returns `409 state_conflict`. If an update is running when an automatic update becomes due, its outcome determines the schedule. Each scheduled check gets up to 60 minutes of random delay. After consecutive failures the wait is one hour, doubling per failure, never later than the next scheduled check, and the count survives restarts.
 
-A success restores the interval.
+A success restores the schedule.
 
 ### Embedded doona provenance
 
@@ -1368,7 +1376,7 @@ HTTP/1 informational and final response heads share a 16 KiB per-round cap. H2 r
 
 Cold reusable generation probes use guarded temporary runtimes that close afterward. HTTP/2 drivers are released on completion or cancellation, so group scans retain no new reusable runtime per tested node.
 
-Successful measurements update the node latency history. Failures return `503` for a single node and are omitted from group results; arbitrary manual test targets do not advance real-dial failure streaks.
+Successful measurements update the node latency history. A group measurement taken through the group's front is returned to the caller but never recorded: that latency belongs to the fronted path, not to the node. Direct group measurements still record. Failures return `503` for a single node and are omitted from group results; arbitrary manual test targets do not advance real-dial failure streaks.
 
 On-demand delay exchanges retain Alive/API latency history but do not report business outcomes or populate configured Score comparison cohorts. Actual preliminary server/session preparation may report aggregate warm-up setup only. It does not fabricate the caller's URL as its own target or provide promotion proof.
 

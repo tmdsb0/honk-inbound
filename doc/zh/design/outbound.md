@@ -371,7 +371,9 @@ Basic Authorization header，显式配置的 Authorization 优先。同源重定
 
 `bootstrap.rs` 避免代理主机名解析依赖 honk 自己拦截的 DNS 路径。节点
 拨号点经 `connect_marked` 或 QUIC 建立调用 `bootstrap::resolve`，绝不
-直接调用裸 `lookup_host`，否则代理主机名解析会与 honk 自己拦截的 DNS 路径形成死锁。配置的 bootstrap resolver 通过带 bypass mark
+直接调用裸 `lookup_host`，否则代理主机名解析会与 honk 自己拦截的 DNS 路径形成死锁。`resolve` 先交给 core 的进程级 `NodeHostResolver`，
+它只接管当前 DNS 代次中由 [`subtag()` 规则](../reference/dns.md#节点服务器域名)路由的主机名；`resolve_with*`（DNS 上游端点）跳过它，
+因此上游自身的域名不会递归。其余情况下，配置的 bootstrap resolver 通过带 bypass mark
 的 UDP/TCP 查询；失败时回退 `/etc/hosts` 及 `/etc/resolv.conf` 中第一个
 数字 nameserver，DNS socket 同样带 mark，不调用 libc NSS 或追加搜索后缀。
 A 与 AAAA 并发查询，各自拥有独立的 3 s 预算；只接受与随机查询 ID 及原问题
@@ -466,7 +468,7 @@ REALITY 以自有认证替代普通证书校验。对端叶证书必须是临时
 
 共享 VLESS/Trojan/VMess transport 仅在首次 TLS 握手完成后收到非 ed25519
 叶证书时，允许一次兼容尝试：关闭该连接，向同一 peer 地址新建带 bypass mark
-的 TCP socket，并只通告 X25519。SNI、服务端公钥和 short ID 不变；SSL 状态、
+的 TCP socket，并通告与首次尝试相反的 key-share 集合：首次 hybrid 则重试时仅通告 X25519，首次仅 X25519 则重试时通告 hybrid 集合。SNI、服务端公钥和 short ID 不变；SSL 状态、
 client random 与临时密钥全部重新生成。新连接仍须通过同一 REALITY HMAC 认证，
 之后才能发送代理头或应用数据。ed25519 HMAC 错误、缺失证书、TLS/IO 错误或
 HRR 不触发兼容尝试；第二次尝试的任何失败都是最终失败。

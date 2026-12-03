@@ -155,6 +155,7 @@ async fn ready_pool_hit_does_not_wait_for_physical_dial_permit() {
                 started_on_dial.store(true, std::sync::atomic::Ordering::Release)
             }),
             None,
+            &honk_outbound::proxy::detour::DetourDialCtx::root(Duration::from_secs(1)),
         ),
     )
     .await
@@ -204,6 +205,7 @@ async fn feedback_does_not_start_while_waiting_for_dial_admission() {
                 started_on_dial.store(true, std::sync::atomic::Ordering::Release)
             }),
             None,
+            &honk_outbound::proxy::detour::DetourDialCtx::root(Duration::from_secs(1)),
         ),
     )
     .await;
@@ -393,6 +395,9 @@ async fn marked_direct_dial_skips_bare_pool_and_rejects_retired_completion() {
             .await
     );
     let scope = generation.dial_scope(|| {});
+    // A join! arm borrows the context across the await, so the root needs a
+    // named binding: a temporary would be dropped while still in use.
+    let dial_ctx = honk_outbound::proxy::detour::DetourDialCtx::root(Duration::from_secs(1));
 
     let (result, ()) = tokio::join!(
         ControlPlaneHandle::dial_pooled(
@@ -405,6 +410,7 @@ async fn marked_direct_dial_skips_bare_pool_and_rejects_retired_completion() {
             honk_outbound::proxy::DirectMark::new(0x321),
             &scope,
             None,
+            &dial_ctx,
         ),
         async {
             assert_eq!(
@@ -420,6 +426,149 @@ async fn marked_direct_dial_skips_bare_pool_and_rejects_retired_completion() {
     assert!(
         result.is_err(),
         "a direct stream completed after retirement must not be published"
+    );
+}
+
+fn detour_socks5_node(name: &str, address: &str, port: u16) -> Node {
+    let mut node = Node {
+        name: name.into(),
+        outbound: honk_config::node::OutboundConfig::from_protocol(NodeProtocol::Socks5),
+        address: address.into(),
+        port,
+        ..Default::default()
+    };
+    node.id = node.derive_id();
+    node
+}
+
+// One race through the `ride-group` group, asserting every candidate failed
+// without a terminal error: a setup failure must surface as `Ok(None)`.
+async fn assert_ride_race_fails(
+    handle: &ControlPlaneHandle,
+    ride: &Node,
+    generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    target: SocketAddr,
+) {
+    let result = handle
+        .race_candidates(
+            &[ride],
+            target,
+            None,
+            "ride-group",
+            crate::stats::OutboundKind::Group,
+            None,
+            Duration::from_millis(100),
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            Arc::clone(generation),
+            IpVersion::V4,
+            &HashMap::new(),
+            false,
+            #[cfg(feature = "native-api")]
+            &HashMap::new(),
+            #[cfg(feature = "native-api")]
+            &ConnectionObservation::default(),
+        )
+        .await;
+    assert!(
+        matches!(result, Ok(None)),
+        "a rider on an empty detour group must fail every candidate, not error"
+    );
+}
+
+#[tokio::test]
+async fn detour_setup_failure_demotes_rider_on_tcp_dial() {
+    let ride = detour_socks5_node("ride", "127.0.0.1", 1080);
+    let ride_group = honk_config::group::Group {
+        name: "ride-group".into(),
+        policy: honk_config::group::GroupPolicy::Selector,
+        nodes: vec![ride.id],
+        detour: Some("empty".into()),
+        ..Default::default()
+    };
+    let empty_group = honk_config::group::Group {
+        name: "empty".into(),
+        policy: honk_config::group::GroupPolicy::Selector,
+        nodes: vec![],
+        ..Default::default()
+    };
+    let control = crate::control::tests::support::control_plane(Config {
+        nodes: vec![ride.clone()],
+        groups: vec![ride_group, empty_group],
+        ..Default::default()
+    });
+    let handle = control.spawn_handle();
+    let generation = Arc::new(
+        honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(
+            std::slice::from_ref(&ride),
+            1,
+            None,
+        )
+        .unwrap()
+        .0,
+    );
+    let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    assert!(
+        !handle
+            .alive_set
+            .is_failure_demoted(ride.id, ProbeDomain::Tcp, IpVersion::V4),
+        "a fresh rider carries no strike"
+    );
+    assert_ride_race_fails(&handle, &ride, &generation, target).await;
+    assert!(
+        !handle
+            .alive_set
+            .is_failure_demoted(ride.id, ProbeDomain::Tcp, IpVersion::V4),
+        "one setup failure is below the two-failure strike threshold"
+    );
+    assert_ride_race_fails(&handle, &ride, &generation, target).await;
+    assert!(
+        handle
+            .alive_set
+            .is_failure_demoted(ride.id, ProbeDomain::Tcp, IpVersion::V4),
+        "the second consecutive setup failure must strike-demote the rider"
+    );
+}
+
+#[tokio::test]
+async fn detour_hop_failure_still_demotes_front_not_rider_on_tcp_dial() {
+    let ride = detour_socks5_node("ride", "127.0.0.1", 1080);
+    let front = detour_socks5_node("front", "127.0.0.1", 9);
+    let ride_group = honk_config::group::Group {
+        name: "ride-group".into(),
+        policy: honk_config::group::GroupPolicy::Selector,
+        nodes: vec![ride.id],
+        detour: Some("front".into()),
+        ..Default::default()
+    };
+    let control = crate::control::tests::support::control_plane(Config {
+        nodes: vec![ride.clone(), front.clone()],
+        groups: vec![ride_group],
+        ..Default::default()
+    });
+    let handle = control.spawn_handle();
+    let generation = Arc::new(
+        honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(
+            &[ride.clone(), front.clone()],
+            1,
+            None,
+        )
+        .unwrap()
+        .0,
+    );
+    let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    assert_ride_race_fails(&handle, &ride, &generation, target).await;
+    assert_ride_race_fails(&handle, &ride, &generation, target).await;
+    assert!(
+        handle
+            .alive_set
+            .is_failure_demoted(front.id, ProbeDomain::Tcp, IpVersion::V4),
+        "a hop-tagged front failure must strike-demote the front"
+    );
+    assert!(
+        !handle
+            .alive_set
+            .is_failure_demoted(ride.id, ProbeDomain::Tcp, IpVersion::V4),
+        "a hop-tagged front failure must not charge the rider"
     );
 }
 

@@ -201,6 +201,11 @@ impl DetailedConfigError {
                 ("global.dial_mode", "global", "dial_mode"),
                 ("global.data_dir", "global", "data_dir"),
                 ("global.check_interval", "global", "check_interval"),
+                (
+                    "global.latency_check_interval",
+                    "global",
+                    "latency_check_interval",
+                ),
                 ("global.tproxy_mark", "global", "tproxy_mark"),
                 ("global.so_mark_from_dae", "global", "so_mark_from_dae"),
                 (
@@ -250,7 +255,9 @@ impl DetailedConfigError {
                             }
                             "dial_mode" => "expected ip, domain, domain+, or domain++",
                             "data_dir" => "expected a non-empty absolute path",
-                            "check_interval" => "expected a positive duration",
+                            "check_interval" | "latency_check_interval" => {
+                                "expected a positive duration"
+                            }
                             "tproxy_mark" => "expected the compiled datapath mark",
                             "so_mark_from_dae" => {
                                 "expected a mark clear of datapath-reserved and TPROXY bits"

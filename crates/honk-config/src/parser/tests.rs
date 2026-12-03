@@ -416,6 +416,21 @@ routing {
     }
 
     #[test]
+    fn test_parse_routing_domain_regex_commas() {
+        let input = r#"
+routing {
+    domain(regex:^a{1,2}$) -> direct
+    fallback: direct
+}
+"#;
+        let config = parse_dae_config(input).unwrap();
+        let rules = &config.routing.rules;
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].condition.domain_regex, vec!["^a{1,2}$"]);
+        assert!(rules[0].condition.domain_suffix.is_empty());
+    }
+
+    #[test]
     fn test_parse_nodes() {
         let input = r#"
 node {
@@ -1171,6 +1186,7 @@ global {
     tcp_check_http_method: HEAD
     udp_check_dns: 'dns.google:53,8.8.8.8'
     check_interval: 30s
+    latency_check_interval: 90s
     check_tolerance: 50ms
     dial_mode: domain
     allow_insecure: false
@@ -1190,6 +1206,7 @@ global {
         assert_eq!(config.global.tproxy_port, 12345);
         assert!(config.global.tproxy_port_protect);
         assert_eq!(config.global.check_interval_secs, 30);
+        assert_eq!(config.global.latency_check_interval_secs, 90);
         assert_eq!(config.global.check_tolerance_ms, 50);
         assert_eq!(config.global.sniffing_timeout_ms, 30);
     }
@@ -1754,6 +1771,88 @@ group {
         .unwrap();
     assert_eq!(paid_group.nodes.len(), 3);
 }
+
+#[test]
+fn test_group_subscription_filter_regex_commas() {
+    let input = r#"
+subscription {
+    aa: 'https://example.com/aa'
+    a: 'https://example.com/a'
+    free: 'https://example.com/free'
+    'a,b': 'https://example.com/ab'
+}
+node {
+    aa-node: 'socks5://10.0.0.1:1080'
+    a-node: 'socks5://10.0.0.2:1080'
+    free-node: 'socks5://10.0.0.3:1080'
+    ab-node: 'socks5://10.0.0.5:1080'
+    static: 'socks5://10.0.0.4:1080'
+}
+group {
+    quantifier {
+        filter: subtag(regex:^a{1,2}$)
+    }
+    paren {
+        filter: subtag(regex:(a,b))
+    }
+    quantifier-or-exact {
+        filter: subtag(regex:^a{1,2}$, free)
+    }
+}
+"#;
+    let mut config = parse_dae_config(input).unwrap();
+    let id = |name: &str| {
+        config
+            .subscriptions
+            .iter()
+            .find(|subscription| subscription.name == name)
+            .unwrap()
+            .id
+    };
+    let (aa, a, free) = (id("aa"), id("a"), id("free"));
+    let ab = id("a,b");
+    for node in &mut config.nodes {
+        node.subscription_id = match node.name.as_str() {
+            "aa-node" => Some(aa),
+            "a-node" => Some(a),
+            "free-node" => Some(free),
+            "ab-node" => Some(ab),
+            _ => None,
+        };
+    }
+    crate::parser::resolve_group_filters(&mut config.groups, &config.nodes, &config.subscriptions);
+    let names = |tag: &str| {
+        let group = config
+            .groups
+            .iter()
+            .find(|group| group.name == tag)
+            .unwrap();
+        let mut names: Vec<_> = group
+            .nodes
+            .iter()
+            .map(|id| {
+                config
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == *id)
+                    .unwrap()
+                    .name
+                    .as_str()
+            })
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    assert_eq!(names("quantifier"), vec!["a-node", "aa-node"]);
+    // `(a,b)` is a regex group matching the literal "a,b": the comma must
+    // not split the argument, or the filter fails to compile and is ignored.
+    assert_eq!(names("paren"), vec!["ab-node"]);
+    assert_eq!(
+        names("quantifier-or-exact"),
+        vec!["a-node", "aa-node", "free-node"]
+    );
+}
+
 #[test]
 fn test_group_filter_multi_tags_comma_and_pipe() {
     let input = r#"
@@ -1957,6 +2056,98 @@ dns {
         }
         _ => panic!("expected response Sip to be rejected by the router"),
     }
+}
+
+#[test]
+fn test_parse_dns_request_routing_subtag() {
+    let input = r#"
+dns {
+    routing {
+        request {
+            subtag(MyAirport, keyword: Air, regex: '^Paid') && qname(suffix: private.example) -> providerdoh
+            !subtag(Free, 'keyword: Air') -> providerdoh
+        }
+        response {
+            subtag(MyAirport) -> reject
+        }
+    }
+}
+"#;
+    let config = parse_dae_config(input).unwrap();
+    let rules = &config.dns.routing.request.rules;
+    let subtag = |not, tags| crate::dns::DnsCond::Subtag { not, tags };
+    use crate::dns::DnsTagMatcher::{Exact, Keyword, Regex};
+    assert_eq!(
+        [&rules[0].conditions[0], &rules[1].conditions[0]],
+        [
+            &subtag(
+                false,
+                vec![
+                    Exact("MyAirport".into()),
+                    Keyword("Air".into()),
+                    Regex("^Paid".into())
+                ]
+            ),
+            // Like the group filter, a quoted argument is an exact tag.
+            &subtag(
+                true,
+                vec![Exact("Free".into()), Exact("keyword: Air".into())]
+            ),
+        ]
+    );
+    // subtag() is request-only: the response rule is omitted.
+    assert!(config.dns.routing.response.rules.is_empty());
+}
+
+#[test]
+fn test_parse_dns_request_routing_subtag_regex_commas() {
+    let input = r#"
+dns {
+    routing {
+        request {
+            subtag(regex:^a{1,2}$) -> providerdoh
+            subtag(regex:^a{1,2}$, keyword:foo) -> providerdoh
+            subtag(regex:[a,b]+) -> providerdoh
+            subtag(regex:^a\,b$) -> providerdoh
+            subtag(regex:"^a{1,2}$") -> providerdoh
+        }
+    }
+}
+"#;
+    let config = parse_dae_config(input).unwrap();
+    let rules = &config.dns.routing.request.rules;
+    let subtag = |tags| crate::dns::DnsCond::Subtag { not: false, tags };
+    use crate::dns::DnsTagMatcher::{Exact, Keyword, Regex};
+    assert_eq!(rules.len(), 5);
+    assert_eq!(
+        rules[0].conditions[0],
+        subtag(vec![Regex("^a{1,2}$".into())])
+    );
+    assert_eq!(
+        rules[1].conditions[0],
+        subtag(vec![Regex("^a{1,2}$".into()), Keyword("foo".into())])
+    );
+    assert_eq!(rules[2].conditions[0], subtag(vec![Regex("[a,b]+".into())]));
+    assert_eq!(
+        rules[3].conditions[0],
+        subtag(vec![Regex(r"^a\,b$".into())])
+    );
+    // A quoted regex was already kept whole; it stays whole.
+    assert_eq!(
+        rules[4].conditions[0],
+        subtag(vec![Regex("^a{1,2}$".into())])
+    );
+    // No ghost exact tag leaks from a split comma.
+    assert!(
+        rules
+            .iter()
+            .all(|rule| !rule.conditions.iter().any(|condition| matches!(
+                condition,
+                crate::dns::DnsCond::Subtag { tags, .. }
+                    if tags.iter().any(|tag| matches!(tag, Exact(value) if value == "2}$"))
+            ))),
+        "a comma inside a regex must not produce an Exact(\"2}}$\") tag"
+    );
 }
 
 #[test]
@@ -2540,6 +2731,12 @@ fn test_unparseable_so_mark_uses_the_fallback_and_returns_a_diagnostic() {
 }
 
 #[test]
+fn test_latency_check_interval_defaults_to_300s() {
+    let config = parse_dae_config("global {\n    check_interval: 30s\n}\n").unwrap();
+    assert_eq!(config.global.latency_check_interval_secs, 300);
+}
+
+#[test]
 fn test_unparseable_second_durations_use_the_fallback_and_return_diagnostics() {
     for value in ["soon", "1.5s"] {
         let mut diagnostics = Vec::new();
@@ -2556,6 +2753,23 @@ fn test_unparseable_second_durations_use_the_fallback_and_return_diagnostics() {
         );
         assert_eq!(diagnostics[0].setting, "global.check_interval");
         assert_eq!(config.global.check_interval_secs, 0);
+    }
+
+    for value in ["soon", "1.5s"] {
+        let mut diagnostics = Vec::new();
+        let config = parse_dae_config_with_diagnostics(
+            &format!("global {{\n    latency_check_interval: {value}\n}}"),
+            &mut diagnostics,
+        )
+        .unwrap();
+
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "latency_check_interval={value}: {diagnostics:?}"
+        );
+        assert_eq!(diagnostics[0].setting, "global.latency_check_interval");
+        assert_eq!(config.global.latency_check_interval_secs, 0);
     }
 
     let mut diagnostics = Vec::new();
@@ -3234,6 +3448,73 @@ mod assets_block {
         assert_eq!(defaults.interval, Some(3600));
         assert_eq!(defaults.cache, Some(false));
         config.validate_detailed().unwrap();
+    }
+
+    #[test]
+    fn geodata_schedule_and_checksum_keys_are_kept_in_assets() {
+        let (config, diagnostics) = parse(
+            "assets {\n geodata {\n  auto_update: false\n  cron: '0 4 * * 1'\n  checksum: no\n }\n}",
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let geodata = &config.assets.geodata;
+        assert_eq!(geodata.auto_update, Some(false));
+        assert_eq!(
+            geodata.cron.as_ref().map(crate::cron::Cron::as_str),
+            Some("0 4 * * 1")
+        );
+        assert_eq!(geodata.checksum, Some(false));
+        let (config, _) = parse("assets {\n geodata {\n  geosite: 'https://example.test/g'\n }\n}");
+        assert_eq!(
+            config.assets.geodata,
+            crate::assets::GeodataDefaults::default()
+        );
+    }
+
+    #[test]
+    fn an_invalid_geodata_schedule_key_warns_and_stays_unset() {
+        let input = "assets {\n geodata {\n  auto_update: maybe\n  cron: '* 3 * * *'\n  checksum: 2\n  crontab: '0 3 * * *'\n }\n}";
+        let (config, diagnostics) = parse(input);
+        assert_eq!(
+            config.assets.geodata,
+            crate::assets::GeodataDefaults::default()
+        );
+        let warnings = diagnostics
+            .iter()
+            .filter(|d| d.code == "legacy-config-warning")
+            .map(|d| {
+                (
+                    d.setting.to_string(),
+                    d.message,
+                    &input[d.span.clone().unwrap()],
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            warnings,
+            [
+                (
+                    "assets.geodata.auto_update".to_owned(),
+                    "value is not a boolean; ignored",
+                    "maybe"
+                ),
+                (
+                    "assets.geodata.cron".to_owned(),
+                    "value is not a five-field cron expression that fires at most four times a day; ignored",
+                    "'* 3 * * *'"
+                ),
+                (
+                    "assets.geodata.checksum".to_owned(),
+                    "value is not a boolean; ignored",
+                    "2"
+                ),
+            ]
+        );
+        let unknown = diagnostics
+            .iter()
+            .filter(|d| d.code == "unknown-key")
+            .map(|d| d.line)
+            .collect::<Vec<_>>();
+        assert_eq!(unknown, [Some(6)]);
     }
 
     #[test]

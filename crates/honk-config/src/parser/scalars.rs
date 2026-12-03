@@ -84,6 +84,7 @@ pub(super) const GLOBAL_KEYS: &[&str] = &[
     "tcp_check_http_method",
     "udp_check_dns",
     "check_interval",
+    "latency_check_interval",
     "check_tolerance",
     "dial_mode",
     "masque_tunnel_mode",
@@ -391,6 +392,21 @@ pub(super) fn parse_global_section(
                     *text,
                     diagnostics,
                     "global.check_interval",
+                    "duration is unsupported by honk; using fallback 0s",
+                );
+                0
+            }
+        };
+    }
+    if let Some(text) = settings.get("latency_check_interval") {
+        let value = text.unquote().raw();
+        cfg.latency_check_interval_secs = match crate::types::parse_duration_secs(value) {
+            Some(value) => value,
+            None => {
+                scalar_warning(
+                    *text,
+                    diagnostics,
+                    "global.latency_check_interval",
                     "duration is unsupported by honk; using fallback 0s",
                 );
                 0

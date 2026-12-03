@@ -37,7 +37,7 @@ struct Captured {
     hello: Vec<u8>,
 }
 
-fn node(addr: SocketAddr, key: &PKey<Private>, supplied: bool) -> Node {
+fn node(addr: SocketAddr, key: &PKey<Private>, supplied: bool, fingerprint: Option<&str>) -> Node {
     let mut public = [0; 32];
     key.raw_public_key(&mut public).unwrap();
     Node {
@@ -51,6 +51,7 @@ fn node(addr: SocketAddr, key: &PKey<Private>, supplied: bool) -> Node {
         outbound: OutboundConfig::Trojan(TrojanConfig {
             tls: TlsOptions {
                 enabled: true,
+                fingerprint: fingerprint.map(str::to_owned),
                 sni: Some("localhost".into()),
                 reality_public_key: Some(
                     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public),
@@ -219,7 +220,14 @@ async fn serve(listener: &TcpListener, reply: Reply, key: &PKey<Private>) -> Cap
 }
 
 async fn exchange(node: &Node, tcp: Option<TcpStream>) -> anyhow::Result<Vec<u8>> {
-    let MaybeTls::Tls(mut tls) = maybe_tls_wrap_concrete(node, tcp, CONNECT_TIMEOUT, None).await?
+    let MaybeTls::Tls(mut tls) = maybe_tls_wrap_concrete(
+        node,
+        tcp,
+        CONNECT_TIMEOUT,
+        None,
+        &crate::proxy::detour::DetourDialCtx::root(CONNECT_TIMEOUT),
+    )
+    .await?
     else {
         panic!("REALITY returned plaintext");
     };
@@ -229,12 +237,16 @@ async fn exchange(node: &Node, tcp: Option<TcpStream>) -> anyhow::Result<Vec<u8>
     Ok(received)
 }
 
-async fn exercise(replies: &[Reply], supplied: bool) -> Vec<Captured> {
+async fn exercise_with_fingerprint(
+    replies: &[Reply],
+    supplied: bool,
+    fingerprint: Option<&str>,
+) -> (anyhow::Result<Vec<u8>>, Vec<Captured>) {
     timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let key = PKey::generate(Id::X25519).unwrap();
-        let node = node(addr, &key, supplied);
+        let node = node(addr, &key, supplied, fingerprint);
         let (registry, _) =
             crate::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
                 &[],
@@ -261,22 +273,27 @@ async fn exercise(replies: &[Reply], supplied: bool) -> Vec<Captured> {
             captured
         };
         let (result, captured) = tokio::join!(registry.scope_dials(client), server);
-        if matches!(replies.last(), Some(Reply::Authenticated)) {
-            assert_eq!(result.unwrap(), SERVER_DATA);
-        } else {
-            assert!(
-                result.is_err(),
-                "unauthenticated REALITY connection succeeded"
-            );
-        }
         assert!(
             listener.accept().now_or_never().is_none(),
             "unexpected extra dial"
         );
-        captured
+        (result, captured)
     })
     .await
     .unwrap()
+}
+
+async fn exercise(replies: &[Reply], supplied: bool) -> Vec<Captured> {
+    let (result, captured) = exercise_with_fingerprint(replies, supplied, None).await;
+    if matches!(replies.last(), Some(Reply::Authenticated)) {
+        assert_eq!(result.unwrap(), SERVER_DATA);
+    } else {
+        assert!(
+            result.is_err(),
+            "unauthenticated REALITY connection succeeded"
+        );
+    }
+    captured
 }
 
 fn assert_fresh_classical_retry(captured: &[Captured]) {
@@ -315,12 +332,58 @@ async fn mask_retries_fresh_classical_and_only_authenticated_stream_carries_data
 }
 
 #[tokio::test]
+async fn mask_certificate_with_pinned_ios_fingerprint_redials_hybrid() {
+    let (result, captured) =
+        exercise_with_fingerprint(&[Reply::Mask, Reply::Authenticated], false, Some("ios")).await;
+    assert_eq!(result.unwrap(), SERVER_DATA);
+    assert_eq!(captured.len(), 2);
+    assert_ne!(captured[0].peer, captured[1].peer);
+    // First hello X25519-only, second hello hybrid — the mirror image of the
+    // chrome case. Do NOT reuse assert_fresh_classical_retry here: it asserts
+    // first [0x11ec, 29] then [29].
+    let first_shares = key_shares(&captured[0].hello);
+    let second_shares = key_shares(&captured[1].hello);
+    assert_eq!(
+        first_shares
+            .iter()
+            .map(|(group, _)| *group)
+            .collect::<Vec<_>>(),
+        [29]
+    );
+    assert_eq!(
+        second_shares
+            .iter()
+            .map(|(group, _)| *group)
+            .collect::<Vec<_>>(),
+        [0x11ec, 29]
+    );
+    assert_ne!(&captured[0].hello[6..38], &captured[1].hello[6..38]);
+    assert_ne!(&captured[0].hello[26..38], &captured[1].hello[26..38]);
+    assert_ne!(first_shares[0].1, second_shares[1].1);
+    // No mask certificate, no retry: an ios node still authenticates in one
+    // X25519-only hello.
+    let (result, captured) =
+        exercise_with_fingerprint(&[Reply::Authenticated], false, Some("ios")).await;
+    assert_eq!(result.unwrap(), SERVER_DATA);
+    assert_eq!(captured.len(), 1);
+}
+
+#[tokio::test]
+async fn mask_certificate_with_pinned_chrome_fingerprint_redials_classical() {
+    let (result, captured) =
+        exercise_with_fingerprint(&[Reply::Mask, Reply::Authenticated], false, Some("chrome"))
+            .await;
+    assert_eq!(result.unwrap(), SERVER_DATA);
+    assert_fresh_classical_retry(&captured);
+}
+
+#[tokio::test]
 async fn supplied_fallback_waits_for_capacity_without_spending_sibling_credit() {
     timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sibling_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let key = PKey::generate(Id::X25519).unwrap();
-        let node = node(listener.local_addr().unwrap(), &key, true);
+        let node = node(listener.local_addr().unwrap(), &key, true, None);
         let (registry, _) =
             crate::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
                 &[],
@@ -395,9 +458,16 @@ async fn cancelling_classical_handshake_drops_the_replacement_socket() {
     timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let key = PKey::generate(Id::X25519).unwrap();
-        let node = node(listener.local_addr().unwrap(), &key, false);
+        let node = node(listener.local_addr().unwrap(), &key, false, None);
         let client = tokio::spawn(async move {
-            maybe_tls_wrap_concrete(&node, None, CONNECT_TIMEOUT, None).await
+            maybe_tls_wrap_concrete(
+                &node,
+                None,
+                CONNECT_TIMEOUT,
+                None,
+                &crate::proxy::detour::DetourDialCtx::root(CONNECT_TIMEOUT),
+            )
+            .await
         });
         serve(&listener, Reply::Mask, &key).await;
         let (mut tcp, _) = listener.accept().await.unwrap();
@@ -417,11 +487,18 @@ async fn setup_deadline_includes_the_replacement_handshake() {
     timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let key = PKey::generate(Id::X25519).unwrap();
-        let node = node(listener.local_addr().unwrap(), &key, false);
+        let node = node(listener.local_addr().unwrap(), &key, false, None);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let client = tokio::spawn(async move {
             started_tx.send(tokio::time::Instant::now()).unwrap();
-            maybe_tls_wrap_concrete(&node, None, CONNECT_TIMEOUT, None).await
+            maybe_tls_wrap_concrete(
+                &node,
+                None,
+                CONNECT_TIMEOUT,
+                None,
+                &crate::proxy::detour::DetourDialCtx::root(CONNECT_TIMEOUT),
+            )
+            .await
         });
         let started = started_rx.await.unwrap();
         tokio::time::sleep(CONNECT_TIMEOUT).await;
@@ -450,7 +527,7 @@ async fn setup_deadline_includes_the_replacement_handshake() {
 async fn setup_deadline_includes_initial_dial_admission() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = PKey::generate(Id::X25519).unwrap();
-    let node = node(listener.local_addr().unwrap(), &key, false);
+    let node = node(listener.local_addr().unwrap(), &key, false, None);
     let (registry, _) = crate::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
         &[],
         1,
@@ -463,7 +540,13 @@ async fn setup_deadline_includes_initial_dial_admission() {
     let _occupied = registry.acquire_dial_permit().await;
     let result = timeout(
         4 * CONNECT_TIMEOUT,
-        registry.scope_dials(maybe_tls_wrap_concrete(&node, None, CONNECT_TIMEOUT, None)),
+        registry.scope_dials(maybe_tls_wrap_concrete(
+            &node,
+            None,
+            CONNECT_TIMEOUT,
+            None,
+            &crate::proxy::detour::DetourDialCtx::root(CONNECT_TIMEOUT),
+        )),
     )
     .await
     .expect("REALITY setup must time out before admission becomes available");
@@ -488,7 +571,11 @@ async fn targeted_h2_and_raw_reality_profiles_negotiate_and_authenticate() {
             short_id: [0x19; 8],
             server_name: "localhost".into(),
         };
-        for chrome in [false, true] {
+        for fingerprint in [
+            crate::tls::TlsFingerprint::Plain,
+            crate::tls::TlsFingerprint::Chrome,
+        ] {
+            let chrome = fingerprint.is_chromium();
             for hybrid in [false, true] {
                 for targeted in [false, true] {
                     let (client, mut peer) = tokio::io::duplex(16 * 1024);
@@ -533,12 +620,12 @@ async fn targeted_h2_and_raw_reality_profiles_negotiate_and_authenticate() {
                     };
                     let client = async {
                         let result = if !targeted && hybrid {
-                            super::reality_connect(client, &config, chrome).await
+                            super::reality_connect(client, &config, fingerprint).await
                         } else {
                             reality_connect_with_key_shares(
                                 client,
                                 &config,
-                                chrome,
+                                fingerprint,
                                 hybrid,
                                 targeted.then_some(b"\x02h2".as_slice()),
                             )
@@ -562,7 +649,7 @@ async fn targeted_h2_and_raw_reality_profiles_negotiate_and_authenticate() {
 
 #[test]
 fn repeated_client_hello_is_rejected_without_resealing() {
-    let connector = crate::tls::build_reality_connector(false).unwrap();
+    let connector = crate::tls::build_reality_connector(crate::tls::TlsFingerprint::Plain).unwrap();
     let ssl = connector.configure().unwrap();
     setup_reality_ssl(
         &ssl,

@@ -41,7 +41,7 @@ group {
 | `check_url` | `check_url` | `null` | Per-group TCP health-check target for non-Selector policies. A Selector ignores it with a warning. |
 | — (not in dae) | `check_interval` | `null` | Per-group interval field in seconds. The current runtime does not consult it and uses the global interval. |
 | `tolerance` | `tolerance` | `50` | Nonnegative URLTest switch threshold in milliseconds. Without an explicit value, dae URLTest groups inherit `global.check_tolerance`; the runtime applies an effective minimum of 1 ms. |
-| `idle_timeout` | `idle_timeout` | `null` | Nonnegative URLTest probe-suspension threshold after inactivity, in seconds. With `null`, the health layer uses 1800 seconds. |
+| `idle_timeout` | `idle_timeout` | `null` | Nonnegative probe-suspension threshold after inactivity, in seconds. With `null`, the health layer uses 1800 seconds. The first selection after a group wakes races the picked member against the next candidates instead of trusting pre-pause health, until a fresh probe lands. |
 | `interrupt_connections` | `interrupt_connections` | `false` | Close affected live userspace transports on selection changes, using captured group identities and network. This is transport retirement, not tracking removal; shared UDP carriers retain unaffected views. |
 | — (not in dae) | `id` | random UUID | Internal group identity generated when the field is absent. |
 
@@ -124,7 +124,7 @@ Each challenger's pair with the selection is judged on its own shared blocks; th
 ## Filter resolution
 
 1. A standalone `group('tag')` line adds nested tags to `groups`; it is not evaluated as a node predicate. A nested tag may contribute the leaf selected by that group's current policy. A `group(...)` line containing another predicate or trailing text is reported as a diagnostic and ignored; a group whose only filter is such a line remains empty.
-2. `name(...)` matches `Node.name`. `subtag(...)` maps `Node.subscription_id` to the current subscription tag and matches that tag. Plain arguments are exact matches, `keyword:` is a substring match, and `regex:` is a raw regular expression. Matching is case-sensitive; multiple arguments in one predicate are alternatives.
+2. `name(...)` matches `Node.name`. `subtag(...)` maps `Node.subscription_id` to the current subscription tag and matches that tag. Plain arguments are exact matches, `keyword:` is a substring match, and `regex:` is a raw regular expression. Matching is case-sensitive; multiple arguments in one predicate are alternatives. A comma inside a regex `{n,m}` quantifier, `(...)` group or `[...]` character class does not split the argument.
 3. `&&` combines predicates on one line with AND. Prefixing a predicate with `!` negates it. Separate `name(...)` and `subtag(...)` `filter:` lines combine with OR; standalone `group(...)` lines add nested candidates.
 4. Filter-derived membership is rebuilt after every subscription refresh. Stable node UUIDs therefore do not retain stale membership after their subscription provenance changes.
 5. A group with neither node filters nor nested groups receives all current nodes. Explicit `group()`, an empty filter, an empty nested group, or a filter emptied by subscription refresh selects nothing. Empty contributions remain explicit through JSON/YAML/TOML round-trips and refresh; valid sibling filters still contribute by OR, and `final` remains independent.
@@ -136,6 +136,20 @@ A filter honk cannot parse is ignored and reported by its ordinal among the grou
 Nested selection is depth-capped at 8. When the group manager builds the graph, it removes each cycle-closing edge and logs a warning; an unknown nested tag contributes no candidate. Each nested group contributes the single leaf selected by its own policy, so every dial ultimately resolves to one node.
 
 Clash-facing group output preserves member tags: the `all` field lists direct node names and nested group tags rather than expanding nested groups. Leaf-facing health and connectivity traversal expands the real nodes below those tags.
+
+## Group detour
+
+`detour:` names the front (a node, a group, or `direct`) traffic through this group dials through; it is resolved on every dial, so switching the front takes effect without a restart. A group that does not set `detour:` inherits one through its `filter: group(X)` reference edges (first match in declaration order); an explicit value, including `direct`, wins and stops the search.
+
+For UDP, the front is screened before dialing: group members are checked in order against the rider's UDP need, each front's UDP capability, and the target port, and a front that cannot carry the dial is skipped for the next member. A Shadowsocks or SOCKS5 front that names its own detour is screened out too — its leaf would refuse the UDP dial — so the group tries the next member; naming `direct` still carries. If no member can carry it, the dial fails immediately with `detour could not carry UDP to …` instead of burning the dial timeout. A Shadowsocks member can ride a group detour over TCP; its UDP is still refused before dialing.
+
+XHTTP rides a group detour too: each flow riding the group detour opens its own carrier session through the front instead of sharing the node's pooled sessions (a flow riding the node's own detour keeps pooling), and its UDP control connection rides the same carrier.
+
+A MASQUE rider never nests tunnels: a MASQUE front — a group member or a named node — is refused for it at dial time on TCP and UDP (`detour node … is MASQUE and would nest tunnels`), while a node's own detour to another MASQUE node is still refused at bind time with a warning.
+
+A node-level `dialer-proxy` follows the same fail-closed rule: a Shadowsocks or SOCKS5 node that names one has its UDP dial refused before any packet is sent (`node …: shadowsocks/socks5 UDP cannot carry detour …`); its TCP still rides the front. Other protocols' node-level detours are covered by the same binding check, which refuses when the binding is missing.
+
+Dial failures name the failing hop — `detour hop 0 (socks-a): …` counts legs outward from the rider — and share one deadline across the chain, so each leg waits at most `min(connect_timeout, time left)`; a detour cycle fails fast at 4 hops with `detour depth exceeds 4`, and the failure is charged to the front that actually failed, not the rider; a setup failure, where no front was chosen, is charged to the rider. UDP legs share the same deadline and the same 4-leg cap. Load-time cycle rejection also follows a group's direct member nodes, so a member whose detour names its own group is rejected at load with `invalid-node-detour-cycle` only when no outcome escapes the chain — no direct member, nested group, fallback, or own detour can escape it; otherwise the config loads and a dial that keeps landing on chain nodes fails at the 4-hop cap.
 
 ## Related docs
 

@@ -26,6 +26,7 @@ The dae parser accepts compatibility-only keys and stores them in `GlobalConfig`
 | `tcp_check_http_method` | `tcp_check_http_method` | `"HEAD"` | HTTP method sent by the URL health check. An empty value is treated as `HEAD`. |
 | `udp_check_dns` | `udp_check_dns` | `["dns.google:53", "8.8.8.8", "2001:4860:4860::8888"]` | Comma-separated DNS targets for UDP health checks. Bare IPv4/IPv6, `[IPv6]`, and hostnames default to port `53`; explicit ports must be numeric and in `1..65535`. Malformed brackets or ports fail validation with a located diagnostic. The first literal wins over domain entries; otherwise the first domain is resolved. Resolution and Score use the same decoded host/port, retaining domain identity after resolution. |
 | `check_interval` | `check_interval_secs` | `30s` | Global health-check interval. Must be positive; a value that fails to parse becomes zero and is rejected at validation. The UDP warm coordinator also uses it, with an effective minimum of 10 seconds. |
+| `latency_check_interval` | `latency_check_interval_secs` | `300s` | Full-latency-sweep cadence: every registered node is probed on TCP even when its groups are idle. One sweep also runs at startup, so URLTest-only nodes gain a latency record immediately instead of waiting out a whole interval after a restart. Must be positive; a value that fails to parse becomes zero and is rejected at validation. Changing it requires restart. |
 | `check_tolerance` | `check_tolerance_ms` | `50ms` | Latency improvement required before URLTest changes its selected member. Accepts bare milliseconds, `ms`, or `s`; anything else keeps this default and logs a warning. |
 | `dial_mode` | `dial_mode` | `"domain"` | Destination-domain discovery and routing mode: `ip`, `domain`, `domain+`, or `domain++`. See [Dial modes](#dial-modes). |
 | `allow_insecure` | `allow_insecure` | `false` | Compatibility global TLS-verification fallback. Current TLS connectors do not read it; certificate skipping is configured per node in its share link. |
@@ -36,7 +37,7 @@ The dae parser accepts compatibility-only keys and stores them in `GlobalConfig`
 | `tls_fragment_length` | `tls_fragment_length` | `""` | Compatibility fragmentation-length range. The current TLS connector does not read it. |
 | `tls_fragment_interval` | `tls_fragment_interval` | `""` | Compatibility fragmentation-interval range. The current TLS connector does not read it. |
 | `mptcp` | `mptcp` | `false` | Compatibility MPTCP switch. The current dial path does not read it. |
-| `bootstrap_resolver` | `bootstrap_resolver` | `""` | Marked UDP/TCP resolver for node hostnames and control-plane dials. Empty or failed bootstrap resolution uses `/etc/hosts`, then marked DNS to the first numeric `/etc/resolv.conf` nameserver; no libc NSS or search suffixes. |
+| `bootstrap_resolver` | `bootstrap_resolver` | `""` | Marked UDP/TCP resolver for node hostnames and control-plane dials. Empty or failed bootstrap resolution uses `/etc/hosts`, then marked DNS to the first numeric `/etc/resolv.conf` nameserver; no libc NSS or search suffixes. A DNS [`subtag()` rule](./dns.md#node-server-hosts) can claim a subscription's node hostnames instead. |
 | `fallback_resolver` | `fallback_resolver` | `"8.8.8.8:53"` | Compatibility fallback-resolver value. The current runtime does not read it. |
 | `bandwidth_max_tx` | `bandwidth_max_tx` | `""` | Compatibility transmit-bandwidth hint, such as `'200 mbps'`. The current runtime does not read it. |
 | `bandwidth_max_rx` | `bandwidth_max_rx` | `""` | Compatibility receive-bandwidth hint. The current runtime does not read it. |
@@ -96,6 +97,7 @@ WAN policy tables, routes, source-address rules or NAT configuration.
 These inputs are captured at startup. A reload that changes their effective values is rejected, preserving the active configuration and installed probes:
 
 - `check_interval`.
+- `latency_check_interval`.
 - The first `tcp_check_url`, including its fallback, path, and query text. A missing or empty first value disables HTTP probing; later values do not affect this comparison.
 - `tcp_check_http_method` while HTTP probing is enabled. Empty and `HEAD` are equivalent.
 - The selected `udp_check_dns` target: trim and ignore empty entries, prefer the first IP literal anywhere in the list, otherwise use the first domain, otherwise `8.8.8.8:53`. Admission compares configured address/domain and port, without resolving DNS. Changes to unselected entries remain admissible.
@@ -203,6 +205,7 @@ global {
     tcp_check_http_method: HEAD
     udp_check_dns: 'dns.google:53,8.8.8.8,2001:4860:4860::8888'
     check_interval: 30s
+    latency_check_interval: 300s
     check_tolerance: 50ms
 
     dial_mode: domain++

@@ -42,7 +42,7 @@ group {
 | `check_url` | `check_url` | `null` | 非 Selector 策略的按组 TCP 健康检查目标。Selector 会忽略该字段并告警。 |
 | —（dae 中不可配置） | `check_interval` | `null` | 按组间隔字段，单位为秒。当前运行时不读取该字段，而使用全局间隔。 |
 | `tolerance` | `tolerance` | `50` | 非负整数毫秒；dae URLTest 组未显式设置时继承 `global.check_tolerance`，显式值优先；运行时有效下限为 1 ms。 |
-| `idle_timeout` | `idle_timeout` | `null` | 非负整数秒，URLTest 不活跃后暂停探测的阈值；省略时健康层使用 1800 秒。 |
+| `idle_timeout` | `idle_timeout` | `null` | 非负整数秒，组不活跃后暂停探测的阈值；省略时健康层使用 1800 秒。组唤醒后的首次选择不直接信任暂停前的健康数据，而是把选中成员与后续候选一起竞速，直到新的探针结果落地。 |
 | `interrupt_connections` | `interrupt_connections` | `false` | 选择变化时按捕获的组身份/路径与网络关闭精确旧 TCP/UDP owner，不再仅移除 tracker；共享 XUDP 只退役匹配 view。严格布尔值。 |
 | —（dae 中不可配置） | `id` | 随机 UUID | 字段缺失时生成的内部组标识。 |
 
@@ -123,7 +123,7 @@ setup/TX 后的定向 Traffic RX 可在 flow 结束前打开有额度的半开�
 ## 过滤解析
 
 1. 单独的 `group('tag')` 行把嵌套 tag 加入 `groups`，不作为节点谓词求值。嵌套 tag 可以贡献该组当前策略选出的叶节点。包含其他谓词或尾随文本的 `group(...)` 行会被忽略并报告诊断信息；如果组内只有这一条过滤器，该组的成员为空。
-2. `name(...)` 匹配 `Node.name`。`subtag(...)` 把 `Node.subscription_id` 映射到当前订阅 tag 并匹配该 tag。普通参数是精确匹配，`keyword:` 是子串匹配，`regex:` 是原始正则表达式。匹配区分大小写；同一谓词中的多个参数互为候选。
+2. `name(...)` 匹配 `Node.name`。`subtag(...)` 把 `Node.subscription_id` 映射到当前订阅 tag 并匹配该 tag。普通参数是精确匹配，`keyword:` 是子串匹配，`regex:` 是原始正则表达式。匹配区分大小写；同一谓词中的多个参数互为候选。正则 `{n,m}` 量词、`(…)` 分组或 `[…]` 字符类内的逗号不会切分参数。
 3. 同一行中由 `&&` 连接的谓词按 AND 求值。在谓词前加 `!` 会对其取反。不同 `name(...)` 和 `subtag(...)` `filter:` 行之间按 OR 求值；单独的 `group(...)` 行加入嵌套候选。
 4. 每次订阅刷新后都会重建过滤后的成员关系。因此，节点 UUID 即使不变，也不会在订阅来源变化后保留过期成员关系。
 5. 既没有节点过滤器也没有嵌套组的组会接收当前全部节点。显式 `group()`、空过滤器、空嵌套组或订阅刷新后变空的过滤器均不选择节点。这些空结果在 JSON/YAML/TOML 序列化与重新解析以及刷新后仍保留；有效的同级过滤器继续按 OR 提供候选，`final` 保持独立。
@@ -143,6 +143,8 @@ honk 会忽略无法解析的过滤器，并在诊断中注明其在组内节点
 `filter: group(X)` 是引用边而非拷贝节点列表，因此本组没写 `detour:` 时会继承 X 的 detour：按声明顺序对引用边做广度优先查找，取第一个命中的值，并用 `visited` 防环。显式 `detour:`（含 `direct`）优先并停止查找。`final:` 只是策略无合格选择时的回退，不参与继承；用 `name()` / `subtag()` 直接过滤出成员、没有引用边的组也不会继承。
 
 组 detour 的解析集中在 `group_detour()`，TCP 拨号、UDP 拨号以及 Clash / 原生 API 的延迟测试都读同一个结果，所以延迟测试测到的是真实业务链路。前置写成组时，Selector 切换或 Fallback 故障转移会在后续拨号立即生效，不需要重启。协议支持范围与验证方法见[链式代理与 MASQUE 配置指南](../guide/chained-proxy-and-masque.md)。
+
+UDP 拨号前会先筛一遍前置：按（末端协议的 UDP 需求 × 前置的 UDP 能力 × 目标端口）逐个检查组内候选前置，筛掉不能用的、换下一个；全部筛掉时立即报错 `detour could not carry UDP to …`，不等满拨号超时。Shadowsocks 作末端时 TCP 可走组 detour，UDP 仍拒绝。
 
 ## 相关文档
 
