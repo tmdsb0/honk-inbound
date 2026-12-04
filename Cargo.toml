@@ -192,8 +192,10 @@ boring-sys = { git = "https://github.com/Glassyiris/boring-sys", rev = "3beb573b
 # honk fork (branch `honk-0.11` = upstream 0.11.x + patches, auto-merged): bound receive fragmentation, expose delivery and flow-control state,
 # allow runtime flow-control window tuning, auto-tune the connection receive window, report per-packet events to congestion controllers,
 # let a controller pace by rate, and provide BBRv3 (Glassyiris/quinn#12).
-quinn = { git = "https://github.com/Glassyiris/quinn", rev = "11f1de84c28305a3c98ace6d681c35219a8d1e6c" }
-quinn-proto = { git = "https://github.com/Glassyiris/quinn", rev = "11f1de84c28305a3c98ace6d681c35219a8d1e6c" }
+# Cap the pacer burst at 10ms of the congestion window so a slow cellular path
+# is not hit with a 10-datagram burst (6106757-lab/quinn fix/quinn-honk-0.11).
+quinn = { git = "https://github.com/6106757-lab/quinn", rev = "3e254e610a8c4c48fbbb9bc2dbae39996dc9bee7" }
+quinn-proto = { git = "https://github.com/6106757-lab/quinn", rev = "3e254e610a8c4c48fbbb9bc2dbae39996dc9bee7" }
 # h3 0.0.8 vendor: its `Protocol` enum only knows `webtransport` and
 # `connect-udp`, but WARP's HTTP/3 MASQUE endpoint answers 400 unless the
 # extended CONNECT uses the private `:protocol = cf-connect-ip`. The crate's
