@@ -230,6 +230,11 @@ pub enum TcpState {
     TcpStateClosing = 1,
 }
 
+// `publish_fresh_tcp` writes bytes 0..8 of the fresh state as one zero word,
+// which is only correct while Active is 0.
+const _TCP_STATE_VALUES: () =
+    assert!(TcpState::TcpStateActive as u8 == 0 && TcpState::TcpStateClosing as u8 == 1);
+
 /// Protocol-specific state stored in [`ConnState::state`] for UDP entries.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +333,20 @@ const _: () = assert!(core::mem::offset_of!(RetirementFence, padding) == 12);
 #[inline(always)]
 pub fn tcp_conn_state_expired(state: &ConnState, elapsed_ns: u64) -> bool {
     state.state == TcpState::TcpStateClosing as u8 && elapsed_ns > TCP_CONN_STATE_CLOSING_TIMEOUT_NS
+}
+
+/// Whether the WAN egress entry must evaluate routing for a UDP packet.
+///
+/// The tail's fast path only short-circuits a live hit whose routing
+/// decision was published (meta bit 56). A hit with an unpublished meta —
+/// e.g. one created by a reverse observation before any forward decision —
+/// falls through to the tail's miss branch, which applies the decision the
+/// entry carried in scratch. The entry must therefore route whenever the
+/// tail would take that miss branch: a short-lived flow, a miss, or an
+/// unpublished hit.
+#[inline(always)]
+pub fn udp_wan_entry_needs_routing(short_lived: bool, seen: Option<&ConnState>) -> bool {
+    short_lived || seen.is_none_or(|state| !state.meta.is_published())
 }
 
 #[repr(C)]
@@ -431,6 +450,34 @@ mod tests {
             &state,
             TCP_CONN_STATE_CLOSING_TIMEOUT_NS + 1
         ));
+    }
+
+    #[test]
+    fn udp_wan_entry_routes_unpublished_hit() {
+        // A reverse observation creates exactly this: state None, meta raw 0.
+        let unpublished = ConnState {
+            state: UdpDecisionState::None as u8,
+            ..Default::default()
+        };
+        let published = ConnState {
+            state: UdpDecisionState::Proxy as u8,
+            meta: RoutingMeta {
+                raw: crate::ROUTING_META_FLAG_PUBLISHED,
+            },
+            ..Default::default()
+        };
+
+        // The boundary case: a live non-short-lived hit whose decision was
+        // never published must be routed at the entry, or the tail applies a
+        // stale scratch decision left by an earlier packet on this CPU.
+        assert!(udp_wan_entry_needs_routing(false, Some(&unpublished)));
+        // A published hit takes the tail's fast path: no routing at entry.
+        assert!(!udp_wan_entry_needs_routing(false, Some(&published)));
+        // Short-lived flows and misses always route, published or not.
+        assert!(udp_wan_entry_needs_routing(true, Some(&published)));
+        assert!(udp_wan_entry_needs_routing(true, Some(&unpublished)));
+        assert!(udp_wan_entry_needs_routing(false, None));
+        assert!(udp_wan_entry_needs_routing(true, None));
     }
 
     #[test]

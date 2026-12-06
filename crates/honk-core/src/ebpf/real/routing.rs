@@ -13,6 +13,17 @@ use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::fd::{FromRawFd, OwnedFd};
 
+/// Programs that carry the `honk_route_slotN` subprogram and therefore accept
+/// the generated routing extension.
+///
+/// The WAN egress routing slot is hosted on the `wan_egress_l2/l3` TC entry
+/// classifiers rather than the `wan_egress_{tcp,udp}_tail` jump-table members:
+/// Linux 7.2+ refuses an EXT link against a tail-call target (EBUSY,
+/// CVE-2024-47794), so the tails cannot be freplace targets themselves. The
+/// entry classifiers are attached straight to the hook (never tail-called), so
+/// their slot call can be replaced on every supported kernel. The entry computes
+/// the decision and carries it to the tail through `PKT_SCRATCH_KEY`. The LAN
+/// ingress classifiers are likewise attached directly and take the link itself.
 const ROUTING_TARGETS: [&str; 4] = [
     "lan_ingress_l2",
     "lan_ingress_l3",
@@ -54,6 +65,7 @@ struct RoutingMaps {
 }
 
 struct Target {
+    name: &'static str,
     fd: ProgramFd,
     function_id: u32,
     btf: Btf,
@@ -344,7 +356,8 @@ fn attach_extension(program: &OwnedFd, target: &Target) -> anyhow::Result<OwnedF
     attr.link_create.attach_type = 0;
     bpf_fd(bpf_cmd::BPF_LINK_CREATE, &mut attr).map_err(|error| {
         anyhow::anyhow!(
-            "BPF_LINK_CREATE EXT target btf {}: {error}",
+            "BPF_LINK_CREATE EXT target '{}' btf {}: {error}",
+            target.name,
             target.function_id
         )
     })
@@ -516,6 +529,7 @@ impl RealEbpfBackend {
             let btf = Btf::parse(&bytes, Default::default())?;
             let function_id = btf.id_by_type_name_kind(slot_name, BtfKind::Func)?;
             result.push(Target {
+                name,
                 fd,
                 function_id,
                 btf,
@@ -610,8 +624,8 @@ impl RealEbpfBackend {
         let version =
             kernel_version().ok_or_else(|| anyhow::anyhow!("cannot determine kernel version"))?;
         anyhow::ensure!(
-            version >= (6, 12, 0),
-            "routing tests require Linux 6.12 or newer"
+            meets_floor(version),
+            "routing tests require Linux 6.6.40 or newer"
         );
         layout::validate_object(obj)?;
         param.tcp_daens_netns_id = crate::daens::daens_netns_id()?;
@@ -619,6 +633,7 @@ impl RealEbpfBackend {
         loader.override_global("PARAM", &param, true);
         let mut bpf = loader.load(obj)?;
         layout::validate_loaded_maps(&bpf)?;
+        bindings::populate_wan_tails(&mut bpf)?;
         let retirement_grace_inner = retirement::init_retirement_grace(&mut bpf)?;
         let tcp_live_pins = tcp_binding::take_live_pins(&mut bpf)?;
         Ok(Self {

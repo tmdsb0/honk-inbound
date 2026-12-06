@@ -76,9 +76,21 @@ fn parse_kernel_release(release: &str) -> Option<(u32, u32, u32)> {
     (found >= 2).then_some((groups[0], groups[1], groups[2]))
 }
 
+/// Minimum kernel for the real eBPF backend: 6.6.40, the first release with
+/// the backported `bpf_redirect_peer` fix. Below it the peer fast path is
+/// unavailable, so the gate refuses to start rather than failing obscurely
+/// later; the verifier itself accepts the programs on any 6.6.40+ kernel.
+pub(crate) const MIN_KERNEL_VERSION: (u32, u32, u32) = (6, 6, 40);
+
+/// Whether a parsed kernel release meets the real-backend floor.
+#[inline(always)]
+pub(crate) fn meets_floor(version: (u32, u32, u32)) -> bool {
+    version >= MIN_KERNEL_VERSION
+}
+
 #[cfg(test)]
 mod kernel_version_tests {
-    use super::parse_kernel_release;
+    use super::{meets_floor, parse_kernel_release};
 
     #[test]
     fn parses_vendor_suffixed_and_future_releases() {
@@ -95,6 +107,17 @@ mod kernel_version_tests {
         );
         assert_eq!(parse_kernel_release("6"), None);
         assert_eq!(parse_kernel_release("garbage"), None);
+    }
+
+    #[test]
+    fn floor_admits_6_6_40_and_newer() {
+        assert!(!meets_floor((6, 6, 39)));
+        assert!(meets_floor((6, 6, 40)));
+        assert!(meets_floor((6, 6, 120)));
+        assert!(meets_floor((6, 12, 0)));
+        assert!(meets_floor((7, 0, 0)));
+        assert!(!meets_floor((6, 5, 99)));
+        assert!(!meets_floor((5, 15, 164)));
     }
 }
 
@@ -1017,19 +1040,10 @@ impl EbpfBackend for RealEbpfBackend {
     }
 
     fn get_bpf_stats(&self, k: u32) -> anyhow::Result<Option<u64>> {
-        // BPF_STATS_MAP is per-CPU, so the kernel path needs no atomic RMW on
-        // a shared cacheline. Userspace sums the per-CPU values on read.
-        let map = self
-            .bpf()?
-            .map("BPF_STATS_MAP")
-            .ok_or_else(|| anyhow::anyhow!("map 'BPF_STATS_MAP' not found"))?;
-        let array = AyaPerCpuArray::<_, u64>::try_from(map)
-            .map_err(|error| anyhow::anyhow!("map 'BPF_STATS_MAP': {error}"))?;
-        match array.get(&k, 0) {
-            Ok(values) => Ok(Some(values.iter().sum())),
-            Err(MapError::KeyNotFound) => Ok(None),
-            Err(error) => Err(anyhow::anyhow!("map 'BPF_STATS_MAP' get[{k}]: {error}")),
-        }
+        // The full 6.6 eBPF tree declares BPF_STATS_MAP as a plain ARRAY.
+        // Reading it as a PerCpuArray fails with "invalid map type 2" at
+        // runtime (janitor telemetry) and in the real-kernel tests.
+        self.array_get("BPF_STATS_MAP", k)
     }
 
     fn detach_hooks(&mut self) -> anyhow::Result<()> {

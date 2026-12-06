@@ -178,6 +178,31 @@ async fn check_url_dns_failure_keeps_last_good_addresses() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn set_http_probe_returns_when_dns_never_resolves() {
+    // Startup must not block on the check-URL DNS resolve: a resolver
+    // that never answers (stalled upstream) must not hold
+    // `configure_health_loop` forever. The resolve is bounded to 5s;
+    // with paused time the bound fires immediately.
+    let set = AliveDialerSet::new();
+    let hanging: ResolveHook = Arc::new(|_, _| Box::pin(async { std::future::pending().await }));
+    set.set_resolver(hanging);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        set.set_http_probe(
+            Arc::new(MockHttpProber {
+                result: HttpProbeResult::WarmSuccess(Duration::from_millis(1)),
+            }),
+            "https://www.gstatic.com/generate_204".into(),
+            "HEAD".into(),
+        ),
+    )
+    .await
+    .expect("set_http_probe must return despite a never-resolving DNS hook");
+    // No addresses resolved and no literal fallbacks in the URL.
+    assert!(set.check_url_ips.read().is_empty());
+}
+
 #[tokio::test]
 async fn health_cycle_with_unresolvable_check_url_records_nothing_and_leaves_state() {
     // Guard test: a frozen cycle must not invent node evidence. It passes

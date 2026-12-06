@@ -358,6 +358,95 @@ async fn mock_plane(backend: crate::ebpf::mock::MockEbpfBackend) -> ControlPlane
     plane
 }
 
+/// A hanging UDP check DNS must not stall startup: the health loop starts
+/// while the check target is still unresolved, and the target resolves
+/// lazily on the first health cycle instead.
+#[tokio::test]
+async fn health_loop_starts_when_udp_check_dns_never_resolves() -> anyhow::Result<()> {
+    // TCP blackhole: accepts the DNS exchange and never answers, so the
+    // check-target resolution stays pending past the startup timeout.
+    let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let blackhole_port = blackhole.local_addr()?.port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = blackhole.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 2048];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+            });
+        }
+    });
+    let mut config = Config::default();
+    // Match the 22022 production shape: no global check URL (an HTTP check
+    // URL would resolve its hostname here too) and a domain UDP check target.
+    config.global.tcp_check_url.clear();
+    config.global.udp_check_dns = vec!["dns.google:53".into()];
+    let mut plane = ControlPlane::new(
+        config,
+        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+        crate::routing::Router::new(&[], "direct").expect("test router"),
+        Arc::new(crate::proxy::ProxyRegistry::default_resolver().expect("test proxy registry")),
+        crate::dns::DnsResolver::new(&honk_config::dns::DnsConfig::default())
+            .expect("test DNS resolver"),
+        blackhole_dns_forwarder(blackhole_port),
+    )
+    .expect("test control plane");
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), plane.configure_health_loop())
+        .await
+        .expect("configure_health_loop stalled on UDP check DNS resolution");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "startup waited for UDP check DNS resolution: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        plane.health_task.is_some(),
+        "health check loop was not spawned"
+    );
+    Ok(())
+}
+
+/// Mirror `support::test_dns_forwarder`, but the single upstream is a TCP
+/// listener that accepts the exchange and never answers.
+fn blackhole_dns_forwarder(port: u16) -> Arc<crate::dns::forwarder::DnsForwarder> {
+    let cache = Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(
+        100,
+    )));
+    let router = Arc::new(
+        crate::dns::routing::DnsRouter::new(&honk_config::dns::DnsRouting {
+            rules: vec![],
+            fallback: "default".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let upstream_pool = Arc::new(
+        crate::dns::upstream_pool::UpstreamPool::new(
+            &[honk_config::dns::DnsUpstream {
+                name: "default".into(),
+                address: format!("127.0.0.1:{port}"),
+                protocol: honk_config::types::DnsProtocol::Tcp,
+                tls_server_name: None,
+                outbound: None,
+            }],
+            router.clone(),
+        )
+        .unwrap(),
+    );
+    crate::dns::forwarder::DnsForwarder::new(upstream_pool, cache, router)
+        .with_cache_enabled(false)
+        .into()
+}
+
 #[tokio::test]
 async fn shutdown_quiesces_nfqueue_before_closing_datapath_admission() -> anyhow::Result<()> {
     let backend = crate::ebpf::mock::MockEbpfBackend::new();

@@ -269,6 +269,28 @@ fn load_classifier(backend: &mut RealEbpfBackend, name: &str) {
     }
 }
 
+/// A test-only classifier with a deeper call chain than the production
+/// datapath can exceed the verifier's combined stack budget on older kernels.
+/// Skip only that specific verifier rejection; any other load error remains a
+/// hard failure.
+fn try_load_classifier(backend: &mut RealEbpfBackend, name: &str) -> bool {
+    let program: &mut SchedClassifier = backend
+        .bpf_mut()
+        .unwrap()
+        .program_mut(name)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    match program.load() {
+        Ok(()) | Err(ProgramError::AlreadyLoaded) => true,
+        Err(error) if format!("{error}").contains("stack size") => {
+            eprintln!("skip: {name} exceeds this kernel's verifier stack budget: {error}");
+            false
+        }
+        Err(error) => panic!("load {name}: {error}"),
+    }
+}
+
 fn run(backend: &RealEbpfBackend, name: &str, packet: &[u8], input: SkbInput) -> Run {
     let program: &SchedClassifier = backend
         .bpf()
@@ -481,7 +503,7 @@ fn dns_ordering_rules() -> Vec<honk_config::routing::RoutingRule> {
 }
 
 #[test]
-#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+#[ignore = "requires root, Linux 6.6+, and HONK_ROUTING_TEST_OBJECT"]
 fn dns_direct_must_marks_keep_lan_native_and_reroute_wan_v4_v6_tcp_udp() {
     isolated(|| {
         let destinations = [
@@ -580,7 +602,7 @@ fn dns_direct_must_marks_keep_lan_native_and_reroute_wan_v4_v6_tcp_udp() {
 }
 
 #[test]
-#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+#[ignore = "requires root, Linux 6.6+, and HONK_ROUTING_TEST_OBJECT"]
 fn dns_block_redirects_nonmust_and_drops_must() {
     isolated(|| {
         for must in [false, true] {
@@ -720,7 +742,7 @@ fn dns_block_redirects_nonmust_and_drops_must() {
 }
 
 #[test]
-#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+#[ignore = "requires root, Linux 6.6+, and HONK_ROUTING_TEST_OBJECT"]
 fn dns_policy_order_mode_flags_carriers_and_handoff_generation_are_exact() {
     isolated(|| {
         let rules = dns_ordering_rules();

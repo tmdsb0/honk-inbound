@@ -611,7 +611,28 @@ impl AliveDialerSet {
         // Resolve the check URL hostname once at startup; dae-format literal
         // fallback IPs (comma-separated) are merged in so probes still have
         // targets even when DNS resolution fails.
-        let addrs = self.resolve_host(hostname, port).await.unwrap_or_default();
+        //
+        // The resolve is bounded: the resolver can stall while the engine
+        // is still starting (its upstream may route through the proxy
+        // itself), and startup must not wait on it forever. On timeout
+        // the check URL keeps only its literal fallback IPs and the
+        // health loop still starts.
+        let addrs = match tokio::time::timeout(
+            Duration::from_secs(5),
+            self.resolve_host(hostname, port),
+        )
+        .await
+        {
+            Ok(Ok(addrs)) => addrs,
+            Ok(Err(_)) => Vec::new(),
+            Err(_) => {
+                tracing::warn!(
+                    "Health check URL '{}' DNS resolution timed out; continuing with literal fallback IPs",
+                    hostname
+                );
+                Vec::new()
+            }
+        };
         if addrs.is_empty() {
             tracing::warn!("Failed to resolve health check URL '{}'", hostname);
         }

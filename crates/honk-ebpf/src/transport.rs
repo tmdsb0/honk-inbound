@@ -33,7 +33,77 @@ pub const IPPROTO_HOPOPTS: u8 = 0;
 pub const IPPROTO_ROUTING: u8 = 43;
 pub const IPPROTO_FRAGMENT: u8 = 44;
 pub const IPPROTO_DSTOPTS: u8 = 60;
+/// IPv6 extension headers the walk accepts before giving up, as in the 6.12
+/// original. The bound must stay a constant: a 6.6 workaround once made the
+/// trip count runtime-opaque so the walk would merge into one verifier state,
+/// but 6.6 rejects a back edge whose state is unchanged precisely because an
+/// unchanged back edge means the loop cannot terminate ("infinite loop
+/// detected"). An exact counter is what makes termination provable.
 pub const IPV6_MAX_EXTENSIONS: usize = 8;
+
+/// Zero a parse-scratch region in u64 chunks (`bytes` any size). Two 6.6
+/// verifier hazards live here:
+///   1. A byte-granular bulk store compiles to a byte loop whose
+///      per-iteration map offsets each become a distinct verifier state.
+///   2. Even hand-chunked plain constant-zero stores get RE-merged by LLVM's
+///      MergeConsecutiveStores back into a `memset` call (measured: the 15
+///      u64 stores of the whole-scratch zero came back as memset(120), a
+///      120-iteration byte loop in the hottest parse path). Volatile stores
+///      cannot be merged or reordered away, and each unrolls to a single
+///      fixed-offset insn, keeping the verifier state count flat.
+/// The targets are per-cpu map values, so volatile costs no stack frame.
+#[inline(always)]
+unsafe fn zero_parse_chunks(ptr: *mut u8, bytes: usize) {
+    let d = ptr as *mut u64;
+    let words = bytes / 8;
+    let mut i = 0;
+    while i < words {
+        d.add(i).write_volatile(0);
+        i += 1;
+    }
+    let mut off = words * 8;
+    if bytes - off >= 4 {
+        ((d as *mut u8).add(off) as *mut u32).write_volatile(0);
+        off += 4;
+    }
+    if bytes - off >= 2 {
+        ((d as *mut u8).add(off) as *mut u16).write_volatile(0);
+        off += 2;
+    }
+    if bytes > off {
+        (d as *mut u8).add(off).write_volatile(0);
+    }
+}
+
+/// Copy a packet header in u64 chunks (`bytes` any size). A byte-wise
+/// `ptr::read` walks the packet at per-byte offsets — each a distinct
+/// verifier state on 6.6 — while chunked words keep the state count flat.
+/// Unaligned packet words are permitted by the x86_64 JIT.
+#[inline(always)]
+unsafe fn copy_packet_chunks(dst: *mut u8, src: *const u8, bytes: usize) {
+    let d = dst as *mut u64;
+    let s = src as *const u64;
+    let words = bytes / 8;
+    let mut i = 0;
+    while i < words {
+        d.add(i).write_unaligned(s.add(i).read_unaligned());
+        i += 1;
+    }
+    let mut off = words * 8;
+    if bytes - off >= 4 {
+        ((d as *mut u8).add(off) as *mut u32)
+            .write_unaligned(((s as *const u8).add(off) as *const u32).read_unaligned());
+        off += 4;
+    }
+    if bytes - off >= 2 {
+        ((d as *mut u8).add(off) as *mut u16)
+            .write_unaligned(((s as *const u8).add(off) as *const u16).read_unaligned());
+        off += 2;
+    }
+    if bytes > off {
+        (d as *mut u8).add(off).write_unaligned((s as *const u8).add(off).read());
+    }
+}
 
 /// True for IPv6 extension headers (hop-by-hop, routing, fragment, destination options).
 #[inline(always)]
@@ -70,9 +140,18 @@ pub struct ParsedPacket {
     pub is_fragmented: u8,
     pub routing_input: honk_ebpf_common::RoutingInput,
     pub route_witness: honk_ebpf_common::KernelRouteWitness,
+    /// Routing generation of the decision computed at the TC entry. Carried
+    /// across the WAN egress tail call so the tail can stamp it on the handoff
+    /// without recomputing the policy (the tail is a tail-call target and
+    /// cannot host the freplace slot on Linux 7.2+, CVE-2024-47794).
+    pub routing_generation: u64,
     pub trace_id: u32,
     pub frag_id: u32,
     pub incarnation: u64,
+    /// Non-zero when the TC entry already evaluated the routing policy and
+    /// stored the decision in `route_witness.output.decision`. The tail reads
+    /// it instead of calling the slot itself.
+    pub routing_computed: u8,
 }
 
 /// Malformed packet: invalid header, bad length, too many extension headers.
@@ -195,6 +274,7 @@ pub fn udp_has_quic_long_header(ctx: &TcContext, link_h_len: u32, pkt: &ParsedPa
         }
         offset += mem::size_of::<Ipv6Hdr>() as u32;
 
+        // Same constant-bounded walk as parse_fast (see the note there).
         for _ in 0..IPV6_MAX_EXTENSIONS {
             if nexthdr == IPPROTO_UDP {
                 break;
@@ -284,13 +364,7 @@ impl ParseTransportExt for ParseTransportCtx {
             }
             offset += mem::size_of::<EthHdr>() as u32;
         } else {
-            unsafe {
-                ptr::write_bytes(
-                    &mut self.ethh as *mut _ as *mut u8,
-                    0,
-                    mem::size_of::<EthHdr>(),
-                )
-            };
+            unsafe { zero_parse_chunks(&mut self.ethh as *mut _ as *mut u8, mem::size_of::<EthHdr>()) };
             self.ethh.ether_type = ctx.skb.protocol() as u16;
         }
 
@@ -299,31 +373,11 @@ impl ParseTransportExt for ParseTransportCtx {
         self.listener_l4proto = 0;
         self.is_fragmented = 0;
         unsafe {
-            ptr::write_bytes(
-                &mut self.iph as *mut _ as *mut u8,
-                0,
-                mem::size_of::<Ipv4Hdr>(),
-            );
-            ptr::write_bytes(
-                &mut self.ipv6h as *mut _ as *mut u8,
-                0,
-                mem::size_of::<Ipv6Hdr>(),
-            );
-            ptr::write_bytes(
-                &mut self.icmp6h as *mut _ as *mut u8,
-                0,
-                mem::size_of::<Icmpv6Hdr>(),
-            );
-            ptr::write_bytes(
-                &mut self.tcph as *mut _ as *mut u8,
-                0,
-                mem::size_of::<TcpHdr>(),
-            );
-            ptr::write_bytes(
-                &mut self.udph as *mut _ as *mut u8,
-                0,
-                mem::size_of::<UdpHdr>(),
-            );
+            zero_parse_chunks(&mut self.iph as *mut _ as *mut u8, mem::size_of::<Ipv4Hdr>());
+            zero_parse_chunks(&mut self.ipv6h as *mut _ as *mut u8, mem::size_of::<Ipv6Hdr>());
+            zero_parse_chunks(&mut self.icmp6h as *mut _ as *mut u8, mem::size_of::<Icmpv6Hdr>());
+            zero_parse_chunks(&mut self.tcph as *mut _ as *mut u8, mem::size_of::<TcpHdr>());
+            zero_parse_chunks(&mut self.udph as *mut _ as *mut u8, mem::size_of::<UdpHdr>());
         }
 
         if self.ethh.ether_type == ETH_P_IP.to_be() {
@@ -403,6 +457,8 @@ impl ParseTransportExt for ParseTransportCtx {
             self.ihl = (mem::size_of::<Ipv6Hdr>() / 4) as u8;
             let mut nexthdr = self.ipv6h.next_hdr;
 
+            // Same constant-bounded walk as parse_fast (see the note there):
+            // an opaque trip count trips 6.6's infinite-loop check.
             for _ in 0..IPV6_MAX_EXTENSIONS {
                 if nexthdr == IPPROTO_NONE {
                     return Err(ERR_MALFORMED);
@@ -526,13 +582,7 @@ impl ParseTransportExt for ParseTransportCtx {
         let data_end = ctx.data_end() as *const u8;
         let mut offset = 0u32;
 
-        unsafe {
-            ptr::write_bytes(
-                self as *mut _ as *mut u8,
-                0,
-                mem::size_of::<ParseTransportCtx>(),
-            );
-        }
+        unsafe { zero_parse_chunks(self as *mut _ as *mut u8, mem::size_of::<ParseTransportCtx>()) };
 
         if link_h_len == ETH_HLEN {
             let eth_ptr = data as *const EthHdr;
@@ -560,8 +610,7 @@ impl ParseTransportExt for ParseTransportCtx {
 
             // Deep-copy the entire IP header struct to preserve bitfield fields
             // that cannot be assigned field-by-field through method getters.
-            // `ptr::read` here becomes a `memmove` loop that Linux 7.4 rejects.
-            unsafe { ptr::copy_nonoverlapping(iph_ptr, &mut self.iph, 1) };
+            unsafe { copy_packet_chunks(&mut self.iph as *mut _ as *mut u8, iph_ptr as *const u8, mem::size_of::<Ipv4Hdr>()) };
             self.ihl = iph.ihl();
             self.l4proto = iph.proto;
 
@@ -580,7 +629,7 @@ impl ParseTransportExt for ParseTransportCtx {
                     if unsafe { data.add(l4_offset + mem::size_of::<TcpHdr>()) } > data_end {
                         return Err(ERR_FALLBACK);
                     }
-                    unsafe { ptr::copy_nonoverlapping(tcph_ptr, &mut self.tcph, 1) };
+                    unsafe { copy_packet_chunks(&mut self.tcph as *mut _ as *mut u8, tcph_ptr as *const u8, mem::size_of::<TcpHdr>()) };
                     return Ok(());
                 }
                 IPPROTO_UDP => {
@@ -588,7 +637,7 @@ impl ParseTransportExt for ParseTransportCtx {
                     if unsafe { data.add(l4_offset + mem::size_of::<UdpHdr>()) } > data_end {
                         return Err(ERR_FALLBACK);
                     }
-                    unsafe { ptr::copy_nonoverlapping(udph_ptr, &mut self.udph, 1) };
+                    unsafe { copy_packet_chunks(&mut self.udph as *mut _ as *mut u8, udph_ptr as *const u8, mem::size_of::<UdpHdr>()) };
                     self.listener_l4proto = IPPROTO_UDP;
                     return Ok(());
                 }
@@ -603,13 +652,20 @@ impl ParseTransportExt for ParseTransportCtx {
             }
             let ipv6h = unsafe { &*ipv6h_ptr };
 
-            unsafe { ptr::copy_nonoverlapping(ipv6h_ptr, &mut self.ipv6h, 1) };
+            unsafe { copy_packet_chunks(&mut self.ipv6h as *mut _ as *mut u8, ipv6h_ptr as *const u8, mem::size_of::<Ipv6Hdr>()) };
             self.l4proto = ipv6h.next_hdr;
             self.ihl = (mem::size_of::<Ipv6Hdr>() / 4) as u8;
             offset += mem::size_of::<Ipv6Hdr>() as u32;
 
             let mut nexthdr = ipv6h.next_hdr;
 
+            // A walk the verifier can prove terminates. The 6.6 workaround
+            // this replaces made the trip count runtime-opaque so every pass
+            // would merge into one state; 6.6 reads an unchanged back edge as
+            // proof of non-termination instead ("infinite loop detected"), so
+            // the exact counter of the 6.12 original is what makes the bound
+            // provable. Memory safety is carried entirely by the data_end
+            // checks below; 8 iterations bound offset by ~16 KiB.
             for _ in 0..IPV6_MAX_EXTENSIONS {
                 if nexthdr == IPPROTO_NONE {
                     return Err(ERR_MALFORMED);
@@ -655,7 +711,7 @@ impl ParseTransportExt for ParseTransportCtx {
                     if unsafe { data.add(offset as usize + mem::size_of::<TcpHdr>()) } > data_end {
                         return Err(ERR_FALLBACK);
                     }
-                    unsafe { ptr::copy_nonoverlapping(tcph_ptr, &mut self.tcph, 1) };
+                    unsafe { copy_packet_chunks(&mut self.tcph as *mut _ as *mut u8, tcph_ptr as *const u8, mem::size_of::<TcpHdr>()) };
                     return Ok(());
                 }
                 IPPROTO_UDP => {
@@ -663,7 +719,7 @@ impl ParseTransportExt for ParseTransportCtx {
                     if unsafe { data.add(offset as usize + mem::size_of::<UdpHdr>()) } > data_end {
                         return Err(ERR_FALLBACK);
                     }
-                    unsafe { ptr::copy_nonoverlapping(udph_ptr, &mut self.udph, 1) };
+                    unsafe { copy_packet_chunks(&mut self.udph as *mut _ as *mut u8, udph_ptr as *const u8, mem::size_of::<UdpHdr>()) };
                     self.listener_l4proto = IPPROTO_UDP;
                     return Ok(());
                 }
@@ -673,7 +729,7 @@ impl ParseTransportExt for ParseTransportCtx {
                     {
                         return Err(ERR_FALLBACK);
                     }
-                    unsafe { ptr::copy_nonoverlapping(icmp6h_ptr, &mut self.icmp6h, 1) };
+                    unsafe { copy_packet_chunks(&mut self.icmp6h as *mut _ as *mut u8, icmp6h_ptr as *const u8, mem::size_of::<Icmpv6Hdr>()) };
                     return Ok(());
                 }
                 _ => return Err(PASS_UNSUPPORTED),
@@ -693,7 +749,7 @@ impl ParseTransportExt for ParseTransportCtx {
 
     #[inline(always)]
     fn fill_tuples(&self, tuples: &mut Tuples) {
-        unsafe { ptr::write_bytes(tuples as *mut _ as *mut u8, 0, mem::size_of::<Tuples>()) };
+        unsafe { zero_parse_chunks(tuples as *mut _ as *mut u8, mem::size_of::<Tuples>()) };
         tuples.five.l4proto = self.l4proto;
 
         if self.iph.version() == 4 {
@@ -754,9 +810,26 @@ pub fn parse_packet(ctx: &TcContext, link_h_len: u32, out: &mut ParsedPacket) ->
     }
 
     // Miss-only routing scratch must not add clearing work to cached packets.
-    out.ethh = tctx.ethh;
-    out.tcph = tctx.tcph;
-    out.udph = tctx.udph;
+    // Map-to-map struct assignments compile to byte loops whose per-iteration
+    // offsets are distinct verifier states on 6.6; chunk them like the packet
+    // reads above.
+    unsafe {
+        copy_packet_chunks(
+            &mut out.ethh as *mut _ as *mut u8,
+            &tctx.ethh as *const _ as *const u8,
+            mem::size_of::<EthHdr>(),
+        );
+        copy_packet_chunks(
+            &mut out.tcph as *mut _ as *mut u8,
+            &tctx.tcph as *const _ as *const u8,
+            mem::size_of::<TcpHdr>(),
+        );
+        copy_packet_chunks(
+            &mut out.udph as *mut _ as *mut u8,
+            &tctx.udph as *const _ as *const u8,
+            mem::size_of::<UdpHdr>(),
+        );
+    }
     out.l4proto = tctx.l4proto;
     out.listener_l4proto = tctx.listener_l4proto;
     out.is_fragmented = tctx.is_fragmented;
