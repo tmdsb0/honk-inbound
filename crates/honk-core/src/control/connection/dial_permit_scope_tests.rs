@@ -70,6 +70,7 @@ async fn dns_wait_timeout_remains_retryable_with_free_admission() {
             IpVersion::V4,
             &feedback,
             false,
+            None,
             #[cfg(feature = "native-api")]
             &selection_chains,
             #[cfg(feature = "native-api")]
@@ -249,6 +250,7 @@ async fn feedback_does_not_start_while_waiting_for_dial_admission() {
                 IpVersion::V4,
                 &feedback,
                 false,
+                None,
                 #[cfg(feature = "native-api")]
                 &HashMap::new(),
                 #[cfg(feature = "native-api")]
@@ -463,6 +465,7 @@ async fn assert_ride_race_fails(
             IpVersion::V4,
             &HashMap::new(),
             false,
+            None,
             #[cfg(feature = "native-api")]
             &HashMap::new(),
             #[cfg(feature = "native-api")]
@@ -616,6 +619,7 @@ async fn direct_race_preserves_per_flow_marks() {
                     },
                     &HashMap::new(),
                     false,
+                    None,
                     #[cfg(feature = "native-api")]
                     &HashMap::new(),
                     #[cfg(feature = "native-api")]
@@ -653,4 +657,97 @@ async fn direct_race_preserves_per_flow_marks() {
             honk_ebpf_common::CLASSIFIED_MARK | 0x321
         );
     }
+}
+
+#[tokio::test]
+async fn close_requested_mid_dial_aborts_the_race() {
+    // A SOCKS5 peer that accepts the TCP connect and then never answers
+    // the handshake: without a close the race runs to the per-dial
+    // timeout (connect_timeout x 3), so the test can tell an aborted dial
+    // from a timed-out one by the clock.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                std::future::pending::<()>().await;
+                drop(stream);
+            });
+        }
+    });
+    let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let mut node = Node {
+        name: "slow-socks".into(),
+        outbound: honk_config::node::OutboundConfig::from_protocol(NodeProtocol::Socks5),
+        address: server_addr.ip().to_string(),
+        port: server_addr.port(),
+        ..Default::default()
+    };
+    node.id = node.derive_id();
+    let generation = Arc::new(
+        honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(&[node.clone()], 1, None)
+            .unwrap()
+            .0,
+    );
+    let control = crate::control::tests::support::control_plane(Config {
+        nodes: vec![node.clone()],
+        ..Default::default()
+    });
+    let handle = control.spawn_handle();
+    let group = honk_config::group::Group {
+        name: "score".into(),
+        policy: honk_config::group::GroupPolicy::Score,
+        nodes: vec![node.id],
+        ..Default::default()
+    };
+    let manager = crate::group::GroupManager::new(&[group], std::slice::from_ref(&node));
+    let context = tcp_score_context(target, None, IpVersion::V4);
+    let feedback = manager.feedback_for_node(node.id, context).unwrap();
+    let feedback = HashMap::from([(node.id, feedback.business())]);
+    let candidates = [&node];
+    #[cfg(feature = "native-api")]
+    let selection_chains = HashMap::new();
+    #[cfg(feature = "native-api")]
+    let observation = ConnectionObservation::default();
+    let close = CloseCompletion(CloseSignal::new());
+    let signal = Arc::clone(&close.0);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The tracker claims the signal when the panel closes the
+        // connection; the race only observes the signal leaving Active,
+        // so finishing it here drives the same branch.
+        signal.finish(false);
+    });
+    let started = std::time::Instant::now();
+    let result = handle
+        .race_candidates(
+            &candidates,
+            target,
+            None,
+            "score",
+            crate::stats::OutboundKind::Group,
+            None,
+            Duration::from_secs(1),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            Arc::clone(&generation),
+            IpVersion::V4,
+            &feedback,
+            false,
+            Some(&close),
+            #[cfg(feature = "native-api")]
+            &selection_chains,
+            #[cfg(feature = "native-api")]
+            &observation,
+        )
+        .await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Ok(None)),
+        "an interrupted dial reports no winner, not an error"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "close must abort the dial instead of waiting out its 3s timeout; took {elapsed:?}"
+    );
+    server.abort();
 }

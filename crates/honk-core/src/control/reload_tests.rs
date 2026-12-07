@@ -4370,6 +4370,103 @@ async fn node_death_purges_ready_stream_when_config_lock_is_busy() {
 }
 
 #[tokio::test]
+async fn node_death_closes_tracked_connection() {
+    let (cp, config, _generation, _key, _peer) = ready_pool_reload_fixture().await;
+    let node_id = config.nodes[0].id;
+    // Bypass registration grace without replacing the ControlPlane death
+    // callback. Removing the node also drops its registered name, so the
+    // callback reports the node id as the name; the tracked row uses that
+    // same label, exactly as a registered node's name would be used.
+    cp.alive_set().remove_node(node_id);
+    let node_name = node_id.to_string();
+
+    let tracker = cp.connection_tracker.clone();
+    let register = |proxy: &str, chains: Vec<String>| {
+        let signal = crate::connection_tracker::CloseSignal::new();
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let id = tracker.register_owned(
+            crate::connection_tracker::ConnectionEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                source: "172.20.1.20:50000".into(),
+                destination: "1.1.1.1:443".into(),
+                proxy: proxy.to_string(),
+                #[cfg(feature = "native-api")]
+                routed_outbound: Some(proxy.to_string()),
+                #[cfg(feature = "native-api")]
+                native_flow_id: None,
+                rule: "Fallback".into(),
+                rule_payload: String::new(),
+                chains,
+                upload: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                download: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                start_time: std::time::Instant::now(),
+                domain: None,
+                network: "tcp".into(),
+                process: None,
+                process_path: None,
+            },
+            crate::connection_tracker::ConnectionOwner {
+                signal: Arc::clone(&signal),
+                action: crate::connection_tracker::CloseAction::Inbound {
+                    cancel: Arc::clone(&cancel),
+                },
+                groups: parking_lot::RwLock::new(Vec::new()),
+            },
+        );
+        (id, cancel, signal)
+    };
+    let (dead_id, dead_cancel, dead_signal) = register(&node_name, vec![node_name.clone()]);
+    // A userspace-listener flow routed through a group records the group in
+    // `proxy`; only the head of its chain names the dead node.
+    let (grouped_id, grouped_cancel, grouped_signal) = register(
+        "ready-reload",
+        vec![node_name.clone(), "ready-reload".to_string()],
+    );
+    let (other_id, other_cancel, other_signal) =
+        register("ready-reload", vec!["ready-reload".to_string()]);
+
+    let dead_signal_check = Arc::clone(&dead_signal);
+    let grouped_signal_check = Arc::clone(&grouped_signal);
+    let relay = tokio::spawn(async move {
+        dead_cancel.notified().await;
+        dead_signal.finish(true);
+    });
+    let grouped_relay = tokio::spawn(async move {
+        grouped_cancel.notified().await;
+        grouped_signal.finish(true);
+    });
+
+    for _ in 0..3 {
+        cp.alive_set().mark_dead(node_id);
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), relay)
+        .await
+        .expect("node death must close the tracked connection promptly")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), grouped_relay)
+        .await
+        .expect("node death must close the group-routed connection promptly")
+        .unwrap();
+    assert!(
+        dead_signal_check.is_terminal(),
+        "the dead node's flow is closed"
+    );
+    assert!(
+        grouped_signal_check.is_terminal(),
+        "the group-routed flow on the dead node is closed"
+    );
+    assert!(
+        !other_signal.is_terminal(),
+        "a flow on another node is never claimed"
+    );
+    drop(other_cancel);
+    tracker.remove(&dead_id);
+    tracker.remove(&grouped_id);
+    tracker.remove(&other_id);
+}
+
+#[tokio::test]
 async fn ready_pool_reload_recredentials_retire_old_stream() {
     let (cp, mut config, generation, key, _peer) = ready_pool_reload_fixture().await;
     let node = &mut config.nodes[0];

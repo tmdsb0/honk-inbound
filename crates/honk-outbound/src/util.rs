@@ -222,6 +222,44 @@ pub async fn connect_outbound(addr: &str, connect_timeout: Duration) -> io::Resu
     connect_marked(addr, Some(bypass_mark()), connect_timeout).await
 }
 
+/// Request 8 MiB UDP socket buffers on Linux; no-op elsewhere.
+///
+/// The default 208 KiB rmem caps a ~1ms-RTT QUIC path at ~2 Gbps (quic-go
+/// sets ~7 MiB and lands dae at ~3 Gbps), and it overflows instantly under
+/// tunnel-saturating UDP listeners — the kernel drops the rest before
+/// userspace ever sees it. Request 8 MiB; the kernel clamps to rmem_max,
+/// and honk-core raises rmem_max/wmem_max at startup when auto-config is
+/// enabled. Best-effort: sockets that don't need it waste nothing because
+/// buffers grow on demand. A failed request warns once instead of being
+/// dropped silently — a socket stuck at 208 KiB is otherwise invisible
+/// until RcvbufErrors pile up.
+pub fn set_udp_socket_buffers(socket: &socket2::Socket) {
+    #[cfg(target_os = "linux")]
+    {
+        const UDP_SOCK_BUF: usize = 8 << 20;
+        match (
+            socket.set_recv_buffer_size(UDP_SOCK_BUF),
+            socket.set_send_buffer_size(UDP_SOCK_BUF),
+        ) {
+            (Ok(()), Ok(())) => {}
+            (recv, send) => {
+                static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+                WARN_ONCE.call_once(|| {
+                    tracing::warn!(
+                        recv = ?recv.err(),
+                        send = ?send.err(),
+                        "UDP socket buffer request (8 MiB) failed; receive may drop under load"
+                    );
+                });
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket;
+    }
+}
+
 /// Bind a UDP socket with `SO_MARK` set so the local eBPF datapath treats it
 /// as control-plane traffic and does not re-route it (Go dae `SoMarkFromDae`
 /// parity).  Use for every UDP socket the control plane originates — proxy
@@ -245,18 +283,7 @@ pub(crate) fn marked_udp_socket_with_mark(
     socket.set_nonblocking(true)?;
     #[cfg(target_os = "linux")]
     set_mark_best_effort(&socket, mark)?;
-    // QUIC throughput is buffer-bound: the default 208 KiB rmem caps a
-    // ~1ms-RTT path at ~2 Gbps (quic-go sets ~7 MiB and lands dae at ~3
-    // Gbps). Request 8 MiB; the kernel clamps to 2×rmem_max, and honk-core
-    // raises rmem_max/wmem_max at startup when auto-config is enabled.
-    // Best-effort: sockets that don't need it (DNS queries) waste nothing
-    // because buffers grow on demand.
-    #[cfg(target_os = "linux")]
-    {
-        const QUIC_SOCK_BUF: usize = 8 << 20;
-        let _ = socket.set_recv_buffer_size(QUIC_SOCK_BUF);
-        let _ = socket.set_send_buffer_size(QUIC_SOCK_BUF);
-    }
+    set_udp_socket_buffers(&socket);
     socket.bind(&bind_addr.into())?;
     Ok(socket.into())
 }

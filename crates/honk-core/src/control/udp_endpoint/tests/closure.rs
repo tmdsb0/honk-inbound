@@ -258,7 +258,7 @@ async fn udp_close_without_exact_pool_owner_completes_all_claims() {
                         token: 101,
                         generation: 1,
                     },
-                    groups: Vec::new(),
+                    groups: parking_lot::RwLock::new(Vec::new()),
                 },
             );
             let stale = tracker
@@ -294,7 +294,7 @@ async fn udp_close_without_exact_pool_owner_completes_all_claims() {
                 ConnectionOwner {
                     signal: Arc::clone(&replacement),
                     action: CloseAction::Tcp,
-                    groups: Vec::new(),
+                    groups: parking_lot::RwLock::new(Vec::new()),
                 },
             );
             assert_eq!(tracker.close_selected(stale).await, CloseOutcome::Gone);

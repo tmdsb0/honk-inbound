@@ -141,7 +141,7 @@ impl UdpEndpointPool {
                     token,
                     generation,
                 },
-                groups,
+                groups: parking_lot::RwLock::new(groups),
             },
         );
         Ok(Some(id))

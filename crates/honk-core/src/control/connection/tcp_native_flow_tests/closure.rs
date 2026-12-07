@@ -1,6 +1,73 @@
 use super::*;
 
 #[tokio::test]
+async fn panel_close_during_dial_aborts_dial_and_cleans_row() -> anyhow::Result<()> {
+    use crate::connection_tracker::CloseOutcome;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // A SOCKS5 peer that accepts the TCP connect and then never answers
+        // the handshake: the dial blocks on it, so the test can tell an
+        // aborted dial from a timed-out one by the clock.
+        let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let blackhole_addr = blackhole.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = blackhole.accept().await {
+                tokio::spawn(async move {
+                    std::future::pending::<()>().await;
+                    drop(stream);
+                });
+            }
+        });
+        let mut fixture = Fixture::with_config("peer", "ip", false, |config| {
+            config.global.connect_timeout_ms = 1_000;
+            // Point the fixture's SOCKS5 peer at the blackhole. The node id
+            // derives from host+port, so it and the group membership move too.
+            if let Some(peer) = config.nodes.iter_mut().find(|node| node.name == "peer") {
+                peer.address = blackhole_addr.ip().to_string();
+                peer.port = blackhole_addr.port();
+                peer.id = peer.derive_id();
+            }
+            if let Some(inner) = config.groups.iter_mut().find(|group| group.name == "inner") {
+                inner.nodes = config
+                    .nodes
+                    .iter()
+                    .filter(|node| node.name == "peer")
+                    .map(|node| node.id)
+                    .collect();
+            }
+        })
+        .await?;
+        let tracker = &fixture.handle.connection_tracker;
+        // The row must already be visible while the dial is still running:
+        // without early registration there is no row to close at all.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let id = loop {
+            if let Some(row) = tracker.snapshot().into_iter().next() {
+                break row.id;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("no tracker row appeared while dialing");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(tracker.close_id(&id).await, CloseOutcome::Closed);
+        // Without the close the race runs to the per-dial timeout
+        // (connect_timeout x 3 ≈ 3s); the aborted serve must finish well
+        // before that.
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "panel close did not abort the dial promptly"
+        );
+        (&mut fixture.task).await??;
+        assert!(tracker.snapshot().is_empty());
+        fixture.finish_removals().await?;
+        fixture.server.shutdown().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn native_tcp_delete_closes_both_peers_without_recording() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut fixture = Fixture::with_recording("direct", "ip", false).await?;

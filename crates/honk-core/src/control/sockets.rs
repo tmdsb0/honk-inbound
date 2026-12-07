@@ -222,9 +222,8 @@ fn build_tproxy_udp(
     // The listener absorbs every proxied UDP datagram before the receive
     // loop drains it; the ~208 KiB default overflows instantly at
     // tunnel-saturating rates and the kernel drops the rest before we ever
-    // see it. Same 8 MiB as the QUIC sockets (rmem_max is raised to 16 MiB
-    // at startup).
-    let _ = socket.set_recv_buffer_size(8 << 20);
+    // see it.
+    honk_outbound::util::set_udp_socket_buffers(&socket);
 
     #[cfg(target_os = "linux")]
     {
@@ -373,6 +372,7 @@ fn build_udp_reply_socket(original_dst: SocketAddr) -> io::Result<UdpSocket> {
     let socket = Socket::new(domain, Type::DGRAM, None)?;
     socket.set_nonblocking(true)?;
     socket.set_reuse_address(true)?;
+    honk_outbound::util::set_udp_socket_buffers(&socket);
 
     #[cfg(target_os = "linux")]
     set_ip_transparent(&socket, original_dst.is_ipv6())?;
@@ -451,6 +451,7 @@ fn build_dns_reply_socket(is_v6: bool) -> io::Result<UdpSocket> {
     if is_v6 {
         socket.set_only_v6(true)?;
     }
+    honk_outbound::util::set_udp_socket_buffers(&socket);
 
     set_ip_transparent(&socket, is_v6)?;
 

@@ -439,6 +439,7 @@ mod message {
             .set_nonblocking(true)
             .map_err(|source| AsIsExchangeError::Nonblocking { source })?;
         mark(&socket).map_err(|source| AsIsExchangeError::BypassMark { source })?;
+        honk_outbound::util::set_udp_socket_buffers(&socket);
         let bind_address = SocketAddr::new(
             if destination.is_ipv4() {
                 IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)

@@ -6,6 +6,22 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.3-rc.1] - 2026-12-06
+
+### Fixed
+
+- MASQUE (HTTP/3) tunnels now wait for QUIC datagram buffer space instead of silently dropping the oldest queued packet when the buffer fills, so upload pressure no longer piles up in kernel socket buffers. The wait is raced against tunnel shutdown, so closing a tunnel never parks the shuttle.
+- A dead node now closes the connections riding it instead of leaving them to time out: health-check death closes every tracked TCP/UDP connection on that node, so clients re-dial through a live node at once. MASQUE flows also fail fast the moment their tunnel's carrier dies, even before the node is judged dead.
+- A MASQUE (HTTP/3) tunnel no longer silently drops full-size IP packets while QUIC path MTU discovery converges: oversized packets are fragmented to the path's current datagram budget and reassembled by the far end, instead of being dropped as too large.
+- Concurrent dials through one MASQUE node no longer queue behind a single tunnel build: the first dial claims the build and the rest join it, and dials for other paths build in parallel.
+- A MASQUE (HTTP/3) tunnel now runs BBR congestion control instead of quinn's Cubic default, matching Hysteria2: model-based pacing holds up on lossy cellular paths where Cubic's loss-driven backoff stalls the tunnel.
+- Closing a connection while it is still dialling now interrupts the dial at once instead of waiting for the handshake (or its retry) to finish, and the close reports Closed rather than Failed.
+- A TCP connection is now visible to the panel (and closable) from the moment dialling starts, not only after the dial succeeds: the tracker row is registered before the dial race and filled in with the winning node once the dial lands, so closing a dialling connection interrupts it at once.
+- The HTTP health-check URL's DNS resolution is now bounded to 5s at startup instead of stalling startup when DNS hangs.
+- The health-check loop now starts without awaiting UDP check DNS resolution: the target resolves lazily on the first health cycle under that cycle's deadline instead of stalling startup.
+- The nfqueue netlink handshake no longer deadlocks when the kernel stays silent: the batch acknowledgement wait is bounded by a 3s timeout and accepts the kernel's batch-end echo, so a silent kernel degrades to "nfqueue unavailable" instead of hanging startup.
+- Every core UDP socket now requests 8 MiB receive/send buffers like the QUIC sockets already did, instead of sitting at the 208 KiB kernel default and dropping datagrams under load (RcvbufErrors). A failed buffer request is now logged once instead of silently ignored.
+- The MASQUE tunnel relay socket (`udp_via_tun`) requests the same 8 MiB buffers: it carries user traffic at line rate and was the last UDP socket still at the 208 KiB default, dropping datagrams under load on the gateway.
 ## [0.2.2] - 2026-12-05
 
 ### Fixed
@@ -343,7 +359,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.1...HEAD
+[0.2.3-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.5...v0.2.3-rc.1
 [0.2.2]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.5...v0.2.2
 [0.2.2-rc.5]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.4...v0.2.2-rc.5
 [0.2.2-rc.4]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.3...v0.2.2-rc.4
@@ -356,3 +373,4 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 [0.1.0-beta.3]: https://github.com/daeuniverse/honk/compare/v0.1.0-beta.2...v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/daeuniverse/honk/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/daeuniverse/honk/compare/v0.0.1.beta.84...v0.1.0-beta.1
+

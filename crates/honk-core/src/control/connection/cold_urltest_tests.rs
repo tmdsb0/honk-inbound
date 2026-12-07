@@ -78,6 +78,7 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
                 IpVersion::V4,
                 &HashMap::new(),
                 true,
+                None,
                 #[cfg(feature = "native-api")]
                 &HashMap::new(),
                 #[cfg(feature = "native-api")]
@@ -160,6 +161,7 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
             IpVersion::V4,
             &HashMap::new(),
             false,
+            None,
             #[cfg(feature = "native-api")]
             &HashMap::new(),
             #[cfg(feature = "native-api")]

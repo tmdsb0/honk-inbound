@@ -149,10 +149,17 @@ impl ControlPlaneHandle {
         .await
         .map_err(InboundDialError::Failed)?;
 
+        // The leaf node leads the chain, same as the eBPF path: the tracker
+        // matches a dead node by the chain head, so without the node here a
+        // group-routed listener flow would be invisible to node-death close.
+        let mut chains = vec![node.name.clone()];
+        if outbound != node.name {
+            chains.push(outbound.clone());
+        }
         Ok(InboundDial {
             stream,
             target: target_addr,
-            chains: vec![outbound.clone()],
+            chains,
             outbound,
             rule,
             rule_payload,

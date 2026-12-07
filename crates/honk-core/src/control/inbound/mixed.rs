@@ -81,7 +81,7 @@ impl Tracked {
             action: CloseAction::Tcp,
             // Inbound connections have no kernel flow, so group interrupts do
             // not target them. They are still closable by id and in bulk.
-            groups: Vec::new(),
+            groups: parking_lot::RwLock::new(Vec::new()),
         };
         let entry = ConnectionEntry {
             id: uuid::Uuid::new_v4().to_string(),

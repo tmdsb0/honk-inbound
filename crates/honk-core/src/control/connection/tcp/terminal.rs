@@ -7,6 +7,14 @@ pub(super) async fn wait_for_close(close: Option<&CloseCompletion>) {
     }
 }
 
+/// True once a close has been requested for this connection, even if the
+/// owner has not retired yet. Unlike [`wait_for_close`], this does not
+/// wait: a dial that already finished checks it to decide whether a
+/// retry is still wanted.
+pub(super) fn close_requested(close: Option<&CloseCompletion>) -> bool {
+    close.is_some_and(|close| close.0.close_requested())
+}
+
 pub(super) async fn write_sniff_prefix(
     stream: &mut (impl tokio::io::AsyncWrite + Unpin + ?Sized),
     mut buffered: &[u8],

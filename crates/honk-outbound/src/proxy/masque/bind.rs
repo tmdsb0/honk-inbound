@@ -60,6 +60,15 @@ pub async fn connect_via_tun(
 /// Create a UDP socket bound to the tunnel, for flows that need a fixed
 /// source address.
 pub fn udp_via_tun(tun: &str, source: IpAddr) -> io::Result<std::net::UdpSocket> {
+    let socket = new_tunnel_udp_socket(source)?;
+    bind_tunnel(&socket, tun, source)?;
+    Ok(socket.into())
+}
+
+/// Create the UDP socket a tunnel flow uses, before it is pinned to the
+/// tunnel. Kept separate from [`udp_via_tun`] so the buffer request is
+/// testable without `SO_BINDTODEVICE`, which needs `CAP_NET_RAW`.
+fn new_tunnel_udp_socket(source: IpAddr) -> io::Result<socket2::Socket> {
     let domain = if source.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -68,8 +77,11 @@ pub fn udp_via_tun(tun: &str, source: IpAddr) -> io::Result<std::net::UdpSocket>
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, None)?;
     socket.set_nonblocking(true)?;
     mark_control_plane(&socket)?;
-    bind_tunnel(&socket, tun, source)?;
-    Ok(socket.into())
+    // Same 8 MiB request as every other honk UDP socket: the tunnel relay
+    // carries user traffic at line rate, and the 208 KiB default overflows
+    // under load (RcvbufErrors) before userspace ever sees the datagrams.
+    crate::util::set_udp_socket_buffers(&socket);
+    Ok(socket)
 }
 
 fn new_socket(target: SocketAddr) -> io::Result<socket2::Socket> {
@@ -166,4 +178,28 @@ pub async fn udp_via_userspace(
             )
         })?;
     Ok(Arc::new(socket) as Arc<dyn PacketTransport>)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_udp_socket_requests_large_receive_buffer() {
+        // The tunnel relay carries user traffic at line rate; without the
+        // 8 MiB request it sits at the 208 KiB default and drops datagrams
+        // under load (RcvbufErrors) — the gateway showed exactly that on
+        // every MASQUE tunnel socket. The kernel clamps the request to
+        // rmem_max, so assert against a plain socket, not an absolute size.
+        // `udp_via_tun` is this helper plus `bind_tunnel`; the bind step is
+        // excluded here because `SO_BINDTODEVICE` needs `CAP_NET_RAW`.
+        let socket = new_tunnel_udp_socket("127.0.0.1".parse().unwrap()).unwrap();
+        let plain = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket_buf = socket2::SockRef::from(&socket).recv_buffer_size().unwrap();
+        let plain_buf = socket2::SockRef::from(&plain).recv_buffer_size().unwrap();
+        assert!(
+            socket_buf > plain_buf,
+            "tunnel UDP SO_RCVBUF {socket_buf} must exceed the untouched default {plain_buf}"
+        );
+    }
 }

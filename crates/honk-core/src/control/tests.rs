@@ -1971,10 +1971,13 @@ async fn tcp_idle_relay_survives_conn_state_sweep() -> anyhow::Result<()> {
     let (mut upstream, _) =
         tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
 
+    // The tracker row is registered before the dial starts with no chain,
+    // so wait until the dial completes and fills it in; the pre-sweep
+    // snapshot must show the established connection.
     let tracked_before = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             let snapshot = handle.connection_tracker.snapshot();
-            if snapshot.len() == 1 {
+            if snapshot.len() == 1 && !snapshot[0].chains.is_empty() {
                 break snapshot.into_iter().next().unwrap();
             }
             tokio::task::yield_now().await;
@@ -2354,12 +2357,26 @@ async fn tcp_tracker_keeps_the_dial_selection_snapshot() -> anyhow::Result<()> {
         vec!["devops", "us-163"]
     );
 
+    // The row is registered before the dial starts, so it is already
+    // visible while the dial is held: provisionally named after the
+    // routed outbound with no chain yet.
+    let held = handle.connection_tracker.snapshot();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].proxy, "devops");
+    assert!(held[0].chains.is_empty());
+
     release.notify_one();
     let (mut upstream, _) =
         tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+    // Wait for the dial to complete: update_routed fills in the winner.
     let tracked = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if let Some(entry) = handle.connection_tracker.snapshot().into_iter().next() {
+            if let Some(entry) = handle
+                .connection_tracker
+                .snapshot()
+                .into_iter()
+                .find(|entry| !entry.chains.is_empty())
+            {
                 break entry;
             }
             tokio::task::yield_now().await;

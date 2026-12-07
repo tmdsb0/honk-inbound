@@ -17,7 +17,11 @@ impl ControlPlaneHandle {
     /// traffic-based thresholds to avoid killing a node from a single
     /// transient failure. Returns the winning stream and its already-owned
     /// node; `Ok(None)` means every candidate failed. Local refusal remains
-    /// terminal as `Err`; close accounting stays with the caller.
+    /// terminal as `Err`; close accounting stays with the caller. A close
+    /// requested while the race is running aborts it at once (started
+    /// reporters settle as `Cancelled`) instead of waiting out the dial,
+    /// and also reports `Ok(None)` — the caller tells the two apart with
+    /// `close_requested`.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn race_candidates(
         &self,
@@ -33,6 +37,7 @@ impl ControlPlaneHandle {
         ipver: IpVersion,
         feedback: &HashMap<uuid::Uuid, crate::group::ScoreAttempt>,
         cold_urltest: bool,
+        close: Option<&CloseCompletion>,
         #[cfg(feature = "native-api")] selection_chains: &HashMap<uuid::Uuid, Vec<String>>,
         #[cfg(feature = "native-api")] native: &ConnectionObservation,
     ) -> anyhow::Result<Option<TcpDialWinner>> {
@@ -240,13 +245,28 @@ impl ControlPlaneHandle {
         let mut timeout_count: usize = 0;
         let mut winner = None;
         let mut remaining = set.len();
+        let mut closed = false;
 
         loop {
             if remaining == 0 {
                 break;
             }
             remaining -= 1;
-            match tokio::time::timeout_at(dial_deadline, set.next()).await {
+            // A close requested mid-dial must cut the race short, not wait
+            // it out: a cellular h3 handshake takes 1.2-1.7s and a retry
+            // longer, and a close that only lands after the dial reports
+            // Failed instead of Closed. With no close registered this
+            // branch pends forever and the race is unchanged.
+            tokio::select! {
+                biased;
+                _ = wait_for_close(close) => {
+                    for reporter in started_reporters.lock().iter() {
+                        reporter.setup_failed(crate::group::ScoreOutcome::Cancelled);
+                    }
+                    closed = true;
+                    break;
+                }
+                result = tokio::time::timeout_at(dial_deadline, set.next()) => match result {
                 Ok(Some(task_result)) => match task_result {
                     Ok((Ok((stream, fresh)), idx, elapsed, node, reporter, native)) => {
                         ctx.alive_set
@@ -345,7 +365,16 @@ impl ControlPlaneHandle {
                     );
                     break;
                 }
+                }
             }
+        }
+
+        if closed {
+            // The caller reports no winner; a rejection that happened to
+            // complete alongside the close must not turn an intentional
+            // close into an error.
+            set.clear();
+            return Ok(None);
         }
 
         while let Some(Some(result)) = set.next().now_or_never() {

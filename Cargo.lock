@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "honk-config"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "honk-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aes-gcm",
  "aho-corasick",
@@ -1705,7 +1705,7 @@ dependencies = [
 
 [[package]]
 name = "honk-ebpf-common"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aya",
  "aya-ebpf-bindings",
@@ -1714,7 +1714,7 @@ dependencies = [
 
 [[package]]
 name = "honk-nfqueue"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "libc",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "honk-outbound"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1782,7 +1782,7 @@ dependencies = [
 
 [[package]]
 name = "honk-tool"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2856,7 +2856,7 @@ dependencies = [
 [[package]]
 name = "quinn"
 version = "0.11.12"
-source = "git+https://github.com/6106757-lab/quinn?rev=3e254e610a8c4c48fbbb9bc2dbae39996dc9bee7#3e254e610a8c4c48fbbb9bc2dbae39996dc9bee7"
+source = "git+https://github.com/6106757-lab/quinn?rev=846b559db97c33554ce1e0e908e9bbcd35c74801#846b559db97c33554ce1e0e908e9bbcd35c74801"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2876,7 +2876,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "git+https://github.com/6106757-lab/quinn?rev=3e254e610a8c4c48fbbb9bc2dbae39996dc9bee7#3e254e610a8c4c48fbbb9bc2dbae39996dc9bee7"
+source = "git+https://github.com/6106757-lab/quinn?rev=846b559db97c33554ce1e0e908e9bbcd35c74801#846b559db97c33554ce1e0e908e9bbcd35c74801"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2900,7 +2900,7 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.16"
-source = "git+https://github.com/6106757-lab/quinn?rev=3e254e610a8c4c48fbbb9bc2dbae39996dc9bee7#3e254e610a8c4c48fbbb9bc2dbae39996dc9bee7"
+source = "git+https://github.com/6106757-lab/quinn?rev=846b559db97c33554ce1e0e908e9bbcd35c74801#846b559db97c33554ce1e0e908e9bbcd35c74801"
 dependencies = [
  "cfg_aliases",
  "libc",

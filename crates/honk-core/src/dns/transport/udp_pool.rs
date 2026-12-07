@@ -229,6 +229,7 @@ impl UdpPool {
         socket.set_nonblocking(true)?;
         #[cfg(target_os = "linux")]
         honk_outbound::util::set_mark_best_effort(&socket, honk_outbound::util::bypass_mark())?;
+        honk_outbound::util::set_udp_socket_buffers(&socket);
         #[cfg(target_os = "linux")]
         error_queue::enable(&socket, address.is_ipv6())?;
         let unspecified = if address.is_ipv4() {

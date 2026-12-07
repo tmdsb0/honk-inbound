@@ -366,12 +366,17 @@ impl ControlPlane {
     /// reports death. Installing this at construction covers blocked dials and
     /// driver-ready work before `run()` has created listener tasks.
     pub(super) fn install_node_death_callback(&self) {
+        // The callback can only close flows the tracker can see, so tracking
+        // is enabled for node death on its own: unlike the API consumers it
+        // is not gated on a panel being attached.
+        self.connection_tracker.enable_for_node_death();
+        let tracker = self.connection_tracker.clone();
         let pool = self.connection_pool.clone();
         let udp_pool = self.udp_pool.clone();
         let config_for_purge = self.config.clone();
         let runtime_registry = self.runtime_registry.clone();
         self.alive_set.set_death_callback(Some(Box::new(
-            move |node_id: uuid::Uuid, _name: &str| {
+            move |node_id: uuid::Uuid, name: &str| {
                 udp_pool.remove_by_node(node_id);
                 let generation = runtime_registry.read().generation();
                 let node_addr = config_for_purge.try_read().ok().and_then(|c| {
@@ -381,6 +386,14 @@ impl ControlPlane {
                         .map(|n| format!("{}:{}", n.host(), n.port))
                 });
                 pool.purge_node(node_addr.as_deref(), generation, node_id);
+                // In-flight flows on the dead node must end now, not when
+                // the kernel gives up on them: close every tracked
+                // connection riding the node so the client re-dials through
+                // a live one. The transport owner, not this synchronous
+                // callback, owns completion.
+                for selected in tracker.snapshot_node(name) {
+                    drop(tracker.start_close(selected));
+                }
             },
         )));
     }

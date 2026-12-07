@@ -21,6 +21,24 @@ fn tcp_mark(stream: &ProxyStream) -> u32 {
 }
 
 #[test]
+fn marked_udp_socket_requests_large_receive_buffer() {
+    // The 8 MiB request must actually land on the socket: a silently
+    // dropped setsockopt leaves the 208 KiB default, which overflows under
+    // load (RcvbufErrors) while nothing in the logs says why. The kernel
+    // clamps the request to rmem_max, so assert against a plain socket
+    // instead of an absolute size — an absolute >= 8 MiB assertion would
+    // fail on hosts whose rmem_max is still the 208 KiB default.
+    let marked = marked_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+    let plain = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let marked_buf = socket2::SockRef::from(&marked).recv_buffer_size().unwrap();
+    let plain_buf = socket2::SockRef::from(&plain).recv_buffer_size().unwrap();
+    assert!(
+        marked_buf > plain_buf,
+        "marked SO_RCVBUF {marked_buf} must exceed the untouched default {plain_buf}"
+    );
+}
+
+#[test]
 #[ignore = "requires Linux CAP_NET_ADMIN or CAP_NET_RAW for real SO_MARK"]
 fn socket_marks_preserve_global_and_direct_flow_isolation() {
     const CHILD: &str = "HONK_SOCKET_MARK_CHILD";

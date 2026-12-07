@@ -49,6 +49,14 @@ impl CloseSignal {
         matches!(*self.0.borrow(), ClosePhase::Closed | ClosePhase::Failed)
     }
 
+    /// True once a close has been requested, even if the owner has not
+    /// finished retiring yet. The dial race uses this to tell an
+    /// interrupted dial (skip the retry, nobody is waiting for the
+    /// replacement) from an ordinary failed dial.
+    pub(crate) fn close_requested(&self) -> bool {
+        *self.0.borrow() != ClosePhase::Active
+    }
+
     fn claim(&self) -> bool {
         self.0.send_if_modified(|phase| {
             if *phase != ClosePhase::Active {
@@ -122,7 +130,13 @@ pub(crate) enum CloseAction {
 pub(crate) struct ConnectionOwner {
     pub(crate) signal: Arc<CloseSignal>,
     pub(crate) action: CloseAction,
-    pub(crate) groups: Vec<String>,
+    /// Groups the row rides on, for bulk group closes. A TCP row is
+    /// registered before its dial starts (so the panel can close it while
+    /// it is still dialing) with only its routed outbound known; the
+    /// winner's groups are filled in once the dial succeeds, so the set
+    /// must be updatable without replacing the owner (a close may already
+    /// have selected it).
+    pub(crate) groups: parking_lot::RwLock<Vec<String>>,
 }
 
 struct TrackedConnection {
@@ -280,6 +294,9 @@ const API_CONSUMER: u8 = 1;
 const INTERRUPT_CONSUMER: u8 = 2;
 #[cfg(feature = "native-api")]
 const NATIVE_CONSUMER: u8 = 4;
+/// Node-death close needs rows even when no API or interrupt consumer is
+/// watching: without it a dead node leaves its flows to TCP timeouts.
+const NODE_DEATH_CONSUMER: u8 = 8;
 
 impl ConnectionTracker {
     /// Create an empty tracker.
@@ -303,6 +320,14 @@ impl ConnectionTracker {
         let _transition = self.consumer_transition.lock();
         self.consumers
             .fetch_or(INTERRUPT_CONSUMER, Ordering::AcqRel);
+    }
+
+    /// Enable tracking for node-death close. The death callback can only
+    /// close flows it can see, so this is not gated on an API consumer.
+    pub(crate) fn enable_for_node_death(&self) {
+        let _transition = self.consumer_transition.lock();
+        self.consumers
+            .fetch_or(NODE_DEATH_CONSUMER, Ordering::AcqRel);
     }
 
     /// Stop API-only tracking after its server terminates.
@@ -446,7 +471,35 @@ impl ConnectionTracker {
             .filter_map(|tracked| {
                 let owner = tracked.owner.as_ref()?;
                 (network.is_none_or(|network| tracked.entry.network == network)
-                    && owner.groups.iter().any(|id| id == group))
+                    && owner.groups.read().iter().any(|id| id == group))
+                .then(|| SelectedConnection {
+                    id: tracked.entry.id.clone(),
+                    owner: Some(Arc::clone(owner)),
+                })
+            })
+            .collect()
+    }
+
+    /// Snapshot of the tracked connections riding one node: rows whose
+    /// `proxy` is the node's name, or whose chain starts at it. The
+    /// eBPF-path TCP/UDP entries record the leaf node in `proxy`; a
+    /// userspace-listener flow routed through a group records the group
+    /// there, so its leaf node is read from the head of `chains` instead
+    /// (the eBPF path puts the leaf first there too). A UDP ASSOCIATE
+    /// session row carries no leaf — its per-target transports are resolved
+    /// after registration — so it is only matched when the session itself
+    /// dialled the node directly.
+    pub(crate) fn snapshot_node(&self, node: &str) -> Vec<SelectedConnection> {
+        self.entries
+            .iter()
+            .filter_map(|tracked| {
+                let owner = tracked.owner.as_ref()?;
+                (tracked.entry.proxy == node
+                    || tracked
+                        .entry
+                        .chains
+                        .first()
+                        .is_some_and(|leaf| leaf == node))
                 .then(|| SelectedConnection {
                     id: tracked.entry.id.clone(),
                     owner: Some(Arc::clone(owner)),
@@ -548,6 +601,30 @@ impl ConnectionTracker {
         }
     }
 
+    /// Fill in the routed identity of a row registered before its dial
+    /// finished: the winning node, its selection chain and its groups.
+    /// The dial winner is only known after the race, so an early row
+    /// provisionally names the routed outbound with no chain; the panel
+    /// and node-death close read these fields, so they must be completed
+    /// once the winner is known. A missing row means the flow already
+    /// retired (closed mid-dial, dial failed); nothing to update.
+    pub(crate) fn update_routed(
+        &self,
+        id: &str,
+        proxy: String,
+        chains: Vec<String>,
+        groups: Vec<String>,
+    ) {
+        let Some(mut tracked) = self.entries.get_mut(id) else {
+            return;
+        };
+        tracked.entry.proxy = proxy;
+        tracked.entry.chains = chains;
+        if let Some(owner) = tracked.owner.as_ref() {
+            *owner.groups.write() = groups;
+        }
+    }
+
     /// Remove a connection from the tracker.
     pub fn remove(&self, id: &str) {
         self.entries.remove(id);
@@ -624,11 +701,15 @@ mod tests {
     use super::*;
 
     fn test_entry(id: &str, network: &str) -> ConnectionEntry {
+        test_entry_proxy(id, network, "Final")
+    }
+
+    fn test_entry_proxy(id: &str, network: &str, proxy: &str) -> ConnectionEntry {
         ConnectionEntry {
             id: id.into(),
             source: "172.20.1.20:50000".into(),
             destination: "1.1.1.1:443".into(),
-            proxy: "Final".into(),
+            proxy: proxy.into(),
             #[cfg(feature = "native-api")]
             routed_outbound: Some("Final".into()),
             #[cfg(feature = "native-api")]
@@ -661,7 +742,7 @@ mod tests {
                 action: CloseAction::Inbound {
                     cancel: Arc::clone(&cancel),
                 },
-                groups: Vec::new(),
+                groups: parking_lot::RwLock::new(Vec::new()),
             },
         );
         (id, cancel, signal)
@@ -711,6 +792,90 @@ mod tests {
         relays.await.unwrap();
         tracker.remove(&tcp_id);
         tracker.remove(&udp_id);
+    }
+
+    #[tokio::test]
+    async fn node_death_close_targets_only_the_dead_nodes_connections() {
+        let tracker = ConnectionTracker::new();
+        let (dead_id, dead_cancel, dead_signal) =
+            inbound_owner(&tracker, test_entry_proxy("dead-flow", "tcp", "dead-node"));
+        let (other_id, other_cancel, other_signal) = inbound_owner(
+            &tracker,
+            test_entry_proxy("other-flow", "tcp", "other-node"),
+        );
+        // An unowned row on the dead node is visible but not closable.
+        tracker.register(test_entry_proxy("unowned", "tcp", "dead-node"));
+
+        let dead_signal_check = Arc::clone(&dead_signal);
+        let relay = tokio::spawn(async move {
+            dead_cancel.notified().await;
+            dead_signal.finish(true);
+        });
+
+        let selected = tracker.snapshot_node("dead-node");
+        assert_eq!(selected.len(), 1, "only the owned row on the dead node");
+        for selected in selected {
+            // The transport owner, not this call, owns completion.
+            drop(tracker.start_close(selected));
+        }
+        relay.await.unwrap();
+        assert!(
+            dead_signal_check.is_terminal(),
+            "the dead node's flow is closed"
+        );
+        assert_eq!(
+            tracker.snapshot_node("other-node").len(),
+            1,
+            "the other node's flow is untouched"
+        );
+        assert!(
+            !other_signal.is_terminal(),
+            "the other node's flow is never claimed"
+        );
+        drop(other_cancel);
+        tracker.remove(&dead_id);
+        tracker.remove(&other_id);
+    }
+
+    #[tokio::test]
+    async fn node_death_close_reaches_a_group_routed_flow_by_its_chain_head() {
+        let tracker = ConnectionTracker::new();
+        // A userspace-listener flow routed through a group records the group
+        // in `proxy`; its leaf node is only the head of `chains`.
+        let mut grouped = test_entry_proxy("grouped-flow", "tcp", "some-group");
+        grouped.chains = vec!["dead-node".into(), "some-group".into()];
+        let (grouped_id, grouped_cancel, grouped_signal) = inbound_owner(&tracker, grouped);
+        let mut other_grouped = test_entry_proxy("other-grouped-flow", "tcp", "some-group");
+        other_grouped.chains = vec!["other-node".into(), "some-group".into()];
+        let (other_id, other_cancel, other_signal) = inbound_owner(&tracker, other_grouped);
+
+        let grouped_signal_check = Arc::clone(&grouped_signal);
+        let relay = tokio::spawn(async move {
+            grouped_cancel.notified().await;
+            grouped_signal.finish(true);
+        });
+
+        let selected = tracker.snapshot_node("dead-node");
+        assert_eq!(
+            selected.len(),
+            1,
+            "only the group-routed flow whose chain starts at the dead node"
+        );
+        for selected in selected {
+            drop(tracker.start_close(selected));
+        }
+        relay.await.unwrap();
+        assert!(
+            grouped_signal_check.is_terminal(),
+            "the group-routed flow on the dead node is closed"
+        );
+        assert!(
+            !other_signal.is_terminal(),
+            "a flow on the same group but another node is never claimed"
+        );
+        drop(other_cancel);
+        tracker.remove(&grouped_id);
+        tracker.remove(&other_id);
     }
 
     #[test]

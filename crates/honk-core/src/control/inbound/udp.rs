@@ -344,7 +344,7 @@ fn register_session(
         action: CloseAction::Inbound {
             cancel: Arc::clone(cancel),
         },
-        groups: Vec::new(),
+        groups: parking_lot::RwLock::new(Vec::new()),
     };
     let id = handle.connection_tracker.register_owned(
         ConnectionEntry {
@@ -690,6 +690,7 @@ pub(super) fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket>
         socket.set_only_v6(false)?;
     }
     socket.set_reuse_address(true)?;
+    honk_outbound::util::set_udp_socket_buffers(&socket);
     socket.bind(&addr.into())?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
@@ -706,6 +707,22 @@ mod tests {
             .or_else(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
             .unwrap();
         UdpRelay::new(socket).unwrap()
+    }
+
+    #[test]
+    fn bind_udp_requests_large_receive_buffer() {
+        // Same 208 KiB default as the QUIC sockets had before the shared
+        // helper: without the request, the mixed listener drops client UDP
+        // under load (RcvbufErrors). The kernel clamps the request to
+        // rmem_max, so assert against a plain socket, not an absolute size.
+        let bound = bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let plain = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bound_buf = socket2::SockRef::from(&bound).recv_buffer_size().unwrap();
+        let plain_buf = socket2::SockRef::from(&plain).recv_buffer_size().unwrap();
+        assert!(
+            bound_buf > plain_buf,
+            "bind_udp SO_RCVBUF {bound_buf} must exceed the untouched default {plain_buf}"
+        );
     }
 
     #[tokio::test]

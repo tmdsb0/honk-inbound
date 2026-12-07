@@ -25,7 +25,7 @@ use score::{
 };
 #[cfg(feature = "native-api")]
 use terminal::TcpTerminal;
-use terminal::{wait_for_close, write_sniff_prefix};
+use terminal::{close_requested, wait_for_close, write_sniff_prefix};
 
 struct TcpDnsRoute {
     decision: super::routing::RoutingDecision,
@@ -476,6 +476,78 @@ impl ControlPlaneHandle {
                         Some(false),
                     );
                 }
+                // Register the tracker row before the dial starts: the panel
+                // lists connections from the tracker, so a row created only
+                // after the dial succeeds leaves a dialing connection
+                // unclosable by id. The dial winner is not known yet, so
+                // the row provisionally names the routed outbound with no
+                // chain; update_routed fills in the winner below. The row
+                // shares the close signal created at the top of this
+                // function, so close_id claims it and the race aborts on
+                // it. The flow guard removes the row when it drops, so a
+                // failed or cancelled dial leaves no row behind.
+                let conn_upload = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let conn_download = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let mut conn_id = None;
+                if let Some(close) = &close {
+                    // Provisionally claim the routed outbound itself: a
+                    // group interruption landing mid-dial still finds the
+                    // row under its top group; the full chain is filled in
+                    // after the dial.
+                    #[cfg(feature = "native-api")]
+                    let provisional_groups: Vec<String> = close_catalog
+                        .as_ref()
+                        .and_then(|catalog| catalog.groups.get(&outbound_name).cloned())
+                        .into_iter()
+                        .collect();
+                    #[cfg(not(feature = "native-api"))]
+                    let provisional_groups: Vec<String> = generation_config
+                        .groups
+                        .iter()
+                        .rev()
+                        .find(|group| group.name == outbound_name)
+                        .map(|group| group.id.to_string())
+                        .into_iter()
+                        .collect();
+                    let (rule, rule_payload) = matched_rule
+                        .clone()
+                        .unwrap_or_else(|| ("Fallback".to_string(), String::new()));
+                    conn_id = flow.track_if_enabled(
+                        || crate::connection_tracker::ConnectionEntry {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            source: client_addr.to_string(),
+                            destination: original_dst.to_string(),
+                            proxy: outbound_name.clone(),
+                            #[cfg(feature = "native-api")]
+                            routed_outbound: self
+                                .connection_tracker
+                                .native_enabled()
+                                .then(|| outbound_name.clone()),
+                            #[cfg(feature = "native-api")]
+                            native_flow_id: observation.flow().map(|flow| flow.id().to_owned()),
+                            rule,
+                            rule_payload,
+                            chains: Vec::new(),
+                            upload: conn_upload.clone(),
+                            download: conn_download.clone(),
+                            start_time: std::time::Instant::now(),
+                            // `target_domain` is the dial target and is
+                            // always None for direct/block (they dial by
+                            // IP). Keep the *observed* domain instead: it
+                            // was already verified and used to match the
+                            // routing rule, so direct rows get a domain too.
+                            domain: domain.clone(),
+                            network: "tcp".to_string(),
+                            process: handoff.as_ref().and_then(|ho| ho.process_name()),
+                            process_path: None,
+                        },
+                        ConnectionOwner {
+                            signal: Arc::clone(&close.0),
+                            action: CloseAction::Tcp,
+                            groups: parking_lot::RwLock::new(provisional_groups),
+                        },
+                    );
+                }
                 let dial_deadline = tokio::time::Instant::now() + overall_dial_timeout;
                 let raced = self
                     .race_candidates(
@@ -491,6 +563,7 @@ impl ControlPlaneHandle {
                         health_ipver,
                         &score_feedback,
                         cold_urltest,
+                        close.as_ref(),
                         #[cfg(feature = "native-api")]
                         &selection_chains,
                         #[cfg(feature = "native-api")]
@@ -517,6 +590,18 @@ impl ControlPlaneHandle {
                         return Err(error);
                     }
                     Ok(None) => {
+                        // A close requested mid-dial must not trigger a
+                        // retry: nobody is waiting for the replacement
+                        // connection anymore. Returning Ok here retires the
+                        // flow as Closed, not Failed.
+                        if close_requested(close.as_ref()) {
+                            drop(outbound_guard);
+                            #[cfg(feature = "native-api")]
+                            {
+                                terminal = Some(TcpTerminal::IntentionalRetirement);
+                            }
+                            return Ok(());
+                        }
                         let mut retried = None;
                         if selection_mode == SelectionPlanMode::Authoritative
                             && candidates.len() == 1
@@ -596,6 +681,7 @@ impl ControlPlaneHandle {
                                         retry_health_ipver,
                                         &retry_feedback,
                                         false,
+                                        close.as_ref(),
                                         #[cfg(feature = "native-api")]
                                         &retry_chains,
                                         #[cfg(feature = "native-api")]
@@ -624,14 +710,15 @@ impl ControlPlaneHandle {
                                 drop(outbound_guard);
                                 #[cfg(feature = "native-api")]
                                 if terminal.is_none() {
-                                    terminal = Some(
-                                        if outbound_name == "block" || only_block_nodes(&candidates)
-                                        {
-                                            TcpTerminal::PolicyBlock
-                                        } else {
-                                            TcpTerminal::DialFailed
-                                        },
-                                    );
+                                    terminal = Some(if close_requested(close.as_ref()) {
+                                        TcpTerminal::IntentionalRetirement
+                                    } else if outbound_name == "block"
+                                        || only_block_nodes(&candidates)
+                                    {
+                                        TcpTerminal::PolicyBlock
+                                    } else {
+                                        TcpTerminal::DialFailed
+                                    });
                                 }
                                 return Ok(());
                             }
@@ -664,11 +751,9 @@ impl ControlPlaneHandle {
 
                 let dscp_val = handoff.as_ref().map(|ho| ho.dscp).unwrap_or(0);
 
-                let conn_upload = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let conn_download = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let (outbound_upload, outbound_download) =
                     self.stats.byte_counters(&outbound_name, outbound_kind);
-                if let Some(close) = &close {
+                if let Some(conn_id) = &conn_id {
                     let groups = captured_groups(
                         selection_chains
                             .get(&node.id)
@@ -687,54 +772,19 @@ impl ControlPlaneHandle {
                             }
                         },
                     );
-                    if let Some(conn_id) = flow.track_if_enabled(
-                        || {
-                            let id = uuid::Uuid::new_v4().to_string();
-                            let (rule, rule_payload) = matched_rule
-                                .unwrap_or_else(|| ("Fallback".to_string(), String::new()));
-                            crate::connection_tracker::ConnectionEntry {
-                                id,
-                                source: client_addr.to_string(),
-                                destination: original_dst.to_string(),
-                                proxy: node.name.clone(),
-                                #[cfg(feature = "native-api")]
-                                routed_outbound: self
-                                    .connection_tracker
-                                    .native_enabled()
-                                    .then(|| outbound_name.clone()),
-                                #[cfg(feature = "native-api")]
-                                native_flow_id: observation.flow().map(|flow| flow.id().to_owned()),
-                                rule,
-                                rule_payload,
-                                chains: connection_chains(
-                                    selection_chains.remove(&node.id).unwrap_or_default(),
-                                    &node.name,
-                                ),
-                                upload: conn_upload.clone(),
-                                download: conn_download.clone(),
-                                start_time: std::time::Instant::now(),
-                                // `target_domain` is the dial target and is
-                                // always None for direct/block (they dial by
-                                // IP). Keep the *observed* domain instead: it
-                                // was already verified and used to match the
-                                // routing rule, so direct rows get a domain too.
-                                domain: domain.clone(),
-                                network: "tcp".to_string(),
-                                process: handoff.as_ref().and_then(|ho| ho.process_name()),
-                                process_path: None,
-                            }
-                        },
-                        ConnectionOwner {
-                            signal: Arc::clone(&close.0),
-                            action: CloseAction::Tcp,
-                            groups,
-                        },
-                    ) {
-                        if let Some(native) = observation.flow() {
-                            native.attach_connection(&conn_id);
-                        }
-                        self.spawn_process_path_enrichment(conn_id, handoff.as_ref());
+                    self.connection_tracker.update_routed(
+                        conn_id,
+                        node.name.clone(),
+                        connection_chains(
+                            selection_chains.remove(&node.id).unwrap_or_default(),
+                            &node.name,
+                        ),
+                        groups,
+                    );
+                    if let Some(native) = observation.flow() {
+                        native.attach_connection(conn_id);
                     }
+                    self.spawn_process_path_enrichment(conn_id.clone(), handoff.as_ref());
                 }
 
                 debug!(
