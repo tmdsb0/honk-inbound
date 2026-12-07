@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+#[ignore = "requires root, Linux 6.6+, and HONK_ROUTING_TEST_OBJECT"]
 fn untouched_passes_return_next_before_backend_admission() {
     isolated(|| {
         // No backend ABI validation: this also replays the pre-cutover object.
@@ -54,7 +54,7 @@ const PEERS: [(IpAddr, IpAddr, IpAddr); 2] = [
 ];
 
 #[test]
-#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+#[ignore = "requires root, Linux 6.6+, and HONK_ROUTING_TEST_OBJECT"]
 fn pure_passes_continue_tcx_without_changing_marks() {
     isolated(|| {
         let mut backend = RealEbpfBackend::load_routing_test_fixture(
@@ -217,7 +217,7 @@ fn pure_passes_continue_tcx_without_changing_marks() {
 }
 
 #[test]
-#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+#[ignore = "requires root, Linux 6.6+, and HONK_ROUTING_TEST_OBJECT"]
 fn unsupported_lan_ingress_frames_continue_tcx_without_marking() {
     isolated(|| {
         // The parser scratch is per CPU: pin so each frame follows the TCP
@@ -295,7 +295,7 @@ fn unsupported_lan_ingress_frames_continue_tcx_without_marking() {
 }
 
 #[test]
-#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+#[ignore = "requires root, Linux 6.6+, and HONK_ROUTING_TEST_OBJECT"]
 fn conn_capacity_native_passes_continue_tcx_without_clearing_marks() {
     isolated(|| {
         let (mut backend, _, _listeners) = publish(&[]);

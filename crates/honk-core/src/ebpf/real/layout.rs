@@ -603,4 +603,125 @@ mod tests {
         data[handoff_offset..handoff_offset + 4].copy_from_slice(&328u32.to_le_bytes());
         assert!(validate(&data).is_err());
     }
+
+    #[test]
+    fn wan_egress_tail_call_split_is_present() {
+        let object = aya_obj::Object::parse(crate::DEFAULT_BPF_OBJECT).unwrap();
+        // The WAN egress entry classifier jumps to these programs instead of
+        // inlining both L4 handlers; without the split the classifier exceeds
+        // the pre-6.12 verifier instruction budget.
+        for name in ["wan_egress_tcp_tail", "wan_egress_udp_tail"] {
+            assert!(
+                object.programs.contains_key(name),
+                "eBPF object is missing WAN egress tail program {name}"
+            );
+        }
+        let tail = &object.maps["WAN_EGRESS_TAIL"];
+        // BPF_MAP_TYPE_PROG_ARRAY.
+        assert_eq!(
+            tail.map_type(),
+            3,
+            "WAN_EGRESS_TAIL must be a program array"
+        );
+        assert_eq!(
+            tail.max_entries(),
+            2,
+            "WAN_EGRESS_TAIL must hold the TCP and UDP slots"
+        );
+    }
+
+    #[test]
+    fn wan_egress_tails_do_not_call_the_route_slot() {
+        use aya_obj::btf::BtfKind;
+        use std::collections::HashSet;
+
+        let mut object = aya_obj::Object::parse(crate::DEFAULT_BPF_OBJECT).unwrap();
+        // Link subprogram calls the way the loader does: a call to a helper
+        // in another section is a relocation placeholder until linked, so the
+        // raw call offsets cannot name the callee. Linking merges every
+        // callee into the program and records it in the program's func_info.
+        let text_sections: HashSet<usize> = object
+            .functions
+            .keys()
+            .map(|(section_index, _)| *section_index)
+            .collect();
+        object
+            .relocate_calls(&text_sections)
+            .expect("eBPF object calls must relocate");
+
+        // The routing slot type ids, from BTF.
+        let btf = object.btf.as_ref().expect("eBPF object must carry BTF");
+        let slot_ids: HashSet<u32> = ["honk_route_slot0", "honk_route_slot1"]
+            .into_iter()
+            .map(|name| {
+                btf.id_by_type_name_kind(name, BtfKind::Func)
+                    .unwrap_or_else(|_| panic!("BTF is missing function {name}"))
+            })
+            .collect();
+
+        // Whether a program carries the slot's code, from its func_info.
+        let carries_slot = |program: &str| -> bool {
+            let entry = object
+                .programs
+                .get(program)
+                .unwrap_or_else(|| panic!("eBPF object is missing program {program}"));
+            let func = &object.functions[&entry.function_key()];
+            func.func_info
+                .func_info
+                .iter()
+                .any(|info| slot_ids.contains(&info.type_id))
+        };
+
+        // The entry classifiers are the only freplace-able programs on this
+        // path: Linux 7.2+ refuses an EXT link against a tail-call target
+        // (CVE-2024-47794), so the tails cannot be freplace targets
+        // themselves. The entry must carry the slot and the tails must not:
+        // the tail reuses the decision the entry carried in PKT_SCRATCH_KEY.
+        for entry in ["wan_egress_l2", "wan_egress_l3"] {
+            assert!(
+                carries_slot(entry),
+                "{entry} must call honk_route_slot0/1, otherwise no routing decision is produced"
+            );
+        }
+        for tail in ["wan_egress_tcp_tail", "wan_egress_udp_tail"] {
+            assert!(
+                !carries_slot(tail),
+                "{tail} must not call honk_route_slot0/1: a tail-call target cannot take an EXT link (CVE-2024-47794)"
+            );
+        }
+    }
+
+    #[test]
+    fn receive_trace_probe_fallback_is_present() {
+        let object = aya_obj::Object::parse(crate::DEFAULT_BPF_OBJECT).unwrap();
+        // The kprobe/kretprobe spellings of the UDP receive hooks, for kernels
+        // without the function tracer; without them the trace has no fallback
+        // and stays unavailable on those kernels.
+        for name in [
+            "honk_udp_receive_enter_probe",
+            "honk_udp6_receive_enter_probe",
+            "honk_udp_receive_exit_probe",
+            "honk_udp6_receive_exit_probe",
+            "honk_udp_receive_candidate_probe",
+        ] {
+            assert!(
+                object.programs.contains_key(name),
+                "eBPF object is missing receive trace probe program {name}"
+            );
+        }
+        let staged = &object.maps["RECEIVE_PROBE_SK"];
+        // BPF_MAP_TYPE_HASH, keyed by pid_tgid, holding the staged sock.
+        assert_eq!(staged.map_type(), 1, "RECEIVE_PROBE_SK must be a hash map");
+        assert_eq!(staged.key_size(), 8, "RECEIVE_PROBE_SK key must be a u64");
+        assert_eq!(
+            staged.value_size(),
+            8,
+            "RECEIVE_PROBE_SK value must be a u64"
+        );
+        assert_eq!(
+            staged.max_entries(),
+            256,
+            "RECEIVE_PROBE_SK must stage one sock per task"
+        );
+    }
 }

@@ -334,6 +334,18 @@ pub(super) fn full_child(family: &str) -> anyhow::Result<()> {
 /// A full child without proof storage is refused whatever the SYN's ISN: only the storage
 /// can authorize reuse, and the ISN comparison needs it.
 pub(super) fn full_child_unproven(family: &str) -> anyhow::Result<()> {
+    // The 6.6 floor VM hides net.core.optmem_max inside daens, so this case
+    // cannot deny child storage allocation there.
+    let injectable = daens::with_daens_netns(
+        "check child storage injection",
+        || -> anyhow::Result<bool> {
+            Ok(std::path::Path::new("/proc/sys/net/core/optmem_max").exists())
+        },
+    )?;
+    if !injectable {
+        eprintln!("skip: net.core.optmem_max is unavailable in daens");
+        return Ok(());
+    }
     run_child(family, Kind::Proxy, async |lab: &Lab| {
         let mut hs = Handshake::open(lab, false).await?;
         let child = release_without_storage(&mut hs).await?;

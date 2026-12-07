@@ -29,14 +29,14 @@ impl RealEbpfBackend {
         dae0: &crate::daens::Dae0Setup,
         local_ip: u32,
     ) -> anyhow::Result<Self> {
-        // 6.12 is a floor, not a ceiling: 6.13+/7.x must keep working. The
+        // 6.6.40 is a floor, not a ceiling: 6.13+/7.x must keep working. The
         // version gate is advisory only. If the release string cannot be
         // parsed we still attempt the load, and the real capability checks
         // (BTF, TCX, cgroup, verifier) decide whether this kernel can run.
         match kernel_version() {
             Some(version) => anyhow::ensure!(
-                version >= (6, 12, 0),
-                "compiled routing requires Linux 6.12 or newer (running {}.{}.{})",
+                meets_floor(version),
+                "compiled routing requires Linux 6.6.40 or newer (running {}.{}.{})",
                 version.0,
                 version.1,
                 version.2

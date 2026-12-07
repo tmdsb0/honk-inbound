@@ -22,6 +22,7 @@ use honk_ebpf_common::{
         TcpState, tcp_conn_state_expired,
     },
     redirect_need::TuplesKey,
+    RoutingMeta,
 };
 use network_types::tcp::TcpHdr;
 
@@ -72,8 +73,6 @@ impl TcpPublisher {
         }
         // Zero is exclusion only, never fresh-publication authority. Cached
         // SYNs neither allocate an incarnation nor gain replacement permission.
-        // Pass a stack value: with `&0`, which Rust promotes to a static, the
-        // netns SYN-follow test never saw the fresh incarnation published.
         let zero = 0u64;
         if let Err(error) = TCP_PUBLISHING.insert(key, &zero, BPF_NOEXIST as u64) {
             // A concurrent same-tuple SYN is ordinary exclusion, not saturation.
@@ -341,20 +340,52 @@ fn publish_fresh_tcp(
         return core::ptr::null_mut();
     }
     let new_state = unsafe { &mut *output };
-    *new_state = unsafe { core::mem::zeroed() };
-    new_state.incarnation = incarnation;
-    new_state.tcp_syn_isn = args.tcp_syn_isn;
-    new_state.state = TcpState::TcpStateActive as u8;
-    new_state.last_seen_ns = now;
-    new_state.pid = args.pid;
-    new_state.trace_id = if args.has_routing() {
-        args.trace_id
-    } else if ptr_opt.is_some() {
-        u32::MAX
-    } else {
-        0
-    };
-    if args.has_routing() {
+    // Field-by-field initialization of the invocation scratch instead of a
+    // bulk `mem::zeroed()`: a contiguous constant-zero store run is merged by
+    // LLVM into a call to the embedded memset subprogram, whose frame adds 32
+    // bytes to every verifier call chain through here — on pre-6.12 kernels
+    // the WAN classifier sits exactly at the 512B combined-stack limit. Every
+    // byte is written exactly once, and the zero stores are interleaved with
+    // runtime stores so no two of them cover adjacent addresses back to back
+    // (see event.rs for the same pattern).
+    let has_routing = args.has_routing();
+    let has_mac = has_routing && args.has_mac();
+    let has_pname = has_routing && args.has_pname();
+    unsafe {
+        if !has_routing {
+            (&raw mut (*output).meta).write_unaligned(RoutingMeta { raw: 0 }); // Z @16
+        }
+        (&raw mut (*output).last_seen_ns).write_unaligned(now); // R
+        if !has_mac {
+            // mac[6] + padding[2] are adjacent: one zero store covers both.
+            ((&raw mut (*output).mac).cast::<u64>()).write_unaligned(0); // Z @24
+        }
+        (&raw mut (*output).incarnation).write_unaligned(incarnation); // R
+        if !has_pname {
+            ((&raw mut (*output).pname).cast::<u64>()).write_unaligned(0); // Z @32
+        }
+        (&raw mut (*output).tcp_syn_isn).write_unaligned(args.tcp_syn_isn); // R
+        if !has_pname {
+            ((&raw mut (*output).pname).cast::<u64>().add(1)).write_unaligned(0); // Z @40
+        }
+        (&raw mut (*output).pid).write_unaligned(args.pid); // R
+        if has_mac {
+            (&raw mut (*output).padding).write_unaligned([0; 2]); // Z @30
+        }
+        // dir(0) + state(TcpStateActive = 0) + flags(0) + token(0): bytes 0..8.
+        (output.cast::<u64>()).write_unaligned(0); // Z @0
+        (
+            &raw mut (*output).trace_id).write_unaligned(if has_routing {
+                args.trace_id
+            } else if ptr_opt.is_some() {
+                u32::MAX
+            } else {
+                0
+            },
+        ); // R
+        (&raw mut (*output).reserved).write_unaligned(0); // Z @68
+    }
+    if has_routing {
         update_tcp_locked(new_state, args, now, false);
     }
     if let Some(ptr) = ptr_opt {
