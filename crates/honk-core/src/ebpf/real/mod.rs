@@ -725,8 +725,15 @@ impl EbpfBackend for RealEbpfBackend {
             !self.retirement_failed,
             "retirement ownership is unresolved"
         );
-        let state =
-            state.ok_or_else(|| anyhow::anyhow!("UDP admission has no current conn state"))?;
+        // No kernel state for the tuple is itself an answer: a token-zero
+        // owner is a model flow, and the shared admission check decides
+        // whether it may proceed. Only a nonzero token needs a state to
+        // vouch for it. Bailing here would fork the real backend from the
+        // shared contract (and the mock), which both admit model flows.
+        let Some(state) = state else {
+            anyhow::ensure!(token == 0, "model staged UDP admission has no conn-state");
+            return super::UdpFlowOwner::new(token, None);
+        };
         anyhow::ensure!(state.decision_token == token, "UDP admission token changed");
         super::UdpFlowOwner::new(token, Some(state.incarnation))
     }

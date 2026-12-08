@@ -475,10 +475,24 @@ impl UdpLoopState {
                 src_addr.port(),
                 17,
             );
-            match backend
-                .conn_state_lookup(&key)
-                .and_then(|state| backend.udp_flow_owner(0, state))
-            {
+            // A real ingress packet needs kernel conn-state to vouch for
+            // it: without one it is unowned and must be refused, not
+            // admitted as a token-zero model flow. Model flows only ever
+            // arrive through the userspace SOCKS5 window, never through
+            // this ingress path, so `udp_flow_owner` must only see a state
+            // here (its token-zero answer stays for the retirement path).
+            let state = match backend.conn_state_lookup(&key) {
+                Ok(state) => state,
+                Err(error) => {
+                    debug!(%src_addr, %original_dst, %error, "Dropping UDP without kernel flow ownership");
+                    return UdpSlowPathWork::Done;
+                }
+            };
+            let Some(state) = state else {
+                debug!(%src_addr, %original_dst, "Dropping UDP without kernel flow ownership");
+                return UdpSlowPathWork::Done;
+            };
+            match backend.udp_flow_owner(0, Some(state)) {
                 Ok(owner) => owner,
                 Err(error) => {
                     debug!(%src_addr, %original_dst, %error, "Dropping UDP without kernel flow ownership");

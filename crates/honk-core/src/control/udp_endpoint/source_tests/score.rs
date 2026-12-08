@@ -109,7 +109,7 @@ impl ScoreSourceFixture {
         };
         let (ack_tx, ack_rx) = oneshot::channel();
         let context = UdpDriverContext {
-            reply_socket: Arc::clone(endpoint.source_reply_socket()),
+            reply_socket: endpoint.source_reply_socket().clone(),
             client_dst: endpoint.relay_addr,
             endpoint: Arc::clone(&endpoint),
             queue_rx,

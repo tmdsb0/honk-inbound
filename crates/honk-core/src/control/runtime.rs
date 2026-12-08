@@ -530,6 +530,7 @@ impl ControlPlane {
             stats: self.stats.clone(),
             ebpf: self.ebpf.clone(),
             udp_pool: self.udp_pool.clone(),
+            udp_concurrency_limit: self.udp_concurrency_limit.clone(),
             #[cfg(feature = "ebpf")]
             pending_udp_verdicts: self.pending_udp_verdicts.clone(),
             tcp_sniff_neg_cache: self.tcp_sniff_neg_cache.clone(),

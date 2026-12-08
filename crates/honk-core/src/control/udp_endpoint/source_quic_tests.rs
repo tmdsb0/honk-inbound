@@ -201,7 +201,7 @@ impl Fixture {
             lease.decision_token(),
             Arc::clone(&endpoint),
             queue,
-            Arc::clone(endpoint.source_reply_socket()),
+            endpoint.source_reply_socket().clone(),
             Arc::clone(&self.alive),
             Arc::clone(&self.stats),
             self.stats

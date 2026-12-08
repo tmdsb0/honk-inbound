@@ -641,7 +641,9 @@ async fn quic_stall_terminal_invalidates_aggregate_without_changing_alive_conges
         UdpDriverContext {
             endpoint: Arc::clone(&endpoint),
             queue_rx,
-            reply_socket: Arc::new(ReplySocket::untracked(test_reply_socket().await)),
+            reply_socket: super::super::driver::DriverReplySocket::Bounded(Arc::new(
+                ReplySocket::untracked(test_reply_socket().await),
+            )),
             foreign_replies: ForeignReplySockets::for_one_endpoint(),
             client_addr: client,
             client_dst: target,

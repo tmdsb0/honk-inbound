@@ -8,7 +8,7 @@
 
 use super::super::driver::UdpDriverHandle;
 use super::super::{
-    EndpointReservation, ReplySocket, UdpEndpoint, UdpEndpointPool, UdpInitLease,
+    DriverReplySocket, EndpointReservation, UdpEndpoint, UdpEndpointPool, UdpInitLease,
     UdpReplySocketFactory, queue_now,
 };
 use crate::stats::StatsManager;
@@ -171,7 +171,7 @@ impl IoHarness {
         mut lease: UdpInitLease,
         endpoint: Arc<UdpEndpoint>,
         target: SocketAddr,
-        reply: Arc<ReplySocket>,
+        reply: impl Into<DriverReplySocket>,
     ) -> io::Result<()> {
         let queue = lease
             .take_queue_receiver()

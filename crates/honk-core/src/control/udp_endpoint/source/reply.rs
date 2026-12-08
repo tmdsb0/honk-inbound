@@ -1,4 +1,6 @@
+use super::super::driver::DriverReplySocket;
 use super::*;
+use crate::control::inbound::wrap_reply_addr;
 
 pub(in crate::control::udp_endpoint) enum SourceReplyTarget {
     Flow {
@@ -142,7 +144,21 @@ pub(super) async fn deliver_source_reply(
                     hook.release.notified().await;
                 }
             }
-            if !send_reply(endpoint.source_reply_socket(), data, owner.scope.client).await {
+            // The header carries the peer that actually sent the reply;
+            // the flow target's `source` may be rewritten for the client.
+            let delivered = match endpoint.source_reply_socket() {
+                DriverReplySocket::Socks5(relay) => {
+                    send_reply(relay, &wrap_reply_addr(peer, data), owner.scope.client).await
+                }
+                DriverReplySocket::Bounded(socket) => {
+                    send_reply(socket, data, owner.scope.client).await
+                }
+                #[cfg(test)]
+                DriverReplySocket::Untracked(socket) => {
+                    send_reply(socket, data, owner.scope.client).await
+                }
+            };
+            if !delivered {
                 endpoint
                     .native
                     .dropped("client_delivery_failed", Some("client_send_failed"));
@@ -160,11 +176,26 @@ pub(super) async fn deliver_source_reply(
             if source.is_ipv4() != owner.scope.client.is_ipv4() {
                 return SourceReplyDisposition::Drop;
             }
-            let socket = match pool.foreign_replies.get(source) {
-                Ok(socket) => socket,
-                Err(error) => {
-                    debug!("UDP foreign reply socket creation failed: {}", error);
-                    return SourceReplyDisposition::Observed;
+            // A SOCKS5 flow wraps a foreign reply through its relay socket
+            // like any other reply; a raw flow keeps the foreign anyfrom
+            // socket, whose source is the replying peer.
+            let sink = owner.reply_sink();
+            let wrapped;
+            let foreign_socket;
+            let (socket, payload): (&UdpSocket, &[u8]) = match &sink {
+                Some(DriverReplySocket::Socks5(relay)) => {
+                    wrapped = wrap_reply_addr(source, data);
+                    (relay, wrapped.as_slice())
+                }
+                _ => {
+                    foreign_socket = match pool.foreign_replies.get(source) {
+                        Ok(socket) => socket,
+                        Err(error) => {
+                            debug!("UDP foreign reply socket creation failed: {}", error);
+                            return SourceReplyDisposition::Observed;
+                        }
+                    };
+                    (foreign_socket.as_ref(), data)
                 }
             };
             let Some(_reply) = pool.admit_foreign_source_reply(owner, source) else {
@@ -178,7 +209,7 @@ pub(super) async fn deliver_source_reply(
                     hook.release.notified().await;
                 }
             }
-            if !send_reply(&socket, data, owner.scope.client).await {
+            if !send_reply(socket, payload, owner.scope.client).await {
                 debug!("UDP foreign reply delivery failed");
                 SourceReplyDisposition::Observed
             } else {

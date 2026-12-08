@@ -129,8 +129,9 @@ fn quiescence_preserves_native_udp_publication_completed_after_scan() -> anyhow:
 }
 
 #[test]
-#[ignore = "requires root and Linux 6.6+; run in the isolated VM gate"]
-fn udp_admission_requires_current_token_and_nonzero_56_bit_incarnation() {
+#[ignore = "requires root and Linux 6.12+; run in the isolated VM gate"]
+fn udp_admission_admits_token_zero_model_flow_without_kernel_state() {
+    use crate::ebpf::UdpFlowOwner;
     use honk_ebpf_common::conn::FLOW_INCARNATION_MAX;
 
     let mut backend = retirement_fixture();
@@ -140,11 +141,29 @@ fn udp_admission_requires_current_token_and_nonzero_56_bit_incarnation() {
             l4proto: libc::IPPROTO_UDP as u8,
             ..TuplesKey::default()
         };
-        assert!(
-            backend
-                .udp_flow_owner(token, backend.conn_state_lookup(&key).unwrap())
-                .is_err()
-        );
+        // Without kernel state only a token-zero model owner admits; a
+        // nonzero token still needs a current state to vouch for it.
+        if token == 0 {
+            assert_eq!(
+                backend
+                    .udp_flow_owner(token, backend.conn_state_lookup(&key).unwrap())
+                    .unwrap()
+                    .incarnation(),
+                None
+            );
+            assert!(
+                backend
+                    .verify_udp_admission(&key, UdpFlowOwner::new(0, None).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(
+                backend
+                    .udp_flow_owner(token, backend.conn_state_lookup(&key).unwrap())
+                    .is_err()
+            );
+        }
         for incarnation in [1, FLOW_INCARNATION_MAX] {
             backend
                 .udp_conn_state_store(
@@ -187,6 +206,64 @@ fn udp_admission_requires_current_token_and_nonzero_56_bit_incarnation() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires root and Linux 6.12+; run in the isolated VM gate"]
+fn retire_batch_accepts_token_zero_request_without_kernel_state() {
+    let mut backend = retirement_fixture();
+    let key = TuplesKey {
+        src_port: 41110,
+        dst_port: 443,
+        l4proto: libc::IPPROTO_UDP as u8,
+        ..TuplesKey::default()
+    };
+    // No kernel state for the tuple: a token-zero retire request must
+    // settle Missing instead of failing the batch, or an unpublished
+    // model flow's retirement goes fatal.
+    let (counts, outcome) = retire_fixture(
+        &mut backend,
+        key,
+        RetireKind::Udp {
+            token: 0,
+            incarnation: None,
+            pending_only: false,
+        },
+    );
+    assert_eq!(counts, RetireCounts::default());
+    assert_eq!(outcome, UdpDecisionCommitResult::Missing);
+
+    // The same request retires a legacy token-zero conn state.
+    let legacy = TuplesKey {
+        src_port: 41111,
+        dst_port: 443,
+        l4proto: libc::IPPROTO_UDP as u8,
+        ..TuplesKey::default()
+    };
+    backend
+        .udp_conn_state_store(
+            &legacy,
+            &ConnState {
+                state: UdpDecisionState::None as u8,
+                meta: RoutingMeta {
+                    raw: ROUTING_META_FLAG_PUBLISHED | OutboundIndex::UserBase as u64,
+                },
+                ..ConnState::default()
+            },
+        )
+        .unwrap();
+    let (counts, outcome) = retire_fixture(
+        &mut backend,
+        legacy,
+        RetireKind::Udp {
+            token: 0,
+            incarnation: None,
+            pending_only: false,
+        },
+    );
+    assert_eq!(outcome, UdpDecisionCommitResult::Applied);
+    assert_eq!(counts.conn, 1);
+    assert!(backend.conn_state_lookup(&legacy).unwrap().is_none());
 }
 
 fn seed_retirement_flow(backend: &mut RealEbpfBackend, port: u16) -> RetireRequest<'static> {

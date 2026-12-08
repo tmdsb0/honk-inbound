@@ -374,17 +374,25 @@ impl UdpEndpointPool {
         };
         let owner = entry.owner();
         let stateless = owner.is_stateless(key.client_port, key.dst_port);
+        // The reason does not try to prove whether kernel entries exist:
+        // a (0, None) owner may still front a legacy token-zero conn state,
+        // and a model flow may have nothing published at all. The worker
+        // sends the keyed request either way and the shared retirement
+        // plan settles Missing when there is nothing to retire, so both
+        // cases share this reason and only the stateless raw-DNS path is
+        // exempt.
+        let reason = if stateless {
+            RemovalReason::RawDnsEndpointRetired
+        } else {
+            RemovalReason::UserspaceEndpointRetired
+        };
         let conn_id = entry.retire(fence_peer);
         drop(entry);
         self.notify_removed(EndpointRemoval {
             client: SocketAddr::new(key.client_ip(), key.client_port),
             dst: SocketAddr::new(key.dst_ip(), key.dst_port),
             conn_id,
-            reason: if stateless {
-                RemovalReason::RawDnsEndpointRetired
-            } else {
-                RemovalReason::UserspaceEndpointRetired
-            },
+            reason,
             owner,
             generation,
         });

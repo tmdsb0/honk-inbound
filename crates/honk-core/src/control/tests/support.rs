@@ -96,6 +96,13 @@ pub(in crate::control) enum UdpTestMode {
         dials: Arc<std::sync::atomic::AtomicUsize>,
         sends: Arc<std::sync::atomic::AtomicUsize>,
     },
+    /// Counts dials and sends but never delivers a reply, so the driver
+    /// stays alive for follower assertions: a second packet must join the
+    /// existing flow instead of redialing.
+    CountDialAndSendNoReply {
+        dials: Arc<std::sync::atomic::AtomicUsize>,
+        sends: Arc<std::sync::atomic::AtomicUsize>,
+    },
     CountDialError {
         dials: Arc<std::sync::atomic::AtomicUsize>,
     },
@@ -167,6 +174,7 @@ impl honk_outbound::proxy::PacketTransport for UdpTestTransport {
                 Err(std::io::Error::other("ambiguous first UDP send failure"))
             }
             UdpTestMode::CountDialAndSend { sends, .. }
+            | UdpTestMode::CountDialAndSendNoReply { sends, .. }
             | UdpTestMode::HoldAndCountDialAndSend { sends, .. }
             | UdpTestMode::PreparedCommitError { sends, .. }
             | UdpTestMode::PreparedCommitHold { sends, .. } => {
@@ -187,6 +195,11 @@ impl honk_outbound::proxy::PacketTransport for UdpTestTransport {
     }
 
     async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        if matches!(self.mode, UdpTestMode::CountDialAndSendNoReply { .. }) {
+            // No reply ever arrives; the driver stays alive so follower
+            // sends are observable.
+            return std::future::pending().await;
+        }
         #[cfg(feature = "ebpf")]
         if let UdpTestMode::KernelSocket(socket) = &self.mode {
             let (size, _) = socket.recv_from(buf).await?;
@@ -330,6 +343,7 @@ impl honk_outbound::proxy::PacketOutbound for UdpTestHandler {
             }
             UdpTestMode::CountFirstSendError { dials, .. }
             | UdpTestMode::CountDialAndSend { dials, .. }
+            | UdpTestMode::CountDialAndSendNoReply { dials, .. }
             | UdpTestMode::CountDialError { dials }
             | UdpTestMode::PreparedCommitError { dials, .. }
             | UdpTestMode::PreparedCommitHold { dials, .. } => {
@@ -430,7 +444,7 @@ pub(in crate::control) fn udp_test_forwarder() -> Arc<crate::dns::forwarder::Dns
         .with_cache_enabled(false),
     )
 }
-pub(super) fn udp_test_config(
+pub(in crate::control) fn udp_test_config(
     default_outbound: &str,
     nodes: Vec<Node>,
     groups: Vec<Group>,
@@ -473,7 +487,7 @@ pub(in crate::control) fn udp_test_node() -> Node {
     node
 }
 
-pub(super) fn udp_test_handle(
+pub(in crate::control) fn udp_test_handle(
     config: Config,
     mode: UdpTestMode,
     capacity: usize,

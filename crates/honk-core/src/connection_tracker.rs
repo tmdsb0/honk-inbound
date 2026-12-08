@@ -118,10 +118,12 @@ pub(crate) enum CloseAction {
         token: u32,
         generation: u64,
     },
-    /// A userspace listener relay with no kernel-side action to perform. One
-    /// row owns one TCP relay or one whole UDP ASSOCIATE session, so claiming
-    /// it simply wakes that single owner through `Notify`; the owner then
-    /// tears everything down and acknowledges with `CloseSignal::finish(true)`.
+    /// Test-only stand-in for a userspace listener relay with no kernel-side
+    /// action to perform: claiming it simply wakes the owner through
+    /// `Notify`, and the owner tears everything down and acknowledges with
+    /// `CloseSignal::finish(true)`. Its only production owner, the SOCKS5
+    /// session row, is gone, so no production row carries this action.
+    #[cfg(test)]
     Inbound {
         cancel: Arc<tokio::sync::Notify>,
     },
@@ -570,6 +572,7 @@ impl ConnectionTracker {
             }
             // Claiming already moved the signal out of `Active`; the relay
             // wakes on this notification, drops its sockets and acknowledges.
+            #[cfg(test)]
             CloseAction::Inbound { cancel } => cancel.notify_one(),
             CloseAction::Tcp => {}
         }

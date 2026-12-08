@@ -32,6 +32,10 @@ pub(in crate::control) struct ControlPlaneHandle {
     pub(in crate::control) stats: Arc<StatsManager>,
     pub(in crate::control) ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
     pub(in crate::control) udp_pool: Arc<UdpEndpointPool>,
+    /// Cold non-DNS UDP initialization budget, shared with the tproxy slow
+    /// path: the SOCKS5 window admits against the same semaphore so one
+    /// inbound cannot starve the other.
+    pub(in crate::control) udp_concurrency_limit: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "ebpf")]
     pub(in crate::control) pending_udp_verdicts:
         Option<Arc<crate::control::nfqueue::PendingUdpVerdicts>>,

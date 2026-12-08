@@ -1,6 +1,8 @@
 use super::overall_dial_timeout;
 use super::routing::{RoutingDecision, build_connection_info, connection_chains};
-use crate::control::udp_endpoint::{RawDnsRoute, UdpEndpoint, UdpInitLease, UdpTerminal};
+use crate::control::udp_endpoint::{
+    DriverReplySocket, RawDnsRoute, UdpEndpoint, UdpInitLease, UdpTerminal,
+};
 use crate::control::*;
 use crate::group::SelectionNetwork;
 
@@ -325,6 +327,12 @@ impl ControlPlaneHandle {
         let mode_decision = self.apply_mode_override(&mut route).await;
         let outbound_name = mode_decision.name;
         let mode_constraint = mode_decision.constraint;
+        // A direct(must) route is the terminal bypass: like the TCP mixed
+        // listener, it registers no tracker row, so a proxy client's
+        // domestic direct traffic never floods the panel. A mode override
+        // is a no-op when must is set, so the final outbound equals the
+        // routed outbound here.
+        let terminal_direct = route.must && outbound_name == "direct";
         let target_domain = if matches!(
             outbound_name.as_str(),
             "direct" | "block" | "must_rules" | "control_plane_routing"
@@ -700,21 +708,27 @@ impl ControlPlaneHandle {
         // Both capacity (at reservation time) and anyfrom creation happen
         // after the winner is finalized and before the only first send. Any
         // failure is fail-closed; there is no listener-socket fallback.
+        // A SOCKS5 flow needs no anyfrom socket: replies go back through
+        // the ASSOCIATE relay socket, so creation is skipped entirely
+        // rather than built and unused.
         let reply_ready_started = std::time::Instant::now();
-        let reply_socket = match self.udp_pool.create_reply_socket(original_dst) {
-            Ok(socket) => Arc::new(socket),
-            Err(error) => {
-                if let Some(terminal) = &native_terminal {
-                    terminal.outcome(UdpTerminal::ReplySocketFailed);
+        let reply_socket = match lease.take_socks5_relay() {
+            Some(relay) => DriverReplySocket::Socks5(relay),
+            None => match self.udp_pool.create_reply_socket(original_dst) {
+                Ok(socket) => DriverReplySocket::Bounded(Arc::new(socket)),
+                Err(error) => {
+                    if let Some(terminal) = &native_terminal {
+                        terminal.outcome(UdpTerminal::ReplySocketFailed);
+                    }
+                    self.stats
+                        .record_udp_reply_ready_latency(reply_ready_started.elapsed());
+                    outbound_tracker.increment_errors();
+                    if let Some(reporter) = &score_reporter {
+                        reporter.finish(crate::group::ScoreOutcome::Cancelled);
+                    }
+                    return Err(error.into());
                 }
-                self.stats
-                    .record_udp_reply_ready_latency(reply_ready_started.elapsed());
-                outbound_tracker.increment_errors();
-                if let Some(reporter) = &score_reporter {
-                    reporter.finish(crate::group::ScoreOutcome::Cancelled);
-                }
-                return Err(error.into());
-            }
+            },
         };
         self.stats
             .record_udp_reply_ready_latency(reply_ready_started.elapsed());
@@ -737,7 +751,7 @@ impl ControlPlaneHandle {
                 attachment,
                 original_dst,
                 target_domain.as_deref(),
-                Arc::clone(&reply_socket),
+                reply_socket.clone(),
                 outbound_tracker.clone(),
                 node.id,
                 scheduler_ipver,
@@ -809,47 +823,54 @@ impl ControlPlaneHandle {
             )
             .filter_map(|name| close_group_ids.get(name).cloned())
             .collect();
-        let tracker_id = self
-            .udp_pool
-            .register_ready_tracker(
-                client_addr,
-                original_dst,
-                lease.decision_token(),
-                lease.generation(),
-                &endpoint,
-                &self.connection_tracker,
-                groups,
-                || {
-                    let id = uuid::Uuid::new_v4().to_string();
-                    let (rule, rule_payload) =
-                        matched_rule.unwrap_or_else(|| ("Fallback".to_string(), String::new()));
-                    let (upload, download) = endpoint.byte_counters();
-                    crate::connection_tracker::ConnectionEntry {
-                        id,
-                        source: client_addr.to_string(),
-                        destination: original_dst.to_string(),
-                        proxy: node.name.clone(),
-                        #[cfg(feature = "native-api")]
-                        routed_outbound: self
-                            .connection_tracker
-                            .native_enabled()
-                            .then(|| outbound_name.clone()),
-                        #[cfg(feature = "native-api")]
-                        native_flow_id: endpoint.native.flow().map(|flow| flow.id().to_owned()),
-                        rule,
-                        rule_payload,
-                        chains: connection_chains(selection_chain, &node.name),
-                        upload,
-                        download,
-                        start_time: std::time::Instant::now(),
-                        domain: quic_domain.clone(),
-                        network: "udp".to_string(),
-                        process: handoff.as_ref().and_then(|ho| ho.process_name()),
-                        process_path: None,
-                    }
-                },
-            )
-            .map_err(|()| anyhow::anyhow!("UDP endpoint retired before tracker publication"))?;
+        // A direct(must) flow is the terminal bypass: skip tracker
+        // registration entirely, the same state as a disabled tracker.
+        // The caller already tolerates a missing id, and retirement takes
+        // no tracker id, so there is no row to remove later.
+        let tracker_id = if terminal_direct {
+            None
+        } else {
+            self.udp_pool
+                .register_ready_tracker(
+                    client_addr,
+                    original_dst,
+                    lease.decision_token(),
+                    lease.generation(),
+                    &endpoint,
+                    &self.connection_tracker,
+                    groups,
+                    || {
+                        let id = uuid::Uuid::new_v4().to_string();
+                        let (rule, rule_payload) =
+                            matched_rule.unwrap_or_else(|| ("Fallback".to_string(), String::new()));
+                        let (upload, download) = endpoint.byte_counters();
+                        crate::connection_tracker::ConnectionEntry {
+                            id,
+                            source: client_addr.to_string(),
+                            destination: original_dst.to_string(),
+                            proxy: node.name.clone(),
+                            #[cfg(feature = "native-api")]
+                            routed_outbound: self
+                                .connection_tracker
+                                .native_enabled()
+                                .then(|| outbound_name.clone()),
+                            #[cfg(feature = "native-api")]
+                            native_flow_id: endpoint.native.flow().map(|flow| flow.id().to_owned()),
+                            rule,
+                            rule_payload,
+                            chains: connection_chains(selection_chain, &node.name),
+                            upload,
+                            download,
+                            start_time: std::time::Instant::now(),
+                            domain: quic_domain.clone(),
+                            network: "udp".to_string(),
+                            process: handoff.as_ref().and_then(|ho| ho.process_name()),
+                            process_path: None,
+                        }
+                    },
+                )
+                .map_err(|()| anyhow::anyhow!("UDP endpoint retired before tracker publication"))?
+        };
         if let (Some(flow), Some(id)) = (endpoint.native.flow(), tracker_id.as_deref()) {
             flow.attach_connection(id);
         }

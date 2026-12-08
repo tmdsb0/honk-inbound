@@ -234,7 +234,7 @@ impl UdpEndpoint {
         attachment: SourceAttachment,
         target: SocketAddr,
         target_domain: Option<&str>,
-        reply_socket: Arc<ReplySocket>,
+        reply_sink: impl Into<DriverReplySocket>,
         flow_tracker: OutboundTracker,
         node_id: uuid::Uuid,
         health_family: honk_outbound::alive::IpVersion,
@@ -245,7 +245,7 @@ impl UdpEndpoint {
                 attachment,
                 target,
                 target_domain,
-                reply_socket,
+                reply_sink.into(),
                 flow_tracker,
             )),
             target,
@@ -565,7 +565,7 @@ impl UdpEndpoint {
         }
     }
 
-    fn source_reply_socket(&self) -> &Arc<ReplySocket> {
+    fn source_reply_socket(&self) -> &DriverReplySocket {
         match &self.transport {
             EndpointTransport::Source(source) => source.reply_socket(),
             EndpointTransport::Flow(_) => panic!("ordinary UDP endpoint has no source reply lease"),
@@ -832,6 +832,8 @@ impl Default for UdpEndpointPool {
 }
 
 mod driver;
+
+pub(in crate::control) use driver::DriverReplySocket;
 
 #[cfg(test)]
 use driver::score_driver_outcome;

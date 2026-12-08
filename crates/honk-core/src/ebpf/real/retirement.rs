@@ -232,10 +232,15 @@ impl RealEbpfBackend {
                     RetireKind::Udp {
                         token, incarnation, ..
                     } => {
+                        // A token-zero owner without an incarnation is a
+                        // legitimate request: the shared plan settles
+                        // Missing when nothing was published, and authorizes
+                        // legacy token-zero retirement when a legacy conn
+                        // state exists. Rejecting it here turned an
+                        // unpublished model flow's retirement into a fatal
+                        // batch.
                         anyhow::ensure!(
-                            request.key.l4proto == IPPROTO_UDP
-                                && incarnation != Some(0)
-                                && (token != 0 || incarnation.is_some()),
+                            request.key.l4proto == IPPROTO_UDP && incarnation != Some(0),
                             "invalid UDP retirement owner"
                         );
                         token
@@ -299,9 +304,14 @@ impl RealEbpfBackend {
             Err(result) => return Ok(result.into()),
         };
         // Native lifetimes are never zero; only explicit model fixtures use that identity.
+        // A token-zero request the plan authorized targets a legacy
+        // token-zero conn, which has no nonzero lifetime identity by
+        // construction — the plan's legacy-ownership check is the authority
+        // there, not this guard.
         if plan.conn && matches!(request.kind, RetireKind::Udp { .. }) {
+            let legacy = matches!(request.kind, RetireKind::Udp { token: 0, .. });
             anyhow::ensure!(
-                conn.is_some_and(|state| state.incarnation != 0),
+                legacy || conn.is_some_and(|state| state.incarnation != 0),
                 "UDP conn has no lifetime identity"
             );
         }

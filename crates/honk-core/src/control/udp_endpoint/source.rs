@@ -10,7 +10,7 @@ use transport::SourceTransport;
 pub(in crate::control) use transport::{PreparedSourceTransport, SourcePath};
 pub(in crate::control) use uplink_stall::UplinkStall;
 
-use super::driver::{REPLY_IDLE_TIMEOUT, TRANSPORT_SEND_TIMEOUT};
+use super::driver::{DriverReplySocket, REPLY_IDLE_TIMEOUT, TRANSPORT_SEND_TIMEOUT};
 use super::*;
 #[cfg(feature = "rprx")]
 use honk_config::node::VlessUdpPath;
@@ -135,6 +135,12 @@ pub(super) struct SourceOwner {
     health_family: honk_outbound::alive::IpVersion,
     node_tracker: OutboundTracker,
     stats: Arc<StatsManager>,
+    /// The reply sink for this scope's flows. Set when an endpoint is
+    /// created from the lease marker; the foreign-reply arm has no
+    /// endpoint, so it reads the sink here. Unset means the ordinary raw
+    /// sink: one scope is one client, and a client arrives through one
+    /// inbound method.
+    reply_sink: Mutex<Option<DriverReplySocket>>,
     _source_permit: OwnedSemaphorePermit,
     #[cfg(test)]
     send_timeout_nanos: AtomicU64,
@@ -188,12 +194,21 @@ impl SourceOwner {
             health_family,
             node_tracker,
             stats,
+            reply_sink: Mutex::new(None),
             _source_permit: source_permit,
             #[cfg(test)]
             send_timeout_nanos: AtomicU64::new(0),
             #[cfg(test)]
             foreign_reply_hook: Mutex::new(None),
         })
+    }
+
+    fn set_reply_sink(&self, sink: DriverReplySocket) {
+        *self.reply_sink.lock() = Some(sink);
+    }
+
+    pub(super) fn reply_sink(&self) -> Option<DriverReplySocket> {
+        self.reply_sink.lock().clone()
     }
 
     fn attach(self: &Arc<Self>) -> Option<SourceAttachment> {
@@ -441,7 +456,7 @@ pub(super) struct SourceEndpoint {
     retired: AtomicBool,
     target: SocketAddr,
     target_domain: Option<Box<str>>,
-    reply_socket: Arc<ReplySocket>,
+    reply_socket: DriverReplySocket,
     flow_tracker: OutboundTracker,
     binding: Mutex<SourceEndpointBinding>,
 }
@@ -457,10 +472,14 @@ impl SourceEndpoint {
         attachment: SourceAttachment,
         target: SocketAddr,
         target_domain: Option<&str>,
-        reply_socket: Arc<ReplySocket>,
+        reply_socket: impl Into<DriverReplySocket>,
         flow_tracker: OutboundTracker,
     ) -> Self {
+        let reply_socket = reply_socket.into();
         let view = attachment.owner.next_view.fetch_add(1, Ordering::Relaxed);
+        // The owner outlives this endpoint and serves the foreign-reply arm,
+        // which has no endpoint of its own.
+        attachment.owner.set_reply_sink(reply_socket.clone());
         Self {
             owner: Arc::clone(&attachment.owner),
             view,
@@ -544,7 +563,7 @@ impl SourceEndpoint {
             && !self.retired.load(Ordering::Acquire)
     }
 
-    pub(super) fn reply_socket(&self) -> &Arc<ReplySocket> {
+    pub(super) fn reply_socket(&self) -> &DriverReplySocket {
         &self.reply_socket
     }
 

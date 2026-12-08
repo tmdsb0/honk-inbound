@@ -22,6 +22,8 @@ mod udp;
 
 use udp::UdpRelay;
 
+pub(in crate::control) use udp::wrap_reply_addr;
+
 use super::connection::ControlPlaneHandle;
 use crate::stats::StatsManager;
 use honk_config::ListenerConfig;

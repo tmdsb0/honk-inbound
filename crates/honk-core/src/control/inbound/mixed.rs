@@ -295,7 +295,6 @@ async fn serve_socks(
             return udp::serve_udp_associate(
                 rb.stream_mut(),
                 param.client_addr,
-                config,
                 handle,
                 relay,
                 deadline,

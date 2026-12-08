@@ -675,6 +675,23 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
         assert_eq!(captured.gap, None);
         assert_eq!(captured.rules[0].result, "matched");
         let config_guard = plane.config.write().await;
+        // The ingress path requires kernel conn-state to admit a real
+        // packet (an unowned datagram is refused, not admitted as a
+        // token-zero model flow). Provide it in the plane's current
+        // backend so the dispatch is admitted; the lineage assertions
+        // below still use the backend installed after the dispatch.
+        plane
+            .ebpf
+            .write()
+            .await
+            .udp_conn_state_store(
+                &tuples,
+                &ConnState {
+                    trace_id: first_id,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         ingress
             .dispatch_datagram_at(
                 b"queued-original",

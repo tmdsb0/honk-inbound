@@ -203,8 +203,15 @@ pub(super) struct UdpDriverResult {
     pub(super) outcome: ScoreOutcome,
 }
 
+/// Where a UDP reply goes. The raw arms send the payload as-is through an
+/// anyfrom reply socket; the SOCKS5 arm wraps it in a SOCKS5 datagram header
+/// and sends it through the ASSOCIATE relay socket instead. The relay socket
+/// is the only thing the SOCKS5 arm carries: the peer is the driver's
+/// `client_addr` and the header address is the real reply peer.
+#[derive(Clone)]
 pub(in crate::control) enum DriverReplySocket {
     Bounded(Arc<ReplySocket>),
+    Socks5(Arc<UdpSocket>),
     #[cfg(test)]
     Untracked(Arc<UdpSocket>),
 }
@@ -223,11 +230,13 @@ impl From<Arc<UdpSocket>> for DriverReplySocket {
 }
 
 impl DriverReplySocket {
-    fn into_socket(self) -> Arc<ReplySocket> {
+    /// Folds the test-only untracked socket into the bounded arm so the
+    /// receive paths only ever see production sinks.
+    fn normalize(self) -> Self {
         match self {
-            Self::Bounded(socket) => socket,
             #[cfg(test)]
-            Self::Untracked(socket) => Arc::new(ReplySocket::untracked(socket)),
+            Self::Untracked(socket) => Self::Bounded(Arc::new(ReplySocket::untracked(socket))),
+            other => other,
         }
     }
 }
@@ -235,7 +244,7 @@ impl DriverReplySocket {
 pub(super) struct UdpDriverContext {
     pub(super) endpoint: Arc<UdpEndpoint>,
     pub(super) queue_rx: mpsc::Receiver<QueuedDatagram>,
-    pub(super) reply_socket: Arc<ReplySocket>,
+    pub(super) reply_socket: DriverReplySocket,
     pub(super) foreign_replies: Arc<ForeignReplySockets>,
     pub(super) client_addr: SocketAddr,
     pub(super) client_dst: SocketAddr,
@@ -400,7 +409,7 @@ impl UdpEndpointPool {
         stats: Arc<StatsManager>,
         outbound_tracker: OutboundTracker,
     ) -> UdpDriverHandle {
-        let reply_socket = reply_socket.into().into_socket();
+        let reply_socket = reply_socket.into().normalize();
         let key = EndpointKey::new(client_addr, client_dst);
         let (ready_tx, ready) = oneshot::channel();
         let (start, start_rx) = oneshot::channel();

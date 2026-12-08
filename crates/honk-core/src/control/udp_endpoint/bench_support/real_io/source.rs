@@ -257,7 +257,7 @@ impl IoHarness {
             IpVersion::V4,
             None,
         ));
-        let reply = Arc::clone(endpoint.source_reply_socket());
+        let reply = endpoint.source_reply_socket().clone();
         self.start(lease, endpoint, target, reply).await
     }
 }

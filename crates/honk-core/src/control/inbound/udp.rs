@@ -8,44 +8,49 @@
 //! of a socket per association: a per-association socket would get an ephemeral
 //! port that a fixed public port-forward can never reach.
 //!
-//! This path deliberately does **not** enter the eBPF `udp_endpoint` pool. That
-//! pool assumes tproxy-redirected sockets with BPF conn info, leases and a
-//! janitor; userspace SOCKS5 datagrams have none of that. Instead each target
-//! dials the ordinary `PacketTransport` through `ProxyRegistry`, reusing every
-//! existing UDP-capable proxy handler (direct, socks5, shadowsocks, vless, ...).
+//! The association is only a send/receive window. Each datagram is stripped
+//! of its SOCKS5 header and handed to the shared UDP pipeline
+//! (`reserve_payload_or_enqueue_at` with the stateless owner, token 0), the
+//! same path tproxy datagrams take: the pipeline sniffs the QUIC SNI,
+//! routes, dials, tracks and pumps replies. Replies come back through the
+//! SOCKS5 reply sink on the relay socket, wrapped in a SOCKS5 header. No
+//! routing, dialing or sniffing lives here.
+//!
+//! Unification trade-off, stated so it is not mistaken for an oversight:
+//! a domain in the SOCKS5 header only resolves the target IP; it is never
+//! passed to routing, and the pipeline has no listener slot, so
+//! `inbound(name)` rules do not apply either. Routing sees the target IP
+//! plus the QUIC SNI, exactly like a tproxy datagram. Non-QUIC UDP to a
+//! domain target therefore routes by IP, not by domain.
 //!
 //! **The connection is the UDP ASSOCIATE session, not a destination.** One
 //! association can carry datagrams for hundreds of targets (DNS, QUIC, STUN,
-//! network discovery). Registering one observation row per `(target, port)`
-//! produced the 1000+ row flood; now the session owns exactly one row, and the
-//! per-target flows are internal implementation details with no tracker rows.
-//! A `direct(must)` session is terminal-bypassed like its kernel counterpart
-//! and owns no row at all.
+//! network discovery). The session owns no observation row of its own: only
+//! the per-target flows live in the shared pool with their own tracker rows,
+//! each carrying its outbound, rule, domain and bytes. A session-level row
+//! would show up in the panel as a connection with no rule and no bytes,
+//! so there is none; the panel closes flows, not the session.
 //!
 //! Lifecycle: the TCP control connection owns the session (RFC 1928 says the
 //! UDP association terminates when the control connection closes). Closing it
-//! unregisters the session, aborts every reply task and acknowledges the single
-//! session row, so reload/teardown leaves no zombie observation.
+//! retires every flow the session still holds a record for, so
+//! reload/teardown leaves no zombie observation. A flow whose record the
+//! sweep already dropped is left to the pool's own idle timeout (see the
+//! sweep below).
 
 use super::super::connection::ControlPlaneHandle;
-use super::dial::resolve_inbound_node;
 use super::param::InboundTarget;
-use crate::connection_tracker::{
-    CloseAction, CloseCompletion, CloseSignal, ConnectionEntry, ConnectionOwner,
-};
-use crate::routing::ConnectionInfo;
-use honk_config::{ListenerConfig, UdpHost};
-use honk_outbound::alive::{IpVersion, ProbeDomain};
-use honk_outbound::proxy::PacketTransport;
+use crate::control::udp_endpoint::{DatagramPayload, EndpointReservation, queue_now};
+use crate::control::udp_ingress::try_admit_udp_slow_path;
+use crate::ebpf::UdpFlowOwner;
+use honk_config::UdpHost;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, Notify, mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
 
 /// Idle flow timeout. Long enough for QUIC keep-alives, short enough that a
@@ -142,7 +147,7 @@ fn parse_address(bytes: &[u8], start: usize) -> Option<(InboundTarget, u16, usiz
 /// **real peer returned by `PacketTransport::recv_packet`**, never a captured
 /// request target: the packet contract requires replies to carry the genuine
 /// peer, and faking it makes clients treat a reply as a new association.
-fn wrap_reply_addr(source: SocketAddr, payload: &[u8]) -> Vec<u8> {
+pub(in crate::control) fn wrap_reply_addr(source: SocketAddr, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + payload.len());
     out.extend_from_slice(&[0x00, 0x00, 0x00]);
     encode_address(&mut out, source.ip());
@@ -272,117 +277,51 @@ impl Drop for Registration {
     }
 }
 
-/// Routing decision for one datagram, computed before the flow is created.
-struct RoutedDatagram {
-    target: SocketAddr,
-    target_domain: Option<String>,
-    outbound: String,
-    rule: String,
-    rule_payload: String,
-    chains: Vec<String>,
-    /// `must` on a direct action: same terminal-bypass semantics as TCP.
-    terminal_direct: bool,
-    connect_timeout: Duration,
-    ipver: IpVersion,
-}
-
-/// A per-target transport. This is **not** a connection — the ASSOCIATE
-/// session is — so a flow owns no tracker row.
-struct UdpFlow {
-    transport: Arc<dyn PacketTransport>,
+/// One flow this window opened in the shared pool: just enough to retire
+/// exactly this incarnation when the association ends. The pool owns the
+/// endpoint, the driver and the idle timeout; the window only remembers
+/// which tuples are its own.
+struct WindowFlow {
+    token: u32,
+    generation: u64,
     last_active: Instant,
-    /// Owns the reply loop; aborted when the flow is dropped.
-    reply_task: JoinHandle<()>,
 }
 
-impl Drop for UdpFlow {
-    fn drop(&mut self) {
-        self.reply_task.abort();
-    }
-}
-
-/// The single observation row owned by one UDP ASSOCIATE session.
-/// Retirement is RAII for the same reason as the TCP `Tracked` guard: a task
-/// aborted by a reload would otherwise leave a row whose `CloseSignal` never
-/// becomes terminal, so even `sweep_terminal()` cannot reclaim it.
-struct SessionRow {
-    id: Option<String>,
-    completion: Option<CloseCompletion>,
-    handle: ControlPlaneHandle,
-}
-
-impl SessionRow {
-    fn retire(&mut self) {
-        if let Some(completion) = self.completion.take() {
-            completion.0.finish(true);
-        }
-        if let Some(id) = self.id.take() {
-            self.handle.connection_tracker.remove(&id);
-        }
-    }
-}
-
-impl Drop for SessionRow {
-    fn drop(&mut self) {
-        self.retire();
-    }
-}
-
-fn register_session(
-    handle: &ControlPlaneHandle,
+/// Resolve a SOCKS5 header target to a dialable address. A domain is
+/// resolved for the sending peer and only supplies the target IP; routing
+/// by domain happens in the shared pipeline, from the QUIC SNI.
+async fn resolve_target(
+    target: &InboundTarget,
+    port: u16,
     peer: SocketAddr,
-    routed: &RoutedDatagram,
-    cancel: &Arc<Notify>,
-    upload: Arc<AtomicU64>,
-    download: Arc<AtomicU64>,
-) -> SessionRow {
-    let signal = CloseSignal::new();
-    let owner = ConnectionOwner {
-        signal: Arc::clone(&signal),
-        // One row per session, so one notification is enough: claiming it
-        // terminates the whole association (including the control channel).
-        action: CloseAction::Inbound {
-            cancel: Arc::clone(cancel),
-        },
-        groups: parking_lot::RwLock::new(Vec::new()),
-    };
-    let id = handle.connection_tracker.register_owned(
-        ConnectionEntry {
-            id: uuid::Uuid::new_v4().to_string(),
-            source: peer.to_string(),
-            destination: routed.target.to_string(),
-            proxy: routed.outbound.clone(),
-            #[cfg(feature = "native-api")]
-            routed_outbound: Some(routed.outbound.clone()),
-            #[cfg(feature = "native-api")]
-            native_flow_id: None,
-            rule: routed.rule.clone(),
-            rule_payload: routed.rule_payload.clone(),
-            chains: routed.chains.clone(),
-            upload: Arc::clone(&upload),
-            download: Arc::clone(&download),
-            start_time: std::time::Instant::now(),
-            domain: routed.target_domain.clone(),
-            network: "udp".to_owned(),
-            process: None,
-            process_path: None,
-        },
-        owner,
-    );
-    SessionRow {
-        id: Some(id),
-        completion: Some(CloseCompletion(signal)),
-        handle: handle.clone(),
+    handle: &ControlPlaneHandle,
+) -> anyhow::Result<(SocketAddr, Option<String>)> {
+    match target {
+        InboundTarget::Ip(ip) => Ok((SocketAddr::new(*ip, port), None)),
+        InboundTarget::Domain(domain) => {
+            let resolved = handle
+                .dns_controller
+                .resolve_domain_for_source(domain, peer)
+                .await?;
+            let ip = resolved
+                .iter()
+                .copied()
+                .find(IpAddr::is_ipv4)
+                .or_else(|| resolved.first().copied())
+                .ok_or_else(|| anyhow::anyhow!("DNS 解析 '{domain}' 无结果"))?;
+            Ok((SocketAddr::new(ip, port), Some(domain.clone())))
+        }
     }
 }
 
 /// Serve one UDP ASSOCIATE control connection. Returns when the client closes
-/// the TCP control connection (which terminates the association).
-#[allow(clippy::too_many_arguments)]
+/// the TCP control connection (which terminates the association). The loop is
+/// only a window: it parses the header, resolves the target IP, admits
+/// against the shared slow-path budget and hands the datagram to the shared
+/// UDP pipeline. Routing, dialing, tracking and replies all live there.
 pub(super) async fn serve_udp_associate(
     stream: &mut tokio::net::TcpStream,
     client_addr: SocketAddr,
-    config: &ListenerConfig,
     handle: &ControlPlaneHandle,
     relay: &Arc<UdpRelay>,
     deadline: Instant,
@@ -398,18 +337,14 @@ pub(super) async fn serve_udp_associate(
         sender: tx,
     };
 
-    let mut flows: HashMap<(InboundTarget, u16), UdpFlow> = HashMap::new();
+    // Flows this window opened in the shared pool, keyed by the pool's own
+    // (client, destination) tuple. The pool owns the endpoint and retires
+    // idle flows itself; the window only remembers enough to retire its own
+    // flows when the association ends.
+    let mut flows: HashMap<(SocketAddr, SocketAddr), WindowFlow> = HashMap::new();
     let mut control_byte = [0u8; 1];
     let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let session_cancel = Arc::new(Notify::new());
-    // Byte counters are session-wide: every target contributes to the one
-    // observation row regardless of how many flows the association carries.
-    let session_upload = Arc::new(AtomicU64::new(0));
-    let session_download = Arc::new(AtomicU64::new(0));
-    // Created on the first non-bypassed datagram; a session whose traffic is
-    // entirely `direct(must)` stays invisible, like its kernel counterpart.
-    let mut session_row: Option<SessionRow> = None;
     // Never let the control connection outlive the handshake deadline plus a
     // hard ceiling; a client that parks the TCP channel forever must not pin
     // transports indefinitely.
@@ -418,11 +353,6 @@ pub(super) async fn serve_udp_associate(
     loop {
         tokio::select! {
             biased;
-            _ = session_cancel.notified() => {
-                // The session's single row was claimed for closure: terminate
-                // the whole association, not just one destination.
-                break;
-            }
             read = stream.read(&mut control_byte) => {
                 // RFC 1928: any data on the control channel is ignored; only
                 // EOF (or an error) terminates the association.
@@ -434,8 +364,13 @@ pub(super) async fn serve_udp_associate(
             _ = tokio::time::sleep_until(session_deadline) => break,
             _ = sweep.tick() => {
                 let now = Instant::now();
-                // Idle flows disappear, but the session row stays until the
-                // control channel ends: it is the connection, not a target.
+                // Only the window's own records go; the pool retires its
+                // flows on its own idle timeout. A record dropped here is
+                // not restored if a later datagram re-joins that flow, so
+                // such a flow is left to the pool on close instead of being
+                // retired by this window; the pool reclaims it after at most
+                // one idle timeout, and its replies still reach this peer
+                // through the shared relay socket.
                 flows.retain(|_, flow| now.duration_since(flow.last_active) < FLOW_IDLE_TIMEOUT);
             }
             datagram = rx.recv() => {
@@ -447,52 +382,82 @@ pub(super) async fn serve_udp_associate(
                         continue;
                     }
                 };
-                let routed = match route_datagram(&prepared, peer, config, handle).await {
-                    Ok(value) => value,
-                    Err(error) => {
-                        tracing::debug!(%error, %peer, "入站 UDP 路由失败，丢弃");
-                        continue;
-                    }
-                };
-                if session_row.is_none() && !routed.terminal_direct {
-                    session_row = Some(register_session(
-                        handle,
-                        peer,
-                        &routed,
-                        &session_cancel,
-                        Arc::clone(&session_upload),
-                        Arc::clone(&session_download),
-                    ));
-                }
-                let key = (prepared.target.clone(), prepared.port);
+                // The header domain only resolves the target IP; it never
+                // reaches routing, so it is discarded here.
+                let (target, _) =
+                    match resolve_target(&prepared.target, prepared.port, peer, handle).await {
+                        Ok(value) => value,
+                        Err(error) => {
+                            tracing::debug!(%error, %peer, "入站 UDP 目标解析失败，丢弃");
+                            continue;
+                        }
+                    };
+                let key = (peer, target);
                 if !flows.contains_key(&key) && flows.len() >= MAX_FLOWS_PER_SESSION {
                     tracing::debug!(%peer, "入站 UDP 会话 flow 数达上限，丢弃数据报");
                     continue;
                 }
-                let entry = match ensure_flow(
-                    &mut flows, key.clone(), &routed, peer, handle, relay,
-                    Arc::clone(&session_download),
-                ).await {
-                    Ok(flow) => flow,
-                    Err(error) => {
-                        tracing::debug!(%error, %peer, "入站 UDP flow 建立失败");
-                        continue;
-                    }
+                let Some(permit) =
+                    try_admit_udp_slow_path(&handle.stats, &handle.udp_concurrency_limit)
+                else {
+                    tracing::debug!(%peer, "入站 UDP 慢路径许可满，丢弃数据报");
+                    continue;
                 };
-                entry.last_active = Instant::now();
-                session_upload.fetch_add(prepared.payload.len() as u64, Ordering::Relaxed);
-                if let Err(error) = entry.transport.send_packet(&prepared.payload).await {
-                    tracing::debug!(%error, %peer, "入站 UDP 发送失败，移除 flow");
-                    flows.remove(&key);
+                match handle.udp_pool.reserve_payload_or_enqueue_at(
+                    peer,
+                    target,
+                    DatagramPayload::Borrowed(prepared.payload.as_slice()),
+                    None,
+                    UdpFlowOwner::new(0, None).expect("model UDP owner"),
+                    handle.udp_pool.initialization_epoch(),
+                    permit,
+                    queue_now(),
+                    &handle.stats,
+                ) {
+                    EndpointReservation::Initializing(mut lease) => {
+                        lease.set_socks5_relay(relay.socket());
+                        flows.insert(
+                            key,
+                            WindowFlow {
+                                token: lease.decision_token(),
+                                generation: lease.generation(),
+                                last_active: Instant::now(),
+                            },
+                        );
+                        let serve_handle = handle.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) =
+                                serve_handle.serve_udp_connection(lease).await
+                            {
+                                tracing::debug!(%error, "入站 UDP 共享管线初始化失败");
+                            }
+                        });
+                    }
+                    EndpointReservation::Enqueued => {
+                        if let Some(flow) = flows.get_mut(&key) {
+                            flow.last_active = Instant::now();
+                        }
+                    }
+                    EndpointReservation::CapacityRejected
+                    | EndpointReservation::QueueFull
+                    | EndpointReservation::QueueClosed
+                    | EndpointReservation::IdentityMismatch => {
+                        tracing::debug!(
+                            %peer,
+                            target = %target,
+                            "入站 UDP reserve 拒绝，丢弃数据报"
+                        );
+                    }
                 }
             }
         }
     }
 
-    flows.clear();
-    // Acknowledge before the transports go away so an in-flight bulk close
-    // observes `Closed`, not `Failed`. Dropping the guard is idempotent.
-    drop(session_row);
+    for ((peer, target), flow) in flows.drain() {
+        handle
+            .udp_pool
+            .close_exact(peer, target, flow.token, flow.generation);
+    }
     Ok(())
 }
 
@@ -527,156 +492,6 @@ fn parse_udp_datagram(bytes: &[u8]) -> Result<PreparedDatagram, &'static str> {
     })
 }
 
-/// Route one datagram before any transport is created: client-aware DNS,
-/// `inbound()` rules, and the `must` terminal-bypass decision all live here.
-async fn route_datagram(
-    datagram: &PreparedDatagram,
-    peer: SocketAddr,
-    config: &ListenerConfig,
-    handle: &ControlPlaneHandle,
-) -> anyhow::Result<RoutedDatagram> {
-    let (target_ip, target_domain) = match &datagram.target {
-        InboundTarget::Ip(ip) => (*ip, None),
-        InboundTarget::Domain(domain) => {
-            let resolved = handle
-                .dns_controller
-                .resolve_domain_for_source(domain, peer)
-                .await?;
-            let ip = resolved
-                .iter()
-                .copied()
-                .find(IpAddr::is_ipv4)
-                .or_else(|| resolved.first().copied())
-                .ok_or_else(|| anyhow::anyhow!("DNS 解析 '{domain}' 无结果"))?;
-            (ip, Some(domain.clone()))
-        }
-    };
-    let target = SocketAddr::new(target_ip, datagram.port);
-    let ipver = if target_ip.is_ipv4() {
-        IpVersion::V4
-    } else {
-        IpVersion::V6
-    };
-
-    let connect_timeout = {
-        let cfg = handle.config.read().await;
-        Duration::from_millis(cfg.global.connect_timeout_ms)
-    };
-    let conn = ConnectionInfo {
-        domain: target_domain.clone(),
-        dst_ip: target_ip,
-        dst_port: datagram.port,
-        src_ip: peer.ip(),
-        src_port: peer.port(),
-        protocol: "udp",
-        process_name: None,
-        mac: None,
-        dscp: None,
-    };
-    let (outbound, rule, rule_payload, chains, terminal_direct) = {
-        let router = handle.router.read().await;
-        let (action, matched) = router.route_action_inbound(&conn, &config.name);
-        (
-            action.outbound.clone(),
-            matched
-                .as_ref()
-                .map(|hit| hit.rule_type.to_owned())
-                .unwrap_or_else(|| "Match".to_owned()),
-            matched
-                .as_ref()
-                .map(|hit| hit.rule_payload.to_owned())
-                .unwrap_or_default(),
-            vec![action.outbound.clone()],
-            action.must && action.outbound == "direct",
-        )
-    };
-    if outbound == "block" {
-        anyhow::bail!("规则禁止该 UDP 目标");
-    }
-    // Marks are applied by the eBPF datapath; this is a plain userspace socket.
-    Ok(RoutedDatagram {
-        target,
-        target_domain,
-        outbound,
-        rule,
-        rule_payload,
-        chains,
-        terminal_direct,
-        connect_timeout,
-        ipver,
-    })
-}
-
-/// Create (or reuse) the transport for one target. A flow is internal to the
-/// session and owns no tracker row; the session-level `download` counter is
-/// shared by every target's reply loop.
-async fn ensure_flow<'a>(
-    flows: &'a mut HashMap<(InboundTarget, u16), UdpFlow>,
-    key: (InboundTarget, u16),
-    routed: &RoutedDatagram,
-    peer: SocketAddr,
-    handle: &ControlPlaneHandle,
-    relay: &Arc<UdpRelay>,
-    download: Arc<AtomicU64>,
-) -> anyhow::Result<&'a mut UdpFlow> {
-    if flows.contains_key(&key) {
-        return Ok(flows.get_mut(&key).expect("checked above"));
-    }
-
-    let groups = handle.group_manager.read().clone();
-    let node = resolve_inbound_node(
-        &groups,
-        &routed.outbound,
-        routed.ipver,
-        ProbeDomain::DataUdp,
-    )?;
-    let transport = handle
-        .proxy_registry
-        .dial_udp_transport(
-            &node,
-            routed.target,
-            routed.target_domain.as_deref(),
-            routed.connect_timeout,
-        )
-        .await?;
-
-    // One reply task per flow. It owns `recv_packet` and writes replies back
-    // through the shared relay socket, addressed to the session's peer.
-    let reply_transport = Arc::clone(&transport);
-    let reply_socket = relay.socket();
-    let reply_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; MAX_DATAGRAM];
-        loop {
-            match reply_transport.recv_packet(&mut buf).await {
-                Ok((size, source)) => {
-                    // The packet contract requires the real peer from
-                    // recv_packet as the reply source; using the captured
-                    // request target makes clients open a new association.
-                    let packet = wrap_reply_addr(source, &buf[..size]);
-                    if reply_socket.send_to(&packet, peer).await.is_err() {
-                        break;
-                    }
-                    download.fetch_add(size as u64, Ordering::Relaxed);
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "入站 UDP flow 接收结束");
-                    break;
-                }
-            }
-        }
-    });
-
-    flows.insert(
-        key.clone(),
-        UdpFlow {
-            transport,
-            last_active: Instant::now(),
-            reply_task,
-        },
-    );
-    Ok(flows.get_mut(&key).expect("just inserted"))
-}
-
 /// Bind the UDP half of a listener on the same address as the TCP half. A
 /// failure here degrades to TCP-only instead of breaking an existing listener.
 pub(super) fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
@@ -699,6 +514,7 @@ pub(super) fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn relay_bound_to_private() -> std::sync::Arc<UdpRelay> {
         // A bound std socket supplies the local_addr; the socket itself is not
@@ -766,6 +582,18 @@ mod tests {
             &out[2 + "home.example.com".len()..],
             &12001u16.to_be_bytes()
         );
+    }
+
+    #[test]
+    fn wrap_reply_addr_pins_socks5_wire_format() {
+        // The driver-side SOCKS5 sink reuses this encoder; pin the bytes
+        // here so a format drift fails fast without a live UDP round trip.
+        let source: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let wrapped = wrap_reply_addr(source, b"reply");
+        let mut expected = vec![0u8, 0, 0, 0x01, 127, 0, 0, 1];
+        expected.extend_from_slice(&5353u16.to_be_bytes());
+        expected.extend_from_slice(b"reply");
+        assert_eq!(wrapped, expected);
     }
 
     #[test]
@@ -841,5 +669,374 @@ mod tests {
         encode_address(&mut out, "2001:db8::1".parse::<IpAddr>().unwrap());
         assert_eq!(out[0], 0x04);
         assert_eq!(out.len(), 17);
+    }
+
+    // End-to-end window tests: datagrams are injected straight into the
+    // session channel, so no real UDP send is involved and the sandbox
+    // loopback block does not apply. The reply path (real UDP send from
+    // the relay socket) is step 1's territory and stays CI/gateway-gated.
+    use crate::control::quic::test_utils;
+    use crate::control::tests::support::{
+        CapturedTcpTarget, UdpTestMode, udp_test_config, udp_test_handle, udp_test_node,
+    };
+    use tokio::net::{TcpListener, TcpStream};
+
+    const WINDOW_TEST_TARGET: &str = "203.0.113.2:443";
+    const WINDOW_TEST_PEER: &str = "127.0.0.1:40001";
+
+    fn socks5_datagram(target: &InboundTarget, port: u16, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8, 0, 0];
+        match target {
+            InboundTarget::Ip(ip) => {
+                let mut addr = Vec::new();
+                encode_address(&mut addr, *ip);
+                bytes.extend_from_slice(&addr);
+            }
+            InboundTarget::Domain(name) => {
+                bytes.push(0x03);
+                bytes.push(name.len() as u8);
+                bytes.extend_from_slice(name.as_bytes());
+            }
+        }
+        bytes.extend_from_slice(&port.to_be_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    struct AssociateHarness {
+        serve_task: tokio::task::JoinHandle<anyhow::Result<()>>,
+        control_client: TcpStream,
+        sender: mpsc::UnboundedSender<Datagram>,
+    }
+
+    async fn start_associate(
+        handle: &ControlPlaneHandle,
+        relay: &Arc<UdpRelay>,
+        peer: SocketAddr,
+    ) -> AssociateHarness {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let connect = tokio::spawn(async move { TcpStream::connect(local).await.unwrap() });
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+        let control_client = connect.await.unwrap();
+        let serve_handle = handle.clone();
+        let serve_relay = Arc::clone(relay);
+        let serve_task = tokio::spawn(async move {
+            serve_udp_associate(
+                &mut server_stream,
+                peer,
+                &serve_handle,
+                &serve_relay,
+                Instant::now(),
+            )
+            .await
+        });
+        // The session registers its channel before reading datagrams.
+        let sender = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(sender) = relay.sessions.lock().await.get(&peer.ip()).cloned() {
+                    return sender;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("session did not register");
+        AssociateHarness {
+            serve_task,
+            control_client,
+            sender,
+        }
+    }
+
+    async fn poll_until(timeout: Duration, mut cond: impl FnMut() -> bool) {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if cond() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("condition not met in time");
+    }
+
+    async fn end_associate(harness: AssociateHarness) {
+        drop(harness.control_client);
+        tokio::time::timeout(Duration::from_secs(2), harness.serve_task)
+            .await
+            .expect("serve did not return")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// An IP-target datagram carrying a QUIC Initial reaches the shared
+    /// pipeline, which sniffs the SNI and dials with the domain: the header
+    /// supplies the IP, the SNI supplies the routing domain, exactly as
+    /// tproxy does. `domain++` keeps the sniffed domain without a live-DNS
+    /// reality check, so the test does not depend on real DNS.
+    #[tokio::test]
+    async fn socks5_window_routes_ip_target_by_quic_sni() {
+        let captured: CapturedTcpTarget = Arc::new(std::sync::Mutex::new(None));
+        let mut config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        config.global.dial_mode = "domain++".into();
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::UdpCaptureTarget(Arc::clone(&captured)),
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target: SocketAddr = WINDOW_TEST_TARGET.parse().unwrap();
+        let harness = start_associate(&handle, &relay, peer).await;
+        let datagram = socks5_datagram(
+            &InboundTarget::Ip(target.ip()),
+            target.port(),
+            &test_utils::rfc9001_client_initial(),
+        );
+        harness.sender.send((peer, datagram)).unwrap();
+        poll_until(Duration::from_secs(2), || {
+            captured.lock().unwrap().is_some()
+        })
+        .await;
+        let (dial_target, dial_domain) = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(dial_target, target, "header target is the dial target");
+        assert_eq!(
+            dial_domain.as_deref(),
+            Some("example.com"),
+            "QUIC SNI from the shared pipeline must reach the dial"
+        );
+        end_associate(harness).await;
+        handle.udp_pool.remove(peer, target);
+    }
+
+    /// A second datagram for the same tuple joins the existing pool flow:
+    /// one dial, two sends.
+    #[tokio::test]
+    async fn socks5_window_second_packet_joins_existing_flow() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target: SocketAddr = WINDOW_TEST_TARGET.parse().unwrap();
+        let harness = start_associate(&handle, &relay, peer).await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"first"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"second"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 2
+        })
+        .await;
+        assert_eq!(
+            dials.load(Ordering::Relaxed),
+            1,
+            "second packet must reuse the flow, not redial"
+        );
+        end_associate(harness).await;
+        handle.udp_pool.remove(peer, target);
+    }
+
+    /// A window flow is a model flow: its tuple never traversed the
+    /// datapath, so no kernel conn state exists for it. The shared
+    /// pipeline must admit it without kernel state and retire it
+    /// userspace-only when the association closes.
+    #[tokio::test]
+    async fn socks5_window_model_flow_admits_without_kernel_state() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target: SocketAddr = WINDOW_TEST_TARGET.parse().unwrap();
+        let harness = start_associate(&handle, &relay, peer).await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"first"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"second"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 2
+        })
+        .await;
+        assert_eq!(
+            dials.load(Ordering::Relaxed),
+            1,
+            "second packet must reuse the flow, not redial"
+        );
+        end_associate(harness).await;
+        poll_until(Duration::from_secs(2), || {
+            !handle.udp_pool.contains(peer, target)
+        })
+        .await;
+        handle.udp_pool.remove(peer, target);
+    }
+
+    /// The association registers no session row: every tracker row for the
+    /// peer is a per-flow row from the shared pipeline. A session row would
+    /// show up in the panel as a connection with no rule and no bytes.
+    #[tokio::test]
+    async fn socks5_association_registers_no_session_row() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target: SocketAddr = WINDOW_TEST_TARGET.parse().unwrap();
+        let harness = start_associate(&handle, &relay, peer).await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"first"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        // The pipeline records the outbound per flow, so a row with no
+        // proxy is a session row, and there must not be one.
+        let tracker = Arc::clone(&handle.connection_tracker);
+        poll_until(Duration::from_secs(2), || {
+            tracker
+                .snapshot()
+                .iter()
+                .any(|row| row.source == peer.to_string())
+        })
+        .await;
+        for row in tracker.snapshot() {
+            if row.source != peer.to_string() {
+                continue;
+            }
+            assert!(
+                !row.proxy.is_empty(),
+                "association must not register a session row (empty proxy)"
+            );
+        }
+        end_associate(harness).await;
+        // The pool flow retires on close, and no session row lingers.
+        poll_until(Duration::from_secs(2), || {
+            !handle.udp_pool.contains(peer, target)
+        })
+        .await;
+        assert!(
+            !tracker
+                .snapshot()
+                .iter()
+                .any(|row| row.source == peer.to_string() && row.proxy.is_empty()),
+            "no session row may linger after close"
+        );
+        handle.udp_pool.remove(peer, target);
+    }
+
+    /// Closing the control channel retires the pool flow: a fresh
+    /// association to the same tuple redials instead of joining a stale flow.
+    #[tokio::test]
+    async fn socks5_window_control_close_retires_pool_flow() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+        let handle = udp_test_handle(
+            config,
+            UdpTestMode::CountDialAndSendNoReply {
+                dials: Arc::clone(&dials),
+                sends: Arc::clone(&sends),
+            },
+            8,
+        );
+        let relay = UdpRelay::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+        let peer: SocketAddr = WINDOW_TEST_PEER.parse().unwrap();
+        let target: SocketAddr = WINDOW_TEST_TARGET.parse().unwrap();
+        let harness = start_associate(&handle, &relay, peer).await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"first"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        assert!(handle.udp_pool.contains(peer, target));
+        end_associate(harness).await;
+        poll_until(Duration::from_secs(2), || {
+            !handle.udp_pool.contains(peer, target)
+        })
+        .await;
+        let harness = start_associate(&handle, &relay, peer).await;
+        harness
+            .sender
+            .send((
+                peer,
+                socks5_datagram(&InboundTarget::Ip(target.ip()), target.port(), b"again"),
+            ))
+            .unwrap();
+        poll_until(Duration::from_secs(2), || {
+            sends.load(Ordering::Relaxed) == 2
+        })
+        .await;
+        assert_eq!(
+            dials.load(Ordering::Relaxed),
+            2,
+            "retired flow must not be reused by a new association"
+        );
+        end_associate(harness).await;
+        handle.udp_pool.remove(peer, target);
     }
 }
