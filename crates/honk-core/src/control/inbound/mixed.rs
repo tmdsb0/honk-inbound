@@ -21,21 +21,11 @@ use crate::connection_tracker::{
 use honk_config::ListenerConfig;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
-
-/// A userspace listener relay has no kernel flow, no eBPF janitor and no TTL.
-/// When a peer disappears without FIN/RST (cellular handover, radio drop),
-/// `relay_proxy` would otherwise wait forever and its observation row would
-/// stay `active` indefinitely. This watchdog is this path's lifecycle
-/// endpoint, symmetric to the kernel path's janitor sweep. It is deliberately
-/// longer than the listener's TCP keepalive detection window: keepalive is
-/// authoritative, this is only the last-resort backstop.
-const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-const RELAY_IDLE_CHECK: Duration = Duration::from_secs(10);
 
 /// Owns exactly one observation row for the lifetime of one listener
 /// connection. Retirement is RAII: the row is acked and removed when this
@@ -125,31 +115,6 @@ impl Tracked {
         }
     }
 
-    /// Resolves once the relay has carried no bytes at all for
-    /// `RELAY_IDLE_TIMEOUT`. Any traffic (including keep-alives) resets it,
-    /// so live long-lived connections are never cut.
-    async fn idle(&self) {
-        let mut last = self.total();
-        let mut quiet = Duration::ZERO;
-        loop {
-            tokio::time::sleep(RELAY_IDLE_CHECK).await;
-            let now = self.total();
-            if now != last {
-                last = now;
-                quiet = Duration::ZERO;
-            } else {
-                quiet += RELAY_IDLE_CHECK;
-                if quiet >= RELAY_IDLE_TIMEOUT {
-                    return;
-                }
-            }
-        }
-    }
-
-    fn total(&self) -> u64 {
-        self.upload.load(Ordering::Relaxed) + self.download.load(Ordering::Relaxed)
-    }
-
     fn retire(&mut self) {
         // Acknowledge before removing the row: an in-flight close request is
         // waiting on this signal and must observe `Closed`, not `Failed`.
@@ -185,8 +150,9 @@ impl Drop for Tracked {
 /// FIN/RST (cellular handover, radio drop) must therefore be detected by the
 /// kernel, not by a userspace timer. Keepalive covers the idle case;
 /// `TCP_USER_TIMEOUT` bounds how long unacknowledged upstream data may pin a
-/// relay that keeps making progress — such a relay never trips the idle
-/// watchdog because its byte counters keep changing.
+/// relay. There is no userspace idle watchdog here: a live long-lived
+/// connection that carries no application bytes (push, keep-alive) must not
+/// be cut, and a dead peer is reported by the kernel instead.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn arm_client_liveness(stream: &TcpStream) {
     let sock = socket2::SockRef::from(stream);
@@ -337,7 +303,6 @@ async fn serve_socks(
     let result = tokio::select! {
         biased;
         _ = tracked.cancelled() => None,
-        _ = tracked.idle() => None,
         result = relay => Some(result),
     };
     tracked.retire();
@@ -426,7 +391,6 @@ async fn serve_http(
             let result = tokio::select! {
                 biased;
                 _ = tracked.cancelled() => None,
-                _ = tracked.idle() => None,
                 result = relay => Some(result),
             };
             tracked.retire();
@@ -447,7 +411,6 @@ async fn serve_http(
         let result = tokio::select! {
             biased;
             _ = tracked.cancelled() => None,
-            _ = tracked.idle() => None,
             result = forward => Some(result),
         };
         tracked.retire();
@@ -456,12 +419,169 @@ async fn serve_http(
                 tracing::debug!(%error, "HTTP request forwarding ended");
                 return Ok(());
             }
-            // The API closed this connection, or the idle watchdog decided
-            // the peer vanished. Either way stop serving this client socket.
+            // The API closed this connection, so stop serving this client socket.
             None => return Ok(()),
             Some(Ok(())) => {}
         }
         // Upstream closed (we forced `Connection: close`). Loop for the next
         // keep-alive request with a fresh dial and a fresh rule decision.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::tests::support::{udp_test_config, udp_test_forwarder};
+    use crate::control::{ControlPlane, ControlPlaneHandle};
+    use crate::dns::DnsResolver;
+    use crate::ebpf::mock::MockEbpfBackend;
+    use crate::proxy::{ProtocolEntry, ProxyRegistry};
+    use crate::routing::Router;
+    use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
+    use honk_config::types::NodeProtocol;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    /// A handle whose routing sends loopback targets to the real Direct
+    /// handler, following `control::tests::udp_direct_handle`.
+    fn tcp_direct_handle() -> ControlPlaneHandle {
+        let mut config = udp_test_config("direct", vec![], vec![]);
+        config.global.nfqueue_enable = false;
+        config.global.dial_mode = "ip".into();
+        config.ensure_builtin_nodes();
+        config.routing.rules.push(RoutingRule {
+            name: "direct-loopback".into(),
+            condition: RoutingCondition {
+                ip: vec!["127.0.0.1/32".into()],
+                ..Default::default()
+            },
+            outbound: RoutingOutbound::Simple("direct".into()),
+            priority: 0,
+            must: false,
+            mark: 0,
+        });
+        let router = Router::new(&config.routing.rules, &config.routing.default_outbound).unwrap();
+        let mut registry = ProxyRegistry::new();
+        let direct = Arc::new(crate::proxy::direct::DirectHandler::new());
+        registry.register(
+            ProtocolEntry::new(NodeProtocol::Direct, direct.clone())
+                .with_packet(direct.clone())
+                .with_probeable(direct),
+        );
+        let handle = ControlPlane::new(
+            config,
+            Box::new(MockEbpfBackend::new()),
+            router,
+            Arc::new(registry),
+            DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
+            udp_test_forwarder(),
+        )
+        .unwrap()
+        .spawn_handle();
+        handle.connection_tracker.enable();
+        handle
+    }
+
+    async fn echo_server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    async fn socks_connect(mixed_addr: SocketAddr, target: SocketAddr) -> TcpStream {
+        let mut client = TcpStream::connect(mixed_addr).await.unwrap();
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut method = [0u8; 2];
+        client.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [0x05, 0x00]);
+        let IpAddr::V4(ip) = target.ip() else {
+            unreachable!("test target is loopback IPv4")
+        };
+        let octets = ip.octets();
+        client
+            .write_all(&[
+                0x05,
+                0x01,
+                0x00,
+                0x01,
+                octets[0],
+                octets[1],
+                octets[2],
+                octets[3],
+                (target.port() >> 8) as u8,
+                target.port() as u8,
+            ])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0x00, "SOCKS CONNECT failed: {reply:?}");
+        client
+    }
+
+    /// An idle SOCKS TCP relay must survive past the old 120-second userspace
+    /// watchdog: the connection is live (kernel keepalive owns dead-peer
+    /// detection), so two minutes without application bytes must not end it.
+    #[tokio::test]
+    async fn idle_socks_relay_survives_past_old_watchdog() {
+        let handle = tcp_direct_handle();
+        let echo_addr = echo_server().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mixed_addr = listener.local_addr().unwrap();
+        let config = ListenerConfig::default();
+        let relay_task = tokio::spawn(async move {
+            let (stream, client_addr) = listener.accept().await.unwrap();
+            serve_mixed_connection(stream, client_addr, &config, &handle, None).await
+        });
+
+        let mut client = socks_connect(mixed_addr, echo_addr).await;
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        // No application bytes from here on. The removed watchdog ended the
+        // relay after 120s of silence. Advance past it on paused time in
+        // 10s steps: a single large advance does not drive the watchdog's
+        // re-sleeping 10s loop tick by tick, and a step only fires a tick
+        // once the clock moves past its deadline, so step well past 120s.
+        tokio::time::pause();
+        for _ in 0..40 {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::task::yield_now().await;
+        }
+        tokio::time::resume();
+
+        assert!(
+            !relay_task.is_finished(),
+            "idle SOCKS relay ended after 400s without application bytes"
+        );
+        client.write_all(b"pong").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut buf))
+            .await
+            .expect("echo reply timed out after the idle window")
+            .unwrap();
+        assert_eq!(&buf, b"pong");
+        drop(client);
     }
 }

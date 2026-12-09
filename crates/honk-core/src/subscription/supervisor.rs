@@ -357,7 +357,12 @@ impl SupervisorState {
 
     fn reconcile(&mut self, subscriptions: Vec<AuthorizedSubscription>) {
         let mut previous = std::mem::take(&mut self.providers);
-        let ids: Vec<_> = subscriptions.iter().map(|a| a.subscription.id).collect();
+        // A config/policy reload must not re-download subscriptions whose worker
+        // spec is unchanged. Otherwise the fetched node identities can churn
+        // (e.g. a subscription randomizes the masque SNI on every fetch) and the
+        // per-UUID latency history is discarded. Only newly added or genuinely
+        // changed providers get an immediate fetch; the rest keep their deadline.
+        let mut refresh_ids = Vec::new();
         self.providers = subscriptions
             .into_iter()
             .map(|authorized| {
@@ -367,7 +372,10 @@ impl SupervisorState {
                         provider.authorized = authorized;
                         provider
                     }
-                    _ => Provider::new(authorized),
+                    _ => {
+                        refresh_ids.push(id);
+                        Provider::new(authorized)
+                    }
                 };
                 (id, provider)
             })
@@ -411,7 +419,7 @@ impl SupervisorState {
         }
         // Existing work keeps its captured revision until the control owner fences its result.
         // Do not abort a task that may already have committed a runtime publication.
-        for id in ids {
+        for id in refresh_ids {
             self.schedule(id);
         }
     }

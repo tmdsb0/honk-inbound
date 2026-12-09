@@ -995,6 +995,12 @@ impl AliveDialerSet {
                     _ = latency_ticker.tick() => {
                         this.run_full_latency_sweep_concurrent(timeout, concurrency, cycle_deadline).await;
                     }
+                    _ = this.latency_sweep_trigger.notified() => {
+                        // Out-of-band request (e.g. a subscription publication
+                        // swapped in fresh node identities). Handled on the
+                        // same loop as the ticker so sweeps never overlap.
+                        this.run_full_latency_sweep_concurrent(timeout, concurrency, cycle_deadline).await;
+                    }
                 }
             }
         })

@@ -122,15 +122,27 @@ impl ControlPlane {
         }
         drop(config_guard);
         crate::dns::ecs::resolve_client_subnet(&mut new_config.dns).await;
-        self.apply_resolved_runtime_config_locked(
-            new_config,
-            drain,
-            diagnostic_update,
-            None,
-            #[cfg(feature = "native-api")]
-            None,
-        )
-        .await
+        let outcome = self
+            .apply_resolved_runtime_config_locked(
+                new_config,
+                drain,
+                diagnostic_update,
+                None,
+                #[cfg(feature = "native-api")]
+                None,
+            )
+            .await;
+        if outcome.as_ref().is_ok_and(|outcome| outcome.accepted()) {
+            // A publication swaps in fresh node identities (masque SNI is
+            // part of the derived UUID). Kick an out-of-band latency sweep so
+            // the new nodes get a sample now instead of waiting out the next
+            // 300s latency tick. Serialized on the health loop, and reached
+            // only when the node set actually changed — policy/SIGHUP reloads
+            // and identity-free refreshes (the Noop short-circuit above) do
+            // not come through here.
+            self.alive_set.trigger_latency_sweep();
+        }
+        outcome
     }
 
     pub(in crate::control) async fn merge_authorized_subscription_nodes_with_drain(

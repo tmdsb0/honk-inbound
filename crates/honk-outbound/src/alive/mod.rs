@@ -397,6 +397,11 @@ pub struct AliveDialerSet {
     health_control: Mutex<runner::HealthControl>,
     health_mode: tokio::sync::watch::Sender<runner::HealthMode>,
     health_changed: tokio::sync::Notify,
+    /// Requests an out-of-band full latency sweep (e.g. right after a
+    /// subscription publication swaps in new node identities). Consumed by the
+    /// health loop alongside the periodic latency ticker, so sweeps stay
+    /// serialized and cannot pile up.
+    latency_sweep_trigger: tokio::sync::Notify,
     external_probes: Mutex<tokio::task::JoinSet<()>>,
     #[cfg(feature = "owned-tasks")]
     health_resolver_tasks: Mutex<Option<Arc<crate::runtime::TaskOwner>>>,
@@ -533,6 +538,7 @@ impl AliveDialerSet {
             health_control: Mutex::new(runner::HealthControl::default()),
             health_mode,
             health_changed: tokio::sync::Notify::new(),
+            latency_sweep_trigger: tokio::sync::Notify::new(),
             external_probes: Mutex::new(tokio::task::JoinSet::new()),
             #[cfg(feature = "owned-tasks")]
             health_resolver_tasks: Mutex::new(None),
@@ -773,6 +779,16 @@ impl AliveDialerSet {
 
     pub fn take_trigger_rx(&self) -> Option<tokio::sync::mpsc::Receiver<Uuid>> {
         self.trigger_rx.lock().take()
+    }
+
+    /// Request a full latency sweep outside the periodic cadence. Used after
+    /// a subscription publication replaces node identities, so the new nodes
+    /// gain a latency sample immediately instead of waiting for the next
+    /// `latency_interval` tick. The health loop consumes this alongside its
+    /// ticker; `Notify` permits are coalesced, so a burst of publications
+    /// cannot stack up redundant sweeps.
+    pub fn trigger_latency_sweep(&self) {
+        self.latency_sweep_trigger.notify_one();
     }
 
     fn with_state<F, R>(&self, node_id: Uuid, idx: usize, f: F) -> R

@@ -3814,6 +3814,64 @@ async fn startup_latency_sweep_probes_suspended_node_before_first_interval() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn triggered_latency_sweep_probes_node_before_next_interval() {
+    // A subscription publication swaps in fresh node identities. The
+    // out-of-band trigger must sweep them immediately, well before the next
+    // (one hour) latency tick, without waiting out the periodic cadence.
+    let set = Arc::new(AliveDialerSet::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    set.set_http_probe(
+        Arc::new(RecordingHttpProber {
+            calls: Arc::clone(&calls),
+        }),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    // One-hour intervals: after the startup tick is consumed, nothing would
+    // probe the newly published node for 3600s without an explicit trigger.
+    let owner = set.spawn_health_check_loop_concurrent(
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        Duration::from_secs(1),
+        1,
+        HEALTH_CYCLE_DEADLINE,
+    );
+    // Let the startup latency tick fire and settle on an empty node set.
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    calls.lock().clear();
+
+    let published = id(305);
+    set.register_node(published, "published".into(), "127.0.0.1:1".into());
+    set.trigger_latency_sweep();
+
+    let mut recorded = false;
+    for _ in 0..50 {
+        if set
+            .get_moving_average(published, ProbeDomain::Tcp, IpVersion::V4)
+            .is_some()
+        {
+            recorded = true;
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    set.shutdown_health_checks().await.unwrap();
+    owner.await.unwrap();
+    assert!(
+        recorded,
+        "triggered sweep must record latency for the newly published node \
+         well before one latency_check_interval"
+    );
+    assert!(calls.lock().iter().any(|(id, _)| *id == published));
+}
+
 #[tokio::test]
 async fn full_health_cycle_skips_suspended_nodes() {
     let set = Arc::new(AliveDialerSet::new());

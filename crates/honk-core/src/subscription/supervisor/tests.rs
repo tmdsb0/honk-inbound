@@ -21,6 +21,35 @@ fn state() -> SupervisorState {
 }
 
 #[test]
+fn reload_with_unchanged_subscription_does_not_refetch() {
+    let id = uuid::Uuid::new_v4();
+    let original = authorized(id, 1, "http://provider".into());
+    let mut state = state();
+
+    // A brand new provider must be queued for its first fetch.
+    state.reconcile(vec![original.clone()]);
+    assert_eq!(state.pending.len(), 1, "new provider must be fetched");
+    state.pending.clear();
+    state.finish(id, Err("test_complete"));
+
+    // A config/policy reload with the same worker spec must not re-download it.
+    state.reconcile(vec![original.clone()]);
+    assert!(
+        state.pending.is_empty(),
+        "unchanged subscription must not be refetched on config reload"
+    );
+
+    // A genuine subscription change still fetches immediately.
+    let changed = authorized(id, 2, "http://provider/changed".into());
+    state.reconcile(vec![changed]);
+    assert_eq!(
+        state.pending.len(),
+        1,
+        "changed subscription must be fetched"
+    );
+}
+
+#[test]
 fn an_interval_past_the_clock_range_is_never_due() {
     let mut subscription = authorized(uuid::Uuid::new_v4(), 1, "http://provider".into());
     subscription.subscription.update_interval = u64::MAX;
