@@ -17,11 +17,12 @@
 //! routing, dialing or sniffing lives here.
 //!
 //! Unification trade-off, stated so it is not mistaken for an oversight:
-//! a domain in the SOCKS5 header only resolves the target IP; it is never
-//! passed to routing, and the pipeline has no listener slot, so
-//! `inbound(name)` rules do not apply either. Routing sees the target IP
-//! plus the QUIC SNI, exactly like a tproxy datagram. Non-QUIC UDP to a
-//! domain target therefore routes by IP, not by domain.
+//! the pipeline has no listener slot, so `inbound(name)` rules do not apply,
+//! exactly like a tproxy datagram. A domain in the SOCKS5 header resolves the
+//! target IP and is also handed to the shared pipeline as a routing hint;
+//! it is used only when QUIC SNI sniffing yields no domain (i.e. non-QUIC
+//! UDP), so such traffic can match `domain(...)` rules instead of falling
+//! back to IP-only routing. A sniffed QUIC SNI always takes precedence.
 //!
 //! **The connection is the UDP ASSOCIATE session, not a destination.** One
 //! association can carry datagrams for hundreds of targets (DNS, QUIC, STUN,
@@ -288,8 +289,8 @@ struct WindowFlow {
 }
 
 /// Resolve a SOCKS5 header target to a dialable address. A domain is
-/// resolved for the sending peer and only supplies the target IP; routing
-/// by domain happens in the shared pipeline, from the QUIC SNI.
+/// resolved for the sending peer and returned alongside the IP so the shared
+/// pipeline can use it as a routing hint for non-QUIC datagrams.
 async fn resolve_target(
     target: &InboundTarget,
     port: u16,
@@ -341,7 +342,7 @@ pub(super) async fn serve_udp_associate(
     // (client, destination) tuple. The pool owns the endpoint and retires
     // idle flows itself; the window only remembers enough to retire its own
     // flows when the association ends.
-    let mut flows: HashMap<(SocketAddr, SocketAddr), WindowFlow> = HashMap::new();
+    let mut flows: HashMap<(SocketAddr, SocketAddr, Option<String>), WindowFlow> = HashMap::new();
     let mut control_byte = [0u8; 1];
     let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -382,9 +383,9 @@ pub(super) async fn serve_udp_associate(
                         continue;
                     }
                 };
-                // The header domain only resolves the target IP; it never
-                // reaches routing, so it is discarded here.
-                let (target, _) =
+                // The header domain resolves the target IP and is kept as a
+                // routing hint for the shared pipeline (non-QUIC datagrams).
+                let (target, header_domain) =
                     match resolve_target(&prepared.target, prepared.port, peer, handle).await {
                         Ok(value) => value,
                         Err(error) => {
@@ -392,7 +393,7 @@ pub(super) async fn serve_udp_associate(
                             continue;
                         }
                     };
-                let key = (peer, target);
+                let key = (peer, target, header_domain.clone());
                 if !flows.contains_key(&key) && flows.len() >= MAX_FLOWS_PER_SESSION {
                     tracing::debug!(%peer, "入站 UDP 会话 flow 数达上限，丢弃数据报");
                     continue;
@@ -416,6 +417,9 @@ pub(super) async fn serve_udp_associate(
                 ) {
                     EndpointReservation::Initializing(mut lease) => {
                         lease.set_socks5_relay(relay.socket());
+                        if let Some(domain) = header_domain {
+                            lease.set_socks5_domain(domain);
+                        }
                         flows.insert(
                             key,
                             WindowFlow {
@@ -453,7 +457,7 @@ pub(super) async fn serve_udp_associate(
         }
     }
 
-    for ((peer, target), flow) in flows.drain() {
+    for ((peer, target, _), flow) in flows.drain() {
         handle
             .udp_pool
             .close_exact(peer, target, flow.token, flow.generation);

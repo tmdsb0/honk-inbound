@@ -335,6 +335,10 @@ pub(in crate::control) struct UdpInitLease {
     /// `packet_route` this is not native-api-gated, because SOCKS5 works
     /// in default builds too.
     socks5_relay: Option<Arc<UdpSocket>>,
+    /// Domain from the SOCKS5 UDP request header. Used by the shared UDP
+    /// pipeline as a routing hint when QUIC SNI sniffing yields no domain;
+    /// a sniffed SNI always wins. Set after reserve, before serve.
+    socks5_domain: Option<String>,
     #[cfg(feature = "native-api")]
     packet_route: Option<crate::control::udp_ingress::PacketRoute>,
     #[cfg(feature = "native-api")]
@@ -350,6 +354,15 @@ impl UdpInitLease {
 
     pub(in crate::control) fn take_socks5_relay(&mut self) -> Option<Arc<UdpSocket>> {
         self.socks5_relay.take()
+    }
+
+    /// Set by the SOCKS5 adapter from the UDP request header domain.
+    pub(in crate::control) fn set_socks5_domain(&mut self, domain: String) {
+        self.socks5_domain = Some(domain);
+    }
+
+    pub(in crate::control) fn take_socks5_domain(&mut self) -> Option<String> {
+        self.socks5_domain.take()
     }
 
     #[cfg(feature = "native-api")]
@@ -906,6 +919,7 @@ impl UdpEndpointPool {
             _initializer_guard: initializer_guard,
             connection_guard: None,
             socks5_relay: None,
+            socks5_domain: None,
             #[cfg(feature = "native-api")]
             packet_route: None,
             #[cfg(feature = "native-api")]

@@ -282,6 +282,34 @@ impl ControlPlaneHandle {
         let (quic_domain, domain_verified, domain_verification) = self
             .apply_domain_reality_check(dial_mode, quic_domain, original_dst.ip(), client_addr)
             .await;
+        // SOCKS5 UDP carries the header domain down to this shared pipeline.
+        // A QUIC SNI (reality-checked above) is authoritative. When sniffing
+        // found no domain, the client-supplied SOCKS5 header domain is the
+        // routing identity: the client already chose the destination IP, so
+        // re-resolving the domain here would reject legitimate fake-ip or
+        // pre-resolved setups. Mark it verified so `dial_mode=domain` routes
+        // by it. Staged (tproxy) leases never set it.
+        let socks5_domain = lease.take_socks5_domain();
+        let socks5_used = quic_domain.is_none() && socks5_domain.is_some();
+        let (quic_domain, domain_verified, domain_verification) = if socks5_used {
+            let verification =
+                if domain_verification == "not_required" || domain_verification == "failed" {
+                    "socks5_header"
+                } else {
+                    domain_verification
+                };
+            (socks5_domain, true, verification)
+        } else {
+            (quic_domain, domain_verified, domain_verification)
+        };
+        // Only overwrite the input record left by udp_sniffed() when the
+        // SOCKS5 header actually supplied the routing domain: its source is
+        // a client mapping rather than a sniffed QUIC SNI. SNI-driven flows
+        // keep the QuicSni source recorded above.
+        #[cfg(feature = "native-api")]
+        if socks5_used {
+            observation.udp_socks_domain(quic_domain.as_deref(), handoff.as_ref());
+        }
 
         let route_started_at = std::time::Instant::now();
         observation.routing_started();

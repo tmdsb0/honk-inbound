@@ -491,16 +491,20 @@ impl UdpEndpointPool {
     }
 
     /// The driver owns liveness and removes its mapping on reply timeout or
-    /// I/O failure. Keep this janitor as a conservative backstop for entries
-    /// whose reply task has already released its reference.
+    /// I/O failure. Keep this janitor as a backstop for entries whose driver
+    /// never exits: expiry alone is the reclaim signal. The old
+    /// `ref_count() <= 0` gate made this branch unreachable in production —
+    /// the driver holds its reference for its whole life and the cleanup
+    /// guard retires the entry on drop, so a `Ready` entry never reaches
+    /// zero references. An expired entry is genuinely idle: `expires_at` is
+    /// refreshed only by a successful send or a reply, and `retire_if_same`
+    /// kills the endpoint so a still-running driver cannot start new sends.
     pub fn janitor_cycle(&self) -> usize {
         let stale: Vec<(EndpointKey, u32, u64)> = self
             .endpoints
             .iter()
             .filter_map(|entry| match entry.value() {
-                EndpointEntry::Ready(ready)
-                    if ready.endpoint.ref_count() <= 0 && ready.endpoint.is_expired() =>
-                {
+                EndpointEntry::Ready(ready) if ready.endpoint.is_expired() => {
                     Some((*entry.key(), ready.owner.token, ready.generation))
                 }
                 _ => None,

@@ -8,6 +8,12 @@ use reply::{is_local_reply_error, receive_loop};
 /// How long the endpoint driver waits for proxy data before giving up.
 pub(super) const REPLY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long an endpoint that has never received a reply waits before the
+/// driver gives up. One-shot probes (no reply ever arrives) would otherwise
+/// lie for the full REPLY_IDLE_TIMEOUT; a short bound retires them promptly
+/// while a flow that receives even one reply switches to REPLY_IDLE_TIMEOUT.
+pub(super) const NO_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
+
 pub(super) const TRANSPORT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Setup may consume the dynamic send deadline; queue retention still has one fixed bound.
 const QUEUED_PACKET_MAX_AGE: Duration = Duration::from_secs(5);
@@ -694,7 +700,11 @@ async fn send_source_followers(
     mut send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> io::Result<()> {
     let mut reply_epoch = endpoint.reply_epoch.load(Ordering::Acquire);
-    let reply_idle_timeout = tokio::time::sleep(REPLY_IDLE_TIMEOUT);
+    let reply_idle_timeout = tokio::time::sleep(if endpoint.has_reply() {
+        REPLY_IDLE_TIMEOUT
+    } else {
+        NO_REPLY_TIMEOUT
+    });
     tokio::pin!(reply_idle_timeout);
     loop {
         tokio::select! {

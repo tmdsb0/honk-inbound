@@ -2687,6 +2687,148 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
     ));
 }
 
+#[tokio::test(start_paused = true)]
+async fn udp_endpoint_no_reply_flow_retires_at_short_timeout() {
+    // A flow that never receives a reply is a one-shot probe: it must retire
+    // at NO_REPLY_TIMEOUT instead of lying for the full REPLY_IDLE_TIMEOUT.
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = Arc::new(StatsManager::new());
+    let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+    let client = make_addr("10.0.0.1", 12345);
+    let dst = make_addr("8.8.8.8", 53);
+    let relay = make_addr("192.168.1.1", 1080);
+    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
+    pool.set_remove_sink(removed_tx);
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, dst, b"first", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("idle fixture must initialize"),
+    };
+    let transport = Arc::new(ScriptedPacketTransport::new(relay, [DriverSendAction::Ok]));
+    let endpoint = driver_test_endpoint(transport, relay);
+    endpoint.set_tracker("idle-tracker".to_owned());
+    let queue_rx = lease.take_queue_receiver().unwrap();
+    let mut driver = pool.spawn_driver(
+        client,
+        dst,
+        lease.generation(),
+        lease.decision_token(),
+        Arc::clone(&endpoint),
+        queue_rx,
+        test_reply_socket().await,
+        Arc::clone(&alive),
+        Arc::clone(&stats),
+        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
+    );
+    driver.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(endpoint));
+    driver.start(lease.take_first().unwrap()).unwrap();
+    drop(lease);
+    driver.wait_first_ack().await.unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(NO_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
+        EndpointRemoval {
+            client,
+            dst,
+            owner: UdpFlowOwner::new(0, None).unwrap(),
+            generation: 1,
+            conn_id: Some("idle-tracker".to_owned()),
+            reason: RemovalReason::RawDnsEndpointRetired,
+        }
+    );
+    assert!(pool.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_endpoint_replied_flow_survives_short_timeout() {
+    // A flow that receives a reply switches to the full REPLY_IDLE_TIMEOUT:
+    // advancing past NO_REPLY_TIMEOUT must not retire it.
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = Arc::new(StatsManager::new());
+    let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+    // Loopback client so the scripted reply can be delivered back through
+    // the test reply socket; a non-local client would fail delivery and the
+    // reply would never be marked.
+    let client = make_addr("127.0.0.1", 12346);
+    let dst = make_addr("8.8.8.8", 53);
+    let relay = make_addr("192.168.1.1", 1080);
+    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
+    pool.set_remove_sink(removed_tx);
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, dst, b"first", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("idle fixture must initialize"),
+    };
+    let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
+        relay,
+        [DriverSendAction::Ok],
+        [
+            DriverReceiveAction::Packet {
+                data: b"reply".to_vec(),
+                source: dst,
+            },
+            DriverReceiveAction::Pending,
+        ],
+    ));
+    let endpoint = driver_test_endpoint(transport, relay);
+    // Whitelist the routed target as a reply peer so the scripted reply is
+    // accepted; it arrives from the target, so the bounded reply socket is
+    // used directly instead of the foreign-reply path.
+    endpoint.record_pending_reply_peer(dst);
+    endpoint.set_tracker("idle-tracker".to_owned());
+    let queue_rx = lease.take_queue_receiver().unwrap();
+    let mut driver = pool.spawn_driver(
+        client,
+        dst,
+        lease.generation(),
+        lease.decision_token(),
+        Arc::clone(&endpoint),
+        queue_rx,
+        test_reply_socket().await,
+        Arc::clone(&alive),
+        Arc::clone(&stats),
+        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
+    );
+    driver.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    driver.start(lease.take_first().unwrap()).unwrap();
+    drop(lease);
+    driver.wait_first_ack().await.unwrap();
+    // Give the receive loop a chance to deliver the scripted reply. Advancing
+    // the paused clock forces the runtime to poll the driver task.
+    tokio::time::advance(Duration::from_millis(100)).await;
+    for _ in 0..10 {
+        if endpoint.has_reply() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(endpoint.has_reply(), "scripted reply was not processed");
+    tokio::time::advance(NO_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(matches!(
+        removed_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    tokio::time::advance(REPLY_IDLE_TIMEOUT).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
+        EndpointRemoval {
+            client,
+            dst,
+            owner: UdpFlowOwner::new(0, None).unwrap(),
+            generation: 1,
+            conn_id: Some("idle-tracker".to_owned()),
+            reason: RemovalReason::RawDnsEndpointRetired,
+        }
+    );
+    assert!(pool.is_empty());
+}
+
 #[tokio::test]
 async fn udp_endpoint_pool_shutdown_joins_blocked_ready_driver() {
     let pool = Arc::new(UdpEndpointPool::new());
@@ -3789,6 +3931,49 @@ async fn udp_endpoint_node_and_janitor_cleanup_notify_tracker_once() {
             owner: UdpFlowOwner::new(0, None).unwrap(),
             generation: 2,
             conn_id: Some("janitor-tracker".to_owned()),
+            reason: RemovalReason::RawDnsEndpointRetired,
+        }
+    );
+    assert!(matches!(
+        removed_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn udp_endpoint_janitor_reclaims_expired_ready_endpoint_with_live_reference() {
+    let pool = Arc::new(UdpEndpointPool::new());
+    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
+    pool.set_remove_sink(removed_tx);
+    let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay = make_addr("192.168.1.1", 1080);
+    let dst = make_addr("8.8.8.8", 53);
+    let client = make_addr("10.0.0.1", 12345);
+    let endpoint = commit_ready(
+        &pool,
+        client,
+        dst,
+        transport(proxy, relay),
+        relay,
+        JANITOR_NODE_ID,
+    );
+    endpoint.set_tracker("janitor-live-ref-tracker".to_owned());
+    // Deliberately do not release: the driver holds its reference while it
+    // lives, so ref_count stays 1. Expiry alone must reclaim the entry.
+    assert_eq!(endpoint.ref_count(), 1);
+    endpoint
+        .expires_at
+        .store(monotonic_nanos() - 1, Ordering::Relaxed);
+
+    assert_eq!(pool.janitor_cycle(), 1);
+    assert_eq!(
+        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
+        EndpointRemoval {
+            client,
+            dst,
+            owner: UdpFlowOwner::new(0, None).unwrap(),
+            generation: 1,
+            conn_id: Some("janitor-live-ref-tracker".to_owned()),
             reason: RemovalReason::RawDnsEndpointRetired,
         }
     );

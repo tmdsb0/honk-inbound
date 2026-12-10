@@ -364,6 +364,13 @@ impl ConnectionObservation {
         self.sniffed(domain, domain.map(|_| DomainSource::QuicSni), handoff);
     }
 
+    /// Record a domain supplied by the SOCKS5 UDP request header. It is a
+    /// client-provided name-to-IP mapping, not a sniffed SNI, so it uses the
+    /// `dns_mapping` source (reported as a non-sniffer source).
+    pub(super) fn udp_socks_domain(&self, domain: Option<&str>, handoff: Option<&HandoffResult>) {
+        self.sniffed(domain, domain.map(|_| DomainSource::DnsMapping), handoff);
+    }
+
     fn sniffed(
         &self,
         domain: Option<&str>,

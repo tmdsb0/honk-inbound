@@ -843,7 +843,8 @@ use driver::{
 };
 #[cfg(test)]
 use driver::{
-    REPLY_IDLE_TIMEOUT, ReplyIdleTimeout, UdpDriverContext, UdpDriverStart, run_endpoint_driver,
+    NO_REPLY_TIMEOUT, REPLY_IDLE_TIMEOUT, ReplyIdleTimeout, UdpDriverContext, UdpDriverStart,
+    run_endpoint_driver,
 };
 
 #[cfg(test)]
