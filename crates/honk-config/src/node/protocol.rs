@@ -77,6 +77,11 @@ impl TlsOptions {
         self.enabled || matches!(self.effective_reality_public_key(), Ok(Some(_)))
     }
 
+    /// ECH is enabled with no static config: discover via DNS HTTPS RR.
+    pub fn uses_ech_discovery(&self) -> bool {
+        self.ech_enabled && self.ech_config.is_none() && self.ech_config_path.is_none()
+    }
+
     pub(super) fn check_xhttp_alpn(&self) -> Result<(), &'static str> {
         // XHTTP needs h2 on the offer; other protocols may ride along.
         // Duplicates are not canonical: admission rejects them, and
@@ -214,6 +219,7 @@ impl StreamTransportOptions {
 pub struct QuicOptions {
     pub tls: TlsOptions,
     pub mtu: Option<u16>,
+    pub disable_mtu_discovery: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -257,7 +263,6 @@ pub struct Hysteria2Config {
     pub hop_interval: Option<u64>,
     pub init_stream_recv_window: Option<u64>,
     pub init_conn_recv_window: Option<u64>,
-    pub disable_mtu_discovery: Option<bool>,
     pub quic: QuicOptions,
 }
 
@@ -421,6 +426,24 @@ impl OutboundConfig {
             Self::AnyTls(config) => Some(&mut config.tls),
             Self::Masque(config) => Some(&mut config.tls),
             Self::Shadowsocks(_) | Self::Socks5(_) | Self::Direct | Self::Block => None,
+        }
+    }
+
+    pub fn quic(&self) -> Option<&QuicOptions> {
+        match self {
+            Self::Hysteria2(config) => Some(&config.quic),
+            Self::Tuic(config) => Some(&config.quic),
+            Self::Juicity(config) => Some(&config.quic),
+            _ => None,
+        }
+    }
+
+    pub fn quic_mut(&mut self) -> Option<&mut QuicOptions> {
+        match self {
+            Self::Hysteria2(config) => Some(&mut config.quic),
+            Self::Tuic(config) => Some(&mut config.quic),
+            Self::Juicity(config) => Some(&mut config.quic),
+            _ => None,
         }
     }
 

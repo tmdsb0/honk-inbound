@@ -1,7 +1,9 @@
 use std::borrow::Cow;
+use std::net::Ipv6Addr;
 
 use serde::{Deserialize, Serialize};
 
+mod ech;
 mod headers;
 mod protocol;
 mod validation;
@@ -9,6 +11,9 @@ mod vless;
 mod wire;
 mod xhttp;
 
+pub use ech::{
+    MAX_ECH_CONFIG_BASE64_LEN, decode_and_validate_ech_config_list, validate_ech_config_list,
+};
 pub use protocol::*;
 pub use validation::validate_node_collection;
 pub use vless::*;
@@ -322,12 +327,58 @@ impl Node {
         self.outbound.tls_mut()
     }
 
+    pub fn quic(&self) -> Option<&QuicOptions> {
+        self.outbound.quic()
+    }
+
+    pub fn quic_mut(&mut self) -> Option<&mut QuicOptions> {
+        self.outbound.quic_mut()
+    }
+
     pub fn transport(&self) -> Option<&StreamTransportOptions> {
         self.outbound.transport()
     }
 
     pub fn transport_mut(&mut self) -> Option<&mut StreamTransportOptions> {
         self.outbound.transport_mut()
+    }
+
+    /// Whether this node runs an ordinary (non-REALITY) TLS or QUIC TLS handshake.
+    /// QUIC and AnyTLS always dial TLS even when `tls.enabled` is left `false`;
+    /// REALITY runs its own handshake and ignores ordinary TLS pins and ECH.
+    pub fn uses_tls(&self) -> bool {
+        matches!(
+            self.outbound,
+            OutboundConfig::Hysteria2(_) | OutboundConfig::Tuic(_) | OutboundConfig::Juicity(_)
+        ) || self.anytls().is_some()
+            || self.tls().is_some_and(|tls| {
+                tls.enabled && matches!(tls.effective_reality_public_key(), Ok(None))
+            })
+    }
+
+    /// Explicit SNI precedes the WebSocket Host authority and the configured endpoint.
+    pub fn tls_server_name(&self) -> Cow<'_, str> {
+        if let Some(sni) = self.tls().and_then(|tls| tls.sni.as_deref()) {
+            return Cow::Borrowed(sni);
+        }
+        if let Some(host) = self
+            .transport()
+            .filter(|transport| transport.transport == "ws")
+            .and_then(|transport| transport.ws_host.as_deref())
+        {
+            if host.parse::<Ipv6Addr>().is_ok() {
+                return Cow::Borrowed(host);
+            }
+            if let Ok(authority) = host.parse::<http::uri::Authority>() {
+                return Cow::Owned(authority.host().trim_matches(['[', ']']).to_owned());
+            }
+        }
+        let host = self.host();
+        let ipv6 = host
+            .strip_prefix('[')
+            .and_then(|name| name.strip_suffix(']'))
+            .filter(|name| name.parse::<Ipv6Addr>().is_ok());
+        Cow::Borrowed(ipv6.unwrap_or(host))
     }
 
     pub fn network(&self) -> Option<&str> {

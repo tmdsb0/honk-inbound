@@ -3221,7 +3221,7 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
             callback_pool.remove_by_node(node_id);
         })));
         // DataUdp retires on the 50th traffic failure; the driver supplies the last one.
-        for _ in 0..49 {
+        for _ in 0..2 {
             alive.report_unavailable_traffic(
                 TEST_NODE_ID,
                 honk_outbound::alive::ProbeDomain::DataUdp,

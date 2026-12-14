@@ -516,6 +516,7 @@ impl ControlPlaneHandle {
                         || crate::connection_tracker::ConnectionEntry {
                             id: uuid::Uuid::new_v4().to_string(),
                             source: client_addr.to_string(),
+                            src_mac: handoff.as_ref().and_then(|ho| ho.mac_bytes()),
                             destination: original_dst.to_string(),
                             proxy: outbound_name.clone(),
                             #[cfg(feature = "native-api")]

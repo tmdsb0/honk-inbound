@@ -207,6 +207,10 @@ fn hosts_addresses(contents: &str, host: &str) -> Vec<IpAddr> {
 
 /// Budget for one address family's exchange, connect included.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Stepped UDP retransmit offsets from the initial send (3 sends total).
+/// The 400 ms initial wait clears typical WAN RTTs before resending.
+const UDP_RETRANSMIT_OFFSETS: [Duration; 2] =
+    [Duration::from_millis(400), Duration::from_millis(1200)];
 
 impl BootstrapResolver {
     async fn query_with_deadline(
@@ -321,13 +325,31 @@ impl BootstrapResolver {
         };
         let socket = crate::util::udp_marked_bind(bind).await?;
         socket.connect(self.server).await?;
+        let started = tokio::time::Instant::now();
         socket.send(query).await?;
         let mut buf = [0u8; 1500];
-        // Stray and off-path spoofed datagrams are skipped; the caller's deadline bounds the wait.
+        let mut retry_idx = 0usize;
+        // Fixed absolute deadline outside the recv loop so stray and off-path
+        // spoofed datagrams skipped by recv never reset or starve retransmits;
+        // the caller's deadline bounds the overall wait.
+        let retransmit = tokio::time::sleep_until(started + UDP_RETRANSMIT_OFFSETS[0]);
+        tokio::pin!(retransmit);
         loop {
-            let n = socket.recv(&mut buf).await?;
-            if answers_query(query, &buf[..n]) {
-                return Ok(buf[..n].to_vec());
+            tokio::select! {
+                biased;
+                () = &mut retransmit, if retry_idx < UDP_RETRANSMIT_OFFSETS.len() => {
+                    socket.send(query).await?;
+                    retry_idx += 1;
+                    if let Some(&offset) = UDP_RETRANSMIT_OFFSETS.get(retry_idx) {
+                        retransmit.as_mut().reset(started + offset);
+                    }
+                }
+                res = socket.recv(&mut buf) => {
+                    let n = res?;
+                    if answers_query(query, &buf[..n]) {
+                        return Ok(buf[..n].to_vec());
+                    }
+                }
             }
         }
     }

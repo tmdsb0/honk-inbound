@@ -27,7 +27,7 @@
 | GET | `/api/v1/version` | 原生契约身份、引擎构建版本以及构建的提交与目标平台，不伪造构建时间。 |
 | GET | `/api/v1/capabilities` | 已实现资源与请求上限。 |
 | GET | `/api/v1/runtime?detail=summary\|full` | 引擎 phase、已接受代次与具有独立时间戳的用户态流量。 |
-| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&limit=100&detail=summary\|full` | 可见的活跃用户态连接；可选 `src` 必须为无端口 IP literal。 |
+| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | 可见的活跃用户态连接；可选 `src` 必须为无端口 IP literal，可选的 `mac` 是源 MAC 地址。 |
 | DELETE | `/api/v1/connections/{connection_id}`、`/api/v1/connections` | 确认精确传输所有者关闭；批量需过滤器或显式 `all=true`。 |
 | GET | `/api/v1/flows`、`/api/v1/flows/{flow_id}` | 活跃及保留的终态用户态决策；详情包含执行源头记录的追踪。 |
 | GET | `/api/v1/nodes` | 稳定节点 ID、当前直接成员/订阅来源与真实测量。 |
@@ -78,12 +78,15 @@
 | `detail` | `summary` | `summary` 省略 `src`、`dst`、`domain`；`full` 包含这些字段。未知域名为 null。 |
 | `type` | `all` | `all`、`tcp`、`udp` |
 | `limit` | 100 | 1–1000，TCP 与 UDP 共用此上限 |
+| `mac` | — | 源 MAC 地址，冒号、连字符、点分或裸十六进制写法均可（不区分大小写）；只匹配 `src_mac` 相同的记录。 |
 
 完整详情不表示更高权限。API 拒绝未知参数和重复的单值参数。
 
 过滤先于总量统计和合计上限检查。总量包含全部匹配的可见记录。记录按注册观测时间降序排列，时间相同时按 ID 字典序升序排列。
 
 IPv4 映射的 IPv6 来源按 IPv4 比较。
+
+`src_mac` 在两种 `detail` 下都会出现，值是客户端 MAC 地址的小写冒号格式；未取得时为 null。该值取自该流第一个以太网帧的源地址：LAN 客户端的地址，或路由器本机发出流量时其接口的地址。非以太网接口，以及没有 eBPF handoff 的流（例如 LAN 上走 `must` 组的 UDP/53）为 null。`mac` 过滤器接受路由条件 [`mac(...)`](routing.md#条件函数) 支持的写法，不区分大小写，只匹配 `src_mac` 相同的记录；与 `src` 同时使用时两者都要匹配。
 
 连接 `outbound` 是选路当时的组/动作，不是当前叶节点或重建选择。启用记录时，`flow_id`、捕获的 root-first 组/叶 ID、首次观测 UTC、域名来源与用户态 rule ID 关联保留证据。缺失或淘汰的证据保持 unknown。
 
@@ -1120,7 +1123,7 @@ ID 不对应当前任何组时返回 `409 state_conflict`。已存储的组被�
 
 同一仍在连接跟踪记录中的所有者被并发或重复关闭时，共用真实完成信号（`Pending`），继承成功或 `Failed` 结果。处于 `Closing` 或 `Failed` 状态的所有者不会被报告为 `Gone`/404。ID 不存在，或捕获的所有者已被其他 incarnation 替换时，仍返回 `Gone`/404，不可关闭的非用户态所有者返回 409，无法确认退役返回 503。
 
-批量只捕获一次匹配集合，支持 `type=tcp|udp|all`、无端口 `src`。未限制网络或来源时必须 `all=true`（仅 `type=all` 不算过滤）。超过 1000 条先返回 413，不关闭任何连接。
+批量只捕获一次匹配集合，支持 `type=tcp|udp|all`、无端口 `src` 和源 MAC 地址 `mac`。网络、来源 IP 和 MAC 都没限制时，必须带 `all=true`（仅 `type=all` 不算过滤）。超过 1000 条先返回 413，不关闭任何连接。
 
 成功返回实际 `closed/skipped`。关闭已选集合后出现的新连接不受影响。批量关闭中任一退役无法确认时，等全部已选连接处理完再返回 503，`error.details` 带 `closed/skipped` 计数，这些连接不会回滚。
 
@@ -1175,7 +1178,7 @@ WebSocket 升级也可以改用 `?token=<percent-encoded-secret>`。honk 会先�
 | GET | `/configs` | 返回当前模式、已实现的 Clash 兼容配置快照，以及 `honk-diagnostics` 下当前配置的安全诊断。 |
 | PUT | `/configs` | 兼容性 no-op；接受请求并返回 `204 No Content`。 |
 | PATCH | `/configs` | 将 `mode` 设为 `Rule`、`Global` 或 `Direct`；匹配不区分大小写。 |
-| GET | `/proxies` | 返回所有节点和组，以及合成的 `GLOBAL` Selector。 |
+| GET | `/proxies` | 返回所有节点和组，以及合成的 `GLOBAL` Selector。节点对象包含布尔值 `alive`：它表示已有测量结果的地址族的 TCP 健康状态，未测量的节点为 `false`，单栈节点反映其唯一地址族。 |
 | GET | `/proxies/{name}` | 返回一个节点、组或 `GLOBAL` Selector。 |
 | PUT | `/proxies/{name}` | 用 `{"name":"member"}` 选择 Selector 组的直接成员；也可修改合成的 `GLOBAL` Selector。包括 Score 在内的自动组会拒绝写入。 |
 | GET | `/proxies/{name}/delay` | 使用调用方的 `?url=`，对节点或组执行按需代理延迟测试。已预热的传输会复用；每个尚未预热的可复用会话或 QUIC 客户端都会先在临时运行时中预热，再开始计时。 |

@@ -1,8 +1,8 @@
 use super::collection::{SLOW_DIAL_STREAK_MAX, TrafficVerdict};
 use super::{
     AliveDialerSet, EMERGENCY_PROBE_COOLDOWN, GRACE_PERIOD, IpVersion, MAX_PROBE_BACKOFF_FAILURES,
-    MAX_PROBE_HISTORY, ProbeDomain, ProbeRecord, RECOVERY_SUCCESSES_NEEDED, alive_index,
-    probe_backoff, probe_failure_threshold, traffic_failure_threshold,
+    MAX_PROBE_HISTORY, ProbeDomain, ProbeRecord, alive_index, probe_backoff,
+    probe_failure_threshold, traffic_failure_threshold,
 };
 use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
 use std::time::{Duration, Instant};
@@ -114,7 +114,7 @@ impl AliveDialerSet {
         ipver: IpVersion,
         latency: Duration,
     ) {
-        if self.record_probe_latency_state(node_id, domain, ipver, latency, true) {
+        if self.record_probe_latency_state(node_id, domain, ipver, latency) {
             self.push_ebpf(node_id, domain, ipver, true);
         }
     }
@@ -206,6 +206,7 @@ impl AliveDialerSet {
 
         let changed = self.with_state(node_id, idx, |e| {
             let was = e.alive;
+            e.measured = true;
             e.consecutive_successes = 0;
             if force {
                 // Forced death: set counters to threshold to match state.
@@ -266,7 +267,7 @@ impl AliveDialerSet {
 
     /// Report a node as unavailable due to real traffic failure.
     ///
-    /// Uses the per-protocol traffic failure thresholds (TCP=10, UDP Data=50)
+    /// Three consecutive traffic failures isolate the node in every domain
     /// so transient glitches don't immediately tear down the node's alive state.
     /// Matches Go's `Dialer.ReportUnavailable`.
     pub fn report_unavailable_traffic(&self, node_id: Uuid, domain: ProbeDomain, ipver: IpVersion) {
@@ -367,51 +368,27 @@ impl AliveDialerSet {
         ipver: IpVersion,
         latency: Duration,
     ) {
-        if self.record_probe_latency_state(node_id, domain, ipver, latency, false) {
+        if self.record_probe_latency_state(node_id, domain, ipver, latency) {
             self.push_ebpf(node_id, domain, ipver, true);
         }
     }
 
+    /// One successful probe revives the node in every domain: isolation
+    /// (probe or traffic) ends at the first health-check success.
     pub(super) fn record_probe_latency_state(
         &self,
         node_id: Uuid,
         domain: ProbeDomain,
         ipver: IpVersion,
         latency: Duration,
-        immediate: bool,
     ) -> bool {
         let idx = alive_index(domain, ipver);
         let revived = self.with_state(node_id, idx, |e| {
             let was = e.alive;
-            if was || immediate {
-                e.reset_on_success();
-                !was
-            } else {
-                e.consecutive_successes += 1;
-                e.consecutive_failures = 0;
-                e.traffic_failures = 0;
-                if e.consecutive_successes >= RECOVERY_SUCCESSES_NEEDED {
-                    e.alive = true;
-                    e.stopped = false;
-                    e.cooldown_until = Instant::now();
-                    e.consecutive_successes = 0;
-                    true
-                } else {
-                    tracing::debug!(
-                        "Node '{}' recovery progress: {}/{} consecutive successes (domain={:?}, ipver={:?})",
-                        node_id,
-                        e.consecutive_successes,
-                        RECOVERY_SUCCESSES_NEEDED,
-                        domain,
-                        ipver,
-                    );
-                    false
-                }
-            }
+            e.reset_on_success();
+            !was
         });
-        if (!immediate || latency > Duration::ZERO)
-            && (revived || self.read_state(node_id, idx).alive)
-        {
+        if latency > Duration::ZERO {
             self.get_or_create_collection(node_id, idx)
                 .mark_available(latency);
         }

@@ -859,7 +859,7 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
         identity_b.0,
         identity_b.1,
     ));
-    for _ in 0..49 {
+    for _ in 0..2 {
         alive.report_unavailable_traffic(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,

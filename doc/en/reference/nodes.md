@@ -115,8 +115,8 @@ The Node model exposes the fields below. Share links populate operator-facing fi
 | `tls_alpn` | string[] | `[]` | Structured/imported raw-TCP TLS ALPN for AnyTLS and TCP Trojan/VMess/VLESS. XHTTP instead canonicalizes omission or `h2` to `["h2"]`, including REALITY and explicit cleartext H2. Other disabled-TLS/REALITY/WS/gRPC/QUIC overrides remain unsupported; TUIC retains `tuic_alpn`. |
 | `skip_cert_verify` | bool | `false` | Certificate-verification bypass from agreeing `allowInsecure`, `allow_insecure`, and `insecure` claims; see the security note below |
 | `ech_enabled` | bool | `false` | Static ECH config present, or `ech=1`/`true` |
-| `ech_config` | string? | null | Base64 ECHConfigList from `ech_config` or `echconfig` |
-| `ech_config_path` | string? | null | Structured-loader path to a base64 ECHConfigList; not a share-link query |
+| `ech_config` | string? | null | Base64-encoded RFC 9849 `ECHConfigList` (max 65,537 decoded bytes) from `ech_config`, `echconfig`, or `ech=<base64>` |
+| `ech_config_path` | string? | null | Structured-loader path to a Base64-encoded RFC 9849 `ECHConfigList`; not a share-link query |
 | `reality_public_key` | string? | null | REALITY X25519 public key from `pbk` |
 | `reality_short_id` | string? | null | REALITY short ID from `sid` |
 | `reality_spider_x` | string? | null | Stored `spx`; a REALITY link defaults it to `/` |
@@ -130,8 +130,9 @@ The Node model exposes the fields below. Share links populate operator-facing fi
 | `hy2_up_mbps` / `hy2_down_mbps` | u32? | null | Hysteria2 brutal sender/receiver bandwidth hints |
 | `hy2_port_hopping` / `hy2_hop_interval` | string? / u64? | null | Hysteria2 `mport` list and `mhop` seconds; default interval is 30 s; configured values have a 5 s minimum |
 | `hy2_init_stream_recv_window` / `hy2_init_conn_recv_window` | u64? | null | Hysteria2 QUIC receive windows; effective defaults are 8 MiB / 8 MiB, with the conn window auto-tuned up to 32 MiB while the application drains it quickly (the conn window doubles as the per-connection memory budget: slow consumers buffer up to ~3× it) |
-| `hy2_disable_mtu_discovery` | bool? | null | Hysteria2 `disablePathMTUDiscovery` |
-| `quic_mtu` | u16? | null | QUIC UDP payload size from `mtu`. Advertised receive size: default 1252, range 1200–65527. Send MTU starts at 1200 and grows through path-MTU discovery. Explicit `mtu` sets both the initial send MTU and discovery bound. Values above 1252 enable GSO on regular sockets, excluding the Hysteria2 obfuscation/hopping socket. `HONK_QUIC_GSO=0` disables GSO. |
+| `hy2_disable_mtu_discovery` | bool? | null | Compatibility alias for `quic_disable_mtu_discovery` on Hysteria2; if both are supplied they must agree. Hysteria2 output writes both keys when true. |
+| `quic_disable_mtu_discovery` | bool? | null | Disable QUIC path-MTU discovery for Hysteria2, TUIC, and Juicity. Omitted/null/false keeps discovery enabled; the send MTU then starts at 1200 and may grow up to the explicit `quic_mtu` bound. True stops PMTU probes. Incompatible protocols strip the field with the usual warning. Share links check `disablePathMTUDiscovery`, then `disable_mtu_discovery`, then `disable-mtu-discovery`; only `1` or ASCII case-insensitive `true` disables discovery. |
+| `quic_mtu` | u16? | null | QUIC UDP payload size from `mtu`. Advertised receive size: default 1252, range 1200–65527. Send MTU starts at 1200 and grows through path-MTU discovery. Explicit `mtu` sets both the initial send MTU and discovery bound. Values above 1252 enable GSO on regular sockets, and on Linux also on Hysteria2 obfuscation and port-hopping sockets (capped at 16 segments and a 65,507-byte UDP batch limit, with automatic fallback to single-packet sends when unsupported). `HONK_QUIC_GSO=0` disables GSO. |
 | `tls_pin_sha256` | string? | null | Leaf-certificate SHA-256 pin from `pinSHA256` or `pin_sha256` |
 | `tuic_uuid` / `tuic_password` | string? | null | TUIC credentials; flat aliases must agree with `username` / `password` |
 | `tuic_congestion` / `tuic_alpn` | string? | null | TUIC `congestion_control` and comma-separated `alpn` |
@@ -660,11 +661,23 @@ Per-node ECH controls are:
 
 | Input | Behavior |
 | --- | --- |
-| `ech_config=<base64>` / `echconfig=<base64>` | Static ECHConfigList; implies `ech_enabled` and takes precedence |
-| `ech_config_path` | Structured-loader file path; `ech_config` wins when both exist |
-| `ech=1` / `ech=true` | Enable DNS HTTPS-RR discovery when no static config exists |
+| `ech_config=<base64>` / `echconfig=<base64>` | Static RFC 9849 `ECHConfigList`; implies `ech_enabled` and takes precedence over `ech`. Empty values and conflicts with `ech=0`/`false` reject. |
+| `ech_config_path` | Structured-loader file path to a Base64-encoded RFC 9849 `ECHConfigList`; `ech_config` wins when both exist. |
+| `ech=1` / `ech=true` | Enable DNS HTTPS-RR discovery when no static config exists. |
+| `ech=0` / `ech=false` / `ech=` | Disable ECH. |
+| `ech=<base64>` | Static RFC 9849 `ECHConfigList`; implies `ech_enabled`. Unsupported forms such as `ech=https://...` or `ech=name+https://...` reject the entry. |
 
-A static config offers real ECH and ECH rejection fails the handshake closed. Discovery is best-effort and fail-open: if no ECHConfigList is found, the handshake continues without real ECH; `utls` still emits ECH GREASE. Discovery uses the bootstrap resolver or the first system nameserver and caches results by domain. The same controls apply to QUIC protocols.
+**Breaking change:** unrecognized share-link `ech=...` values, including resolver URL forms such as `ech=https://...` or `ech=name+https://...`, now reject the entry fail-closed instead of being silently ignored as disabled.
+
+Share-link ECH queries (`ech_config`, `echconfig`, `ech`) preserve literal `+` in raw query values (`%2B` equals `+`; `%20` stays a space). Precedence is `ech_config` > `echconfig` > `ech`, with repeated occurrences of the same key taking the last value. Stored static values have surrounding ASCII whitespace trimmed and undergo a single Base64 and RFC 9849 wire validation pass at `Node` admission.
+
+`ech_config`, `echconfig`, and the `ech_config_path` file hold Base64-encoded RFC 9849 `ECHConfigList` text (standard or URL-safe, padding optional, max 65,537 decoded bytes; not raw binary). honk validates both Base64 and RFC 9849 structural wire syntax fail-closed at `Node` admission for inline `ech_config` and at file load or preflight for `ech_config_path`. A read, decode, or syntax failure rejects the entry instead of falling back to discovery or plaintext SNI.
+
+Plaintext nodes (`tls: false` outside QUIC, AnyTLS, and REALITY) reject active ECH fields. REALITY uses its own handshake and ignores ordinary TLS pins and ECH (including unused `ech_config_path` at preflight and offline validation), sending Chromium ECH GREASE only with a Chromium fingerprint.
+
+A static config offers real ECH, and server ECH rejection fails the handshake closed. Discovery uses the bootstrap resolver or the first system nameserver, caches results by domain, and remains best-effort and fail-open: malformed DNS HTTPS RR `ech` payloads are ignored and negatively cached for 5 minutes rather than cached or failing the handshake. With a Chromium fingerprint, ECH GREASE remains enabled whenever no real ECH parameter is selected, including when discovery yields nothing or a valid `ECHConfigList` offers no supported parameters.
+
+QUIC and AnyTLS nodes share `Node::uses_tls()` preflight and offline dependency validation with ordinary non-REALITY TCP TLS even when `tls` is `false` (native offline validation authorizes an active `ech_config_path` only when `node.uses_tls()` holds and inline `ech_config` is absent). QUIC protocols also share `uses_ech_discovery()` and `tls_server_name()` with TCP TLS.
 
 ## Share-link schemes
 

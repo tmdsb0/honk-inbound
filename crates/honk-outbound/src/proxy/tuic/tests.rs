@@ -173,6 +173,24 @@ async fn test_dial_tcp_echo() {
 }
 
 #[tokio::test]
+async fn pmtud_follows_node_setting() {
+    let addr = start_server(true, TEST_PASSWORD).await;
+    let handler = TuicHandler::new();
+    let timeout = Duration::from_secs(5);
+    for disabled in [false, true] {
+        let mut node = test_node(addr.port(), TEST_PASSWORD);
+        node.quic_mut().unwrap().disable_mtu_discovery = disabled;
+        let client = handler.build_client(&node, None, None).await.unwrap();
+        let stream = handler
+            .dial_via_client(Arc::clone(&client), addr, None, timeout)
+            .await
+            .unwrap();
+        let (conn, _) = client.connection(timeout).await.unwrap();
+        crate::proxy::tests::assert_pmtud_after_echo(&conn, stream, disabled).await;
+    }
+}
+
+#[tokio::test]
 async fn test_dial_tcp_domain_echo() {
     let server_addr = start_server(true, TEST_PASSWORD).await;
     let node = test_node(server_addr.port(), TEST_PASSWORD);
@@ -476,10 +494,11 @@ fn test_fragmentation_and_defrag() {
             .feed(msg.packet_id, msg.frag_id, msg.frag_total, peer, msg.data)
             .or(out);
     }
-    assert_eq!(
-        out.expect("reassembled payload"),
-        (data, "8.8.8.8:53".parse().unwrap())
-    );
+    let (payload, peer) = out.expect("reassembled payload");
+    let mut buf = [0; 3000];
+    assert_eq!(payload.copy_to(&mut buf), Some(data.len()));
+    assert_eq!(buf.as_slice(), data);
+    assert_eq!(peer, "8.8.8.8:53".parse().unwrap());
 }
 
 #[test]
@@ -512,4 +531,28 @@ async fn a_named_detour_must_be_bound_for_quic_too() {
         .expect("an unbound detour must not dial")
         .to_string();
     assert!(error.contains("is not bound in this generation"), "{error}");
+}
+
+#[tokio::test]
+async fn ipv6_share_link_uses_unbracketed_server_name() {
+    let node = Node::from_share_link(&format!(
+        "tuic://{TEST_UUID}:{TEST_PASSWORD}@[2001:db8::1]:443/"
+    ))
+    .unwrap();
+    assert_eq!(node.host(), "[2001:db8::1]");
+    let client = TuicHandler::new()
+        .build_client(&node, None, None)
+        .await
+        .unwrap();
+    assert_eq!(client.quic.server_name, "2001:db8::1");
+
+    let sni_node = Node::from_share_link(&format!(
+        "tuic://{TEST_UUID}:{TEST_PASSWORD}@[2001:db8::1]:443/?sni=edge.example"
+    ))
+    .unwrap();
+    let sni_client = TuicHandler::new()
+        .build_client(&sni_node, None, None)
+        .await
+        .unwrap();
+    assert_eq!(sni_client.quic.server_name, "edge.example");
 }

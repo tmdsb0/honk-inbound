@@ -170,9 +170,9 @@ async fn vmess_command_udp_transport_rejects_invalid_datagram_sizes() {
 fn test_body_chunk_vectors() {
     let session = fixed_session();
     let mut body = BodyChunks::new(&session.req_key, &session.req_iv).unwrap();
-    let c0 = body.seal_chunk(b"hello vmess");
-    let c1 = body.seal_chunk(b"hello vmess");
-    let term = body.seal_chunk(b"");
+    let c0 = body.seal_chunk(b"hello vmess").unwrap();
+    let c1 = body.seal_chunk(b"hello vmess").unwrap();
+    let term = body.seal_chunk(b"").unwrap();
     assert_eq!(c0, hex(CHUNK0));
     assert_eq!(c1, hex(CHUNK1));
     assert_eq!(term, hex(CHUNK_TERM));
@@ -244,13 +244,54 @@ fn test_body_chunk_roundtrip() {
     let mut tx = BodyChunks::new(&session.req_key, &session.req_iv).unwrap();
     let mut rx = BodyChunks::new(&session.req_key, &session.req_iv).unwrap();
     for payload in [&b"hello vmess aead"[..], &vec![0xAB; CHUNK_MAX_LEN][..]] {
-        let wire = tx.seal_chunk(payload);
+        let wire = tx.seal_chunk(payload).unwrap();
         let len = rx.decode_len([wire[0], wire[1]]) as usize;
         assert_eq!(len, payload.len() + GCM_TAG_LEN);
         let mut ct = wire[2..].to_vec();
         let n = rx.open_chunk(&mut ct).unwrap();
         assert_eq!(&ct[..n], payload);
     }
+}
+
+#[test]
+fn vmess_last_nonce_covers_data_and_termination_without_reuse() {
+    let session = fixed_session();
+    let last = || {
+        let mut body = BodyChunks::new(&session.req_key, &session.req_iv).unwrap();
+        body.next = Some(u16::MAX);
+        body
+    };
+
+    let mut tx = last();
+    let wire = tx.seal_chunk(b"last").unwrap();
+    let mut rx = last();
+    let len = rx.decode_len(wire[..2].try_into().unwrap()) as usize;
+    let mut ct = wire[2..].to_vec();
+    assert_eq!(len, ct.len());
+    assert_eq!(rx.open_chunk(&mut ct).unwrap(), b"last".len());
+    assert_eq!(&ct[..b"last".len()], b"last");
+    assert_eq!(tx.next, None);
+    assert_eq!(rx.next, None);
+
+    for payload in [&b"next"[..], b""] {
+        assert_eq!(
+            tx.seal_chunk(payload).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+    let before = ct.clone();
+    assert_eq!(
+        rx.open_chunk(&mut ct).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(ct, before);
+
+    let term = last().seal_chunk(&[]).unwrap();
+    let mut rx = last();
+    let len = rx.decode_len(term[..2].try_into().unwrap()) as usize;
+    let mut ct = term[2..].to_vec();
+    assert_eq!(len, GCM_TAG_LEN);
+    assert_eq!(rx.open_chunk(&mut ct).unwrap(), 0);
 }
 
 #[tokio::test]

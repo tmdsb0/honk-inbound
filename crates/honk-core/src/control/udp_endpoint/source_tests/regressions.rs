@@ -66,7 +66,7 @@ async fn queued_source_view_timeout_is_local_congestion() {
     let endpoint_b = install_source(&pool, lease_b, attachment_b, target_b, &stats, node.id);
     let endpoint_c = source_endpoint(&pool, attachment_c, target_c, &stats, node.id, None);
 
-    for _ in 0..49 {
+    for _ in 0..2 {
         alive.report_unavailable_traffic(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
@@ -179,7 +179,7 @@ async fn admitted_source_transport_timeout_still_demotes_health() {
     let first = lease.take_first().unwrap();
     assert!(lease.commit_ready(Arc::clone(&endpoint)));
     drop(lease);
-    for _ in 0..49 {
+    for _ in 0..2 {
         alive.report_unavailable_traffic(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
@@ -323,7 +323,7 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
         .get_score_selection_for_network("score", honk_outbound::group::SelectionNetwork::Udp);
     let reporter = manager.feedback_for_node(node.id, context).unwrap().start();
 
-    for _ in 0..49 {
+    for _ in 0..2 {
         alive.report_unavailable_traffic(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
@@ -573,7 +573,7 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
         callback_deaths.fetch_add(1, Ordering::Relaxed);
         callback_pool.remove_by_node(node_id);
     })));
-    for _ in 0..49 {
+    for _ in 0..2 {
         alive.report_unavailable_traffic(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
@@ -727,7 +727,7 @@ async fn post_admission_view_cancel_is_health_neutral() {
             receive_reply(&client).await,
             (b"healthy".to_vec(), target_a)
         );
-        for _ in 0..49 {
+        for _ in 0..2 {
             alive.report_unavailable_traffic(
                 node.id,
                 honk_outbound::alive::ProbeDomain::DataUdp,

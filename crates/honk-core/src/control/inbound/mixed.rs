@@ -76,6 +76,7 @@ impl Tracked {
         let entry = ConnectionEntry {
             id: uuid::Uuid::new_v4().to_string(),
             source: param.client_addr.to_string(),
+            src_mac: None,
             destination: dial.target.to_string(),
             proxy: dial.outbound.clone(),
             #[cfg(feature = "native-api")]

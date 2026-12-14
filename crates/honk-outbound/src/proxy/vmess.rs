@@ -885,7 +885,7 @@ struct BodyChunks {
     ctx: boring::aead::AeadCtx,
     iv: [u8; 16],
     size: ShakeSizeParser,
-    count: u16,
+    next: Option<u16>,
 }
 
 impl BodyChunks {
@@ -897,26 +897,37 @@ impl BodyChunks {
             )?,
             iv: *iv,
             size: ShakeSizeParser::new(iv),
-            count: 0,
+            next: Some(0),
         })
+    }
+
+    fn take_nonce(&mut self) -> std::io::Result<[u8; 12]> {
+        let count = self.next.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "VMess AES-GCM nonce budget exhausted",
+            )
+        })?;
+        self.next = count.checked_add(1);
+        Ok(chunk_nonce(&self.iv, count))
     }
 
     /// Seal one chunk: masked length field + AEAD(payload). An empty
     /// payload is the request-body termination chunk (Xray's outbound
     /// writes an empty MultiBuffer on upload EOF; without it the server
     /// keeps waiting for more request data).
-    fn seal_chunk(&mut self, payload: &[u8]) -> Vec<u8> {
+    fn seal_chunk(&mut self, payload: &[u8]) -> std::io::Result<Vec<u8>> {
         debug_assert!(payload.len() <= CHUNK_MAX_LEN);
+        let nonce = self.take_nonce()?;
         let mut out = Vec::with_capacity(2 + payload.len() + GCM_TAG_LEN);
         out.extend_from_slice(&self.size.encode_len((payload.len() + GCM_TAG_LEN) as u16));
         out.extend_from_slice(payload);
         out.resize(out.len() + GCM_TAG_LEN, 0);
         let (body, tag) = out[2..].split_at_mut(payload.len());
         self.ctx
-            .seal_in_place(&chunk_nonce(&self.iv, self.count), body, tag, b"")
-            .expect("AES-128-GCM seal");
-        self.count = self.count.wrapping_add(1);
-        out
+            .seal_in_place(&nonce, body, tag, b"")
+            .map_err(std::io::Error::other)?;
+        Ok(out)
     }
 
     fn decode_len(&mut self, encoded: [u8; 2]) -> u16 {
@@ -925,13 +936,23 @@ impl BodyChunks {
 
     /// Decrypt a chunk in place (ciphertext+tag → plaintext prefix) and
     /// return the plaintext length.
-    fn open_chunk(&mut self, ct: &mut [u8]) -> anyhow::Result<usize> {
-        anyhow::ensure!(ct.len() >= GCM_TAG_LEN, "short VMess chunk");
+    fn open_chunk(&mut self, ct: &mut [u8]) -> std::io::Result<usize> {
+        if ct.len() < GCM_TAG_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "short VMess chunk",
+            ));
+        }
+        let nonce = self.take_nonce()?;
         let (body, tag) = ct.split_at_mut(ct.len() - GCM_TAG_LEN);
         self.ctx
-            .open_in_place(&chunk_nonce(&self.iv, self.count), body, tag, b"")
-            .map_err(|e| anyhow::anyhow!("VMess response chunk decrypt failed: {e}"))?;
-        self.count = self.count.wrapping_add(1);
+            .open_in_place(&nonce, body, tag, b"")
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("VMess response chunk decrypt failed: {e}"),
+                )
+            })?;
         Ok(body.len())
     }
 }
@@ -963,10 +984,10 @@ async fn vmess_relay(
             if n == 0 {
                 break;
             }
-            let chunk = body.seal_chunk(&buf[..n]);
+            let chunk = body.seal_chunk(&buf[..n])?;
             server_write.write_all(&chunk).await?;
         }
-        let term = body.seal_chunk(&[]);
+        let term = body.seal_chunk(&[])?;
         server_write.write_all(&term).await?;
         server_write.flush().await?;
         Ok::<(), anyhow::Error>(())
@@ -996,9 +1017,16 @@ async fn vmess_relay(
             }
             let mut ct = vec![0u8; chunk_len];
             server_read.read_exact(&mut ct).await?;
-            let n = body
-                .open_chunk(&mut ct)
-                .map_err(|error| crate::proxy::NodeFailure(error.context("VMess response body")))?;
+            let n = body.open_chunk(&mut ct).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::BrokenPipe {
+                    anyhow::Error::new(error)
+                } else {
+                    crate::proxy::NodeFailure(
+                        anyhow::Error::new(error).context("VMess response body"),
+                    )
+                    .into()
+                }
+            })?;
             client_write.write_all(&ct[..n]).await?;
         }
         Ok::<(), anyhow::Error>(())
@@ -1114,7 +1142,7 @@ impl VmessUdpTransport {
             return Err(PacketRejection::InvalidSize.into());
         }
         let mut writer = self.writer.lock().await;
-        let frame = writer.body.seal_chunk(data);
+        let frame = writer.body.seal_chunk(data)?;
         let write = self.poison.begin(admitted)?;
         writer.stream.write_all(&frame).await?;
         writer.stream.flush().await?;
@@ -1188,9 +1216,7 @@ impl PacketTransport for VmessUdpTransport {
             }
             let mut ct = vec![0u8; chunk_len];
             stream.read_exact(&mut ct).await?;
-            let n = body.open_chunk(&mut ct).map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
-            })?;
+            let n = body.open_chunk(&mut ct)?;
             if n == 0 {
                 continue;
             }

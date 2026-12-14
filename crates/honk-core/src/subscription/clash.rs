@@ -33,6 +33,13 @@ const CONN_WINDOW_KEYS: &[&str] = &[
     "initConnReceiveWindow",
 ];
 const QUIC_MTU_KEYS: &[&str] = &["mtu", "quic-mtu", "quic_mtu"];
+const QUIC_DISABLE_MTU_DISCOVERY_KEYS: &[&str] = &[
+    "disable-mtu-discovery",
+    "disable_mtu_discovery",
+    "disable-path-mtu-discovery",
+    "disable_path_mtu_discovery",
+    "disablePathMTUDiscovery",
+];
 
 struct ProxySource {
     protocol: NodeProtocol,
@@ -159,6 +166,7 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
                 "pin_sha256",
                 "fingerprint",
                 "reality-opts",
+                "ech-opts",
             ],
         )
     {
@@ -277,13 +285,9 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
     )?;
     reject_active_unless(
         mapping,
-        &[
-            "disable-mtu-discovery",
-            "disable-path-mtu-discovery",
-            "disablePathMTUDiscovery",
-        ],
-        protocol == NodeProtocol::Hysteria2,
-        "Hysteria2 MTU discovery options are unsupported",
+        QUIC_DISABLE_MTU_DISCOVERY_KEYS,
+        supports_quic(protocol),
+        "QUIC MTU discovery options are unsupported for this protocol",
     )?;
     // MASQUE shares the `mtu` key with the QUIC protocols: it sizes its TUN.
     if !supports_quic(protocol)
@@ -626,7 +630,58 @@ fn apply_tls(
             tls.alpn = fields::alpn_list(alpn)?;
         }
     }
-    apply_reality(mapping, node, protocol, tls_explicit)
+    apply_reality(mapping, node, protocol, tls_explicit)?;
+    apply_ech(mapping, node)
+}
+
+fn apply_ech(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str> {
+    let Some(value) = yaml_value(mapping, "ech-opts") else {
+        return Ok(());
+    };
+    if matches!(value, serde_yaml::Value::Null) {
+        return Ok(());
+    }
+    let opts = value.as_mapping().ok_or("ech-opts must be a mapping")?;
+    match yaml_value(opts, "enable") {
+        None | Some(serde_yaml::Value::Null | serde_yaml::Value::Bool(false)) => return Ok(()),
+        Some(serde_yaml::Value::Bool(true)) => {}
+        Some(_) => return Err("ech-opts.enable must be boolean"),
+    }
+    if !node.tls().is_some_and(|tls| tls.enabled) {
+        return Err("ECH conflicts with tls=false");
+    }
+    for (key, value) in opts {
+        let known = matches!(
+            key.as_str(),
+            Some("enable" | "config" | "query-server-name")
+        );
+        if !known && yaml_active(value) {
+            return Err("unsupported Clash ech-opts setting");
+        }
+    }
+    let config = match yaml_value(opts, "config") {
+        None | Some(serde_yaml::Value::Null) => None,
+        Some(serde_yaml::Value::String(value)) => {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => return Err("ech-opts.config must be a string"),
+    };
+    let query_server_name = match yaml_value(opts, "query-server-name") {
+        None | Some(serde_yaml::Value::Null) => None,
+        Some(serde_yaml::Value::String(value)) => {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        Some(_) => return Err("ech-opts.query-server-name must be a string"),
+    };
+    if config.is_none() && query_server_name.is_some() {
+        return Err("unsupported Clash ech-opts query-server-name");
+    }
+    let tls = node.tls_mut().ok_or("ECH requires TLS")?;
+    tls.ech_enabled = true;
+    tls.ech_config = config;
+    Ok(())
 }
 
 fn apply_quic(
@@ -670,14 +725,6 @@ fn apply_quic(
                 yaml_duration_alias(mapping, &["hop-interval", "hop_interval", "mhop"])?;
             config.init_stream_recv_window = yaml_u64_alias(mapping, STREAM_WINDOW_KEYS)?;
             config.init_conn_recv_window = yaml_u64_alias(mapping, CONN_WINDOW_KEYS)?;
-            config.disable_mtu_discovery = yaml_bool_alias(
-                mapping,
-                &[
-                    "disable-mtu-discovery",
-                    "disable-path-mtu-discovery",
-                    "disablePathMTUDiscovery",
-                ],
-            )?;
         }
         OutboundConfig::Tuic(config) => {
             config.congestion = yaml_text_alias(
@@ -697,16 +744,18 @@ fn apply_quic(
         _ => {}
     }
 
+    if let Some(quic) = node.quic_mut()
+        && let Some(disabled) = yaml_bool_alias(mapping, QUIC_DISABLE_MTU_DISCOVERY_KEYS)?
+    {
+        quic.disable_mtu_discovery = disabled;
+    }
     if let Some(mtu) = yaml_u64_alias(mapping, QUIC_MTU_KEYS)? {
         let mtu = u16::try_from(mtu).map_err(|_| "QUIC MTU is invalid")?;
         if !(1200..=65527).contains(&mtu) {
             return Err("QUIC MTU is invalid");
         }
-        match &mut node.outbound {
-            OutboundConfig::Hysteria2(config) => config.quic.mtu = Some(mtu),
-            OutboundConfig::Tuic(config) => config.quic.mtu = Some(mtu),
-            OutboundConfig::Juicity(config) => config.quic.mtu = Some(mtu),
-            _ => {}
+        if let Some(quic) = node.quic_mut() {
+            quic.mtu = Some(mtu);
         }
     }
     Ok(())

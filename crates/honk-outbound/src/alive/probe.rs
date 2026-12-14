@@ -46,13 +46,7 @@ impl AliveDialerSet {
             return;
         }
         let changed = match latency {
-            Some(latency) => self.record_probe_latency_state(
-                node_id,
-                domain,
-                ipver,
-                latency,
-                domain != ProbeDomain::Tcp,
-            ),
+            Some(latency) => self.record_probe_latency_state(node_id, domain, ipver, latency),
             None => self.mark_unavailable_state(node_id, domain, ipver, false, false),
         };
         // Removal and result mutation have one order. Notifications run unlocked;

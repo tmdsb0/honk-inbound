@@ -2,7 +2,7 @@ use super::wire::{
     AUTH_PADDING_MAX, AUTH_PADDING_MIN, FRAME_TYPE_TCP_REQUEST, HEADER_AUTH, HEADER_CC_RX,
     HEADER_PADDING, HEADER_UDP, MAX_ADDRESS_LENGTH, MAX_FIELD_SECTION, MAX_PADDING_LENGTH,
     STATUS_AUTH_OK, URL_HOST, URL_PATH, decode_udp_message, encode_tcp_request, encode_udp_message,
-    fragment_udp_message, random_padding, read_varint_stream, skip_bytes, write_varint,
+    plan_udp_message, random_padding, read_varint_stream, skip_bytes, write_varint,
 };
 use super::*;
 use crate::quic::{recv_read_exact as read_exact, testutil};
@@ -23,8 +23,8 @@ fn test_node(port: u16, password: &str) -> Node {
         outbound: honk_config::node::OutboundConfig::Hysteria2(
             honk_config::node::Hysteria2Config {
                 auth: Some(password.to_string()),
-                disable_mtu_discovery: Some(true),
                 quic: honk_config::node::QuicOptions {
+                    disable_mtu_discovery: true,
                     tls: honk_config::node::TlsOptions {
                         skip_cert_verify: true,
                         ..Default::default()
@@ -156,11 +156,15 @@ async fn start_obfs_server(password: &'static str, obfs_password: &'static [u8])
     let config = testutil::server_config(&[b"h3"], true).unwrap();
     let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     std_socket.set_nonblocking(true).unwrap();
-    let socket = Arc::new(Hy2UdpSocket::from_socket(
-        tokio::net::UdpSocket::from_std(std_socket).unwrap(),
-        Some(Arc::from(obfs_password)),
-        None,
-    ));
+    let socket = Arc::new(
+        Hy2UdpSocket::from_socket(
+            tokio::net::UdpSocket::from_std(std_socket).unwrap(),
+            Some(Arc::from(obfs_password)),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
     let runtime = quinn::default_runtime().unwrap();
     let endpoint = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
@@ -558,11 +562,15 @@ async fn test_salamander_receives_quic_go_initial_size() {
     let password: Arc<[u8]> = Arc::from(&b"obfs-password"[..]);
     let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     std_socket.set_nonblocking(true).unwrap();
-    let socket = Arc::new(Hy2UdpSocket::from_socket(
-        tokio::net::UdpSocket::from_std(std_socket).unwrap(),
-        Some(Arc::clone(&password)),
-        None,
-    ));
+    let socket = Arc::new(
+        Hy2UdpSocket::from_socket(
+            tokio::net::UdpSocket::from_std(std_socket).unwrap(),
+            Some(Arc::clone(&password)),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
     let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let payload = vec![0x5a; 1280];
     let packet = salamander_seal(&password, &payload);
@@ -589,11 +597,15 @@ async fn test_salamander_receive_compacts_and_bounds_invalid_packets() {
     let password: Arc<[u8]> = Arc::from(&b"obfs-password"[..]);
     let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     std_socket.set_nonblocking(true).unwrap();
-    let socket = Arc::new(Hy2UdpSocket::from_socket(
-        tokio::net::UdpSocket::from_std(std_socket).unwrap(),
-        Some(Arc::clone(&password)),
-        None,
-    ));
+    let socket = Arc::new(
+        Hy2UdpSocket::from_socket(
+            tokio::net::UdpSocket::from_std(std_socket).unwrap(),
+            Some(Arc::clone(&password)),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
     let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = socket.local_addr().unwrap();
     let source = sender.local_addr().unwrap();
@@ -664,61 +676,114 @@ async fn test_salamander_receive_compacts_and_bounds_invalid_packets() {
 fn test_udp_message_codec_roundtrip() {
     let pkt = encode_udp_message(0xdead_beef, 42, 0, 1, "8.8.8.8:53", b"payload");
     assert_eq!(&pkt[..4], &[0xde, 0xad, 0xbe, 0xef]);
-    let msg = decode_udp_message(&pkt).unwrap();
+    let msg = decode_udp_message(Bytes::from(pkt)).unwrap();
     assert_eq!(msg.session_id, 0xdead_beef);
     assert_eq!(msg.packet_id, 42);
     assert_eq!(msg.frag_total, 1);
     assert_eq!(msg.frag_id, 0);
-    assert_eq!(
-        msg.addr,
-        super::super::addr::SocksAddr::new("8.8.8.8:53".parse().unwrap(), None).unwrap()
-    );
-    assert_eq!(msg.data, b"payload");
+    let peer = "8.8.8.8:53".parse().unwrap();
+    assert_eq!(msg.peer(None, peer), Some(peer));
+    assert_eq!(msg.into_payload().as_ref(), b"payload");
 }
 
 #[test]
 fn test_fragmentation_and_defrag() {
-    let data = vec![0xabu8; 3000];
-    let frags = fragment_udp_message(1, 99, "8.8.8.8:53", &data, 1200).unwrap();
+    let data: Vec<u8> = (0..3000).map(|n| n as u8).collect();
+    let frags = plan_udp_message(1, 99, "8.8.8.8:53", &data, 1200).unwrap();
     assert_eq!(frags.len(), 3);
-    assert!(frags.iter().all(|f| f.len() <= 1200));
     // Every fragment repeats the full header (sing parity).
     let mut defrag = Defragmenter::new(MAX_UDP_SIZE);
     let mut out = None;
-    for pkt in frags.iter().rev() {
-        let msg = decode_udp_message(pkt).unwrap();
-        let peer = "8.8.8.8:53".parse().unwrap();
-        assert_eq!(
-            msg.addr,
-            super::super::addr::SocksAddr::new(peer, None).unwrap()
-        );
+    let expected_peer = "8.8.8.8:53".parse().unwrap();
+    for pkt in frags.rev() {
+        assert!(pkt.len() <= 1200);
+        let msg = decode_udp_message(Bytes::from(pkt)).unwrap();
+        let peer = msg.peer(None, expected_peer);
+        assert_eq!(peer, Some(expected_peer));
         out = defrag
             .feed(
                 msg.packet_id,
                 msg.frag_id,
                 msg.frag_total,
-                Some(peer),
-                msg.data,
+                peer,
+                msg.into_payload(),
             )
             .or(out);
     }
-    assert_eq!(
-        out.expect("reassembled payload"),
-        (data, "8.8.8.8:53".parse().unwrap())
+    let (payload, peer) = out.expect("reassembled payload");
+    let mut buf = [0; 3000];
+    assert_eq!(payload.copy_to(&mut buf), Some(data.len()));
+    assert_eq!(buf.as_slice(), data);
+    assert_eq!(peer, expected_peer);
+}
+
+#[test]
+fn test_udp_defrag_detaches_large_address_header_and_receive_slab() {
+    let domain = "a".repeat(MAX_ADDRESS_LENGTH as usize - 3);
+    let addr = format!("{domain}:53");
+    assert_eq!(addr.len(), MAX_ADDRESS_LENGTH as usize);
+    let frag0_wire = encode_udp_message(1, 7, 0, 2, &addr, b"part1");
+    let frag1_wire = encode_udp_message(1, 7, 1, 2, &addr, b"part2");
+
+    let mut slab = bytes::BytesMut::zeroed(64 * 1024);
+    slab[..frag0_wire.len()].copy_from_slice(&frag0_wire);
+    let shared = slab.freeze();
+    let frag0_bytes = shared.slice(..frag0_wire.len());
+    let sibling = shared.slice(frag0_wire.len()..frag0_wire.len() + 4);
+    drop(shared);
+    assert!(!sibling.is_unique());
+
+    let expected_peer: SocketAddr = "1.1.1.1:53".parse().unwrap();
+    let msg0 = decode_udp_message(frag0_bytes).unwrap();
+    let peer0 = msg0.peer(Some(&domain), expected_peer);
+    assert_eq!(peer0, Some(expected_peer));
+
+    let mut defrag = Defragmenter::new(MAX_UDP_SIZE);
+    assert!(
+        defrag
+            .feed(
+                msg0.packet_id,
+                msg0.frag_id,
+                msg0.frag_total,
+                peer0,
+                msg0.into_payload(),
+            )
+            .is_none()
     );
+    assert!(
+        sibling.is_unique(),
+        "multi-fragment Hysteria2 payload must release the shared 64 KiB slab"
+    );
+
+    let msg1 = decode_udp_message(Bytes::from(frag1_wire)).unwrap();
+    let peer1 = msg1.peer(Some(&domain), expected_peer);
+    assert_eq!(peer1, Some(expected_peer));
+    let (payload, peer) = defrag
+        .feed(
+            msg1.packet_id,
+            msg1.frag_id,
+            msg1.frag_total,
+            peer1,
+            msg1.into_payload(),
+        )
+        .expect("reassembled payload");
+    let mut buf = [0u8; 16];
+    assert_eq!(payload.copy_to(&mut buf), Some(10));
+    assert_eq!(&buf[..10], b"part1part2");
+    assert_eq!(peer, expected_peer);
 }
 
 #[test]
 fn test_udp_message_rejects_invalid_fragments() {
     let mut zero_total = encode_udp_message(1, 2, 0, 1, "x:1", b"payload");
     zero_total[7] = 0;
-    assert!(decode_udp_message(&zero_total).is_none());
+    assert!(decode_udp_message(Bytes::from(zero_total)).is_none());
 
     let out_of_range = encode_udp_message(1, 2, 1, 1, "x:1", b"payload");
-    assert!(decode_udp_message(&out_of_range).is_none());
+    assert!(decode_udp_message(Bytes::from(out_of_range)).is_none());
 
     let empty = encode_udp_message(1, 2, 0, 1, "x:1", b"");
-    assert!(decode_udp_message(&empty).is_none());
+    assert!(decode_udp_message(Bytes::from(empty)).is_none());
 }
 
 #[tokio::test]
@@ -1086,6 +1151,173 @@ async fn test_udp_transport_size_rejection_preserves_fragmented_echo() {
 }
 
 #[tokio::test]
+async fn test_udp_send_to_target_formatting_error_order_and_future_size() {
+    let server_addr = start_server(TEST_PASSWORD).await;
+    let node = test_node(server_addr.port(), TEST_PASSWORD);
+    let handler = Hysteria2Handler::new();
+    let client = handler.build_client(&node, None, None).await.unwrap();
+    let default_target: SocketAddr = "8.8.8.8:53".parse().unwrap();
+    let transport = handler
+        .udp_transport_via_client(client, default_target, None, Duration::from_secs(5))
+        .await
+        .expect("udp_transport_via_client should succeed");
+
+    // Keeping address formatting buffers out of the async state machine avoids
+    // bloating every enclosing UDP endpoint driver future.
+    let fut = transport.send_to(default_target, None, b"probe", None);
+    assert!(
+        std::mem::size_of_val(&fut) < 512,
+        "Hy2UdpTransport::send_to future must not retain 2 KiB address buffer (size={})",
+        std::mem::size_of_val(&fut)
+    );
+    drop(fut);
+
+    let alt_v4: SocketAddr = "1.1.1.1:5353".parse().unwrap();
+    let admitted = AtomicBool::new(false);
+    transport
+        .send_to(alt_v4, None, b"v4-single", Some(&admitted))
+        .await
+        .unwrap();
+    assert!(admitted.load(Ordering::Acquire));
+    let mut buf = vec![0u8; MAX_UDP_SIZE];
+    let (n, src) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
+        .await
+        .expect("v4 reply timed out")
+        .unwrap();
+    assert_eq!(src, alt_v4);
+    assert_eq!(&buf[..n], b"v4-single");
+
+    let multi_v4 = vec![0x3cu8; 2400];
+    transport
+        .send_to(alt_v4, None, &multi_v4, None)
+        .await
+        .unwrap();
+    let (n, src) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
+        .await
+        .expect("v4 fragmented reply timed out")
+        .unwrap();
+    assert_eq!(src, alt_v4);
+    assert_eq!(&buf[..n], multi_v4.as_slice());
+
+    let alt_v6 = SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::1".parse().unwrap(),
+        65535,
+        0,
+        4_294_967_295,
+    ));
+    transport
+        .send_to(alt_v6, None, b"v6-scope", None)
+        .await
+        .unwrap();
+    let (n, src) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
+        .await
+        .expect("v6 reply timed out")
+        .unwrap();
+    assert_eq!(src, alt_v6);
+    assert_eq!(&buf[..n], b"v6-scope");
+
+    let domain_target: SocketAddr = "198.51.100.7:5353".parse().unwrap();
+    let encoded: Vec<Bytes> = transport
+        .encode_non_default_target(domain_target, Some("alt.example.org"), b"domain-wire")
+        .unwrap()
+        .collect();
+    assert_eq!(encoded.len(), 1);
+    let decoded = decode_udp_message(encoded[0].clone()).unwrap();
+    assert_eq!(
+        decoded.peer(Some("alt.example.org"), domain_target),
+        Some(domain_target)
+    );
+    assert_eq!(decoded.into_payload().as_ref(), b"domain-wire");
+
+    let admitted = AtomicBool::new(false);
+    transport
+        .send_to(
+            domain_target,
+            Some("alt.example.org"),
+            b"domain-ok",
+            Some(&admitted),
+        )
+        .await
+        .unwrap();
+    assert!(admitted.load(Ordering::Acquire));
+
+    // 2048-byte "a"*2042 + ":65535" passes the length guard (failing only on
+    // the 1200-byte MTU with Other); 2049 fails InvalidInput before formatting.
+    let max_port_target: SocketAddr = "198.51.100.7:65535".parse().unwrap();
+    let exact_max_domain = "a".repeat(MAX_ADDRESS_LENGTH as usize - 6);
+    let exact_err = transport
+        .encode_non_default_target(max_port_target, Some(&exact_max_domain), b"x")
+        .err()
+        .expect("2048-byte address exceeds default 1200-byte datagram MTU");
+    assert_eq!(exact_err.kind(), io::ErrorKind::Other);
+
+    let too_long_domain = "a".repeat(MAX_ADDRESS_LENGTH as usize - 5);
+    let admitted = AtomicBool::new(false);
+    let error = futures_util::FutureExt::now_or_never(transport.send_to(
+        max_port_target,
+        Some(&too_long_domain),
+        b"x",
+        Some(&admitted),
+    ))
+    .expect("oversized domain must fail immediately without I/O")
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(crate::proxy::io_packet_rejection(&error), None);
+    assert!(!admitted.load(Ordering::Acquire));
+
+    // Oversized payload + oversized domain must still report health-neutral InvalidSize.
+    let oversized_payload = vec![0u8; MAX_UDP_SIZE + 1];
+    let error = futures_util::FutureExt::now_or_never(transport.send_to(
+        max_port_target,
+        Some(&too_long_domain),
+        &oversized_payload,
+        None,
+    ))
+    .expect("oversized payload must fail immediately without I/O")
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        crate::proxy::io_packet_rejection(&error),
+        Some(crate::proxy::PacketRejection::InvalidSize)
+    );
+
+    let admitted = AtomicBool::new(false);
+    transport
+        .send_to(alt_v4, None, b"", Some(&admitted))
+        .await
+        .unwrap();
+    assert!(admitted.load(Ordering::Acquire));
+}
+
+#[test]
+fn test_plan_udp_message_empty_and_255_fragment_boundary() {
+    let addr = "8.8.8.8:53";
+    let header = 8 + 1 + addr.len();
+
+    let mut empty = plan_udp_message(1, 2, addr, b"", header).unwrap();
+    assert_eq!(empty.len(), 1);
+    let wire = empty.next().unwrap();
+    assert_eq!(wire.len(), header);
+    assert_eq!(wire[6], 0);
+    assert_eq!(wire[7], 1);
+
+    let data_255 = vec![0x7fu8; 255];
+    let frags = plan_udp_message(1, 3, addr, &data_255, header + 1).unwrap();
+    assert_eq!(frags.len(), 255);
+    let collected: Vec<Vec<u8>> = frags.collect();
+    assert_eq!(collected[0][6], 0);
+    assert_eq!(collected[0][7], 255);
+    assert_eq!(collected[254][6], 254);
+    assert_eq!(collected[254][7], 255);
+
+    let data_256 = vec![0x7fu8; 256];
+    let err = plan_udp_message(1, 4, addr, &data_256, header + 1)
+        .err()
+        .expect("256 fragments must be rejected");
+    assert!(err.to_string().contains("too many fragments"));
+}
+
+#[tokio::test]
 async fn test_salamander_obfs_tcp_udp_echo() {
     let server_addr = start_obfs_server(TEST_PASSWORD, b"obfs-secret").await;
     let mut node = test_node(server_addr.port(), TEST_PASSWORD);
@@ -1186,11 +1418,11 @@ fn e2e_node() -> Option<Node> {
                 init_conn_recv_window: std::env::var("HONK_HY2_CONN_RWND")
                     .ok()
                     .and_then(|v| v.parse().ok()),
-                disable_mtu_discovery: std::env::var("HONK_HY2_DISABLE_PMTUD")
-                    .ok()
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .map(|v| v == 1),
                 quic: honk_config::node::QuicOptions {
+                    disable_mtu_discovery: std::env::var("HONK_HY2_DISABLE_PMTUD")
+                        .ok()
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .is_some_and(|v| v == 1),
                     mtu: std::env::var("HONK_HY2_MTU")
                         .ok()
                         .and_then(|value| value.parse().ok()),
@@ -1546,14 +1778,14 @@ fn test_embedded_hop_spec_parity_with_share_link_parser() {
 
 #[test]
 fn test_hop_state_rotation() {
-    let mut hop = HopState::new(vec![], Duration::from_millis(10));
+    let mut hop = HopState::new(Arc::from([]), Duration::from_millis(10));
     assert_eq!(hop.port(8443), 8443);
 
-    let mut hop = HopState::new(vec![20000], Duration::from_millis(10));
+    let mut hop = HopState::new(Arc::from([20000]), Duration::from_millis(10));
     assert_eq!(hop.port(8443), 20000);
     assert_eq!(hop.port(8443), 20000);
 
-    let mut hop = HopState::new(vec![20000, 20001, 20002], Duration::from_millis(10));
+    let mut hop = HopState::new(Arc::from([20000, 20001, 20002]), Duration::from_millis(10));
     let mut seen = std::collections::HashSet::new();
     for _ in 0..10 {
         hop.last_hop = Instant::now() - Duration::from_secs(1);
@@ -1599,4 +1831,182 @@ async fn obfs_rides_a_detour_but_port_hopping_cannot() {
         .to_string();
     assert!(error.contains("cannot ride a detour"), "{error}");
     assert!(error.contains(&node.name), "{error}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hy2_gso_keeps_wire_boundaries_and_confirms_the_short_tail() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let destination = "127.0.0.1:1".parse().unwrap();
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        if quinn::udp::UdpSocketState::new((&probe).into())
+            .unwrap()
+            .max_gso_segments()
+            == 1
+        {
+            return;
+        }
+        let password = b"batch-test-password".as_slice();
+        for obfs in [false, true] {
+            let raw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = Arc::new(
+                Hy2UdpSocket::from_socket(
+                    raw,
+                    obfs.then(|| Arc::from(password)),
+                    Some((Arc::from([port]), Duration::from_secs(60))),
+                    true,
+                )
+                .unwrap(),
+            );
+            let cap = socket.max_transmit_segments();
+            assert!(cap > 1, "the kernel supports GSO but Hy2 did not enable it");
+
+            let mut poller = socket.clone().create_io_poller();
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                .await
+                .unwrap();
+            for stride in [64, 65507 / cap + 16] {
+                let payload: Vec<_> = (0..cap * stride - 3)
+                    .map(|i| (i / stride + i % stride) as u8)
+                    .collect();
+                assert!(
+                    socket
+                        .try_send_with_status(&quinn::udp::Transmit {
+                            destination,
+                            ecn: None,
+                            contents: &payload,
+                            segment_size: Some(stride),
+                            src_ip: None,
+                        })
+                        .unwrap()
+                );
+                let mut wire = vec![0; stride + SALAMANDER_SALT_LEN];
+                for expected in payload.chunks(stride) {
+                    let (n, addr) = peer.recv_from(&mut wire).await.unwrap();
+                    assert_eq!(addr, socket.local_addr().unwrap());
+                    let len = if obfs {
+                        assert_eq!(n, expected.len() + SALAMANDER_SALT_LEN);
+                        salamander_open(password, &mut wire[..n]).unwrap()
+                    } else {
+                        n
+                    };
+                    assert_eq!(&wire[..len], expected);
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hy2_ipv6_gso_and_recvmmsg_roundtrip() {
+    let Ok(peer) = tokio::net::UdpSocket::bind("[::1]:0").await else {
+        return;
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let password = b"ipv6-batch-password".as_slice();
+        for obfs in [false, true] {
+            let raw = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+            let socket = Arc::new(
+                Hy2UdpSocket::from_socket(raw, obfs.then(|| Arc::from(password)), None, true)
+                    .unwrap(),
+            );
+            let mut poller = socket.clone().create_io_poller();
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                .await
+                .unwrap();
+
+            let cap = socket.max_transmit_segments();
+            if cap > 1 {
+                let stride = 64usize;
+                let segments = cap.min(4);
+                let payload: Vec<u8> = (0..segments * stride - 5).map(|i| i as u8).collect();
+                assert!(
+                    socket
+                        .try_send_with_status(&quinn::udp::Transmit {
+                            destination: peer.local_addr().unwrap(),
+                            ecn: None,
+                            contents: &payload,
+                            segment_size: Some(stride),
+                            src_ip: None,
+                        })
+                        .unwrap()
+                );
+                let mut wire = vec![0; stride + SALAMANDER_SALT_LEN];
+                for expected in payload.chunks(stride) {
+                    let (n, addr) = peer.recv_from(&mut wire).await.unwrap();
+                    assert_eq!(addr, socket.local_addr().unwrap());
+                    let len = if obfs {
+                        assert_eq!(n, expected.len() + SALAMANDER_SALT_LEN);
+                        salamander_open(password, &mut wire[..n]).unwrap()
+                    } else {
+                        n
+                    };
+                    assert_eq!(&wire[..len], expected);
+                }
+            }
+
+            let dst = socket.local_addr().unwrap();
+            if obfs {
+                peer.send_to(&[0; SALAMANDER_SALT_LEN], dst).await.unwrap();
+            }
+            for data in [b"v6-one".as_slice(), b"v6-two".as_slice()] {
+                let wire = if obfs {
+                    salamander_seal(password, data)
+                } else {
+                    data.to_vec()
+                };
+                peer.send_to(&wire, dst).await.unwrap();
+            }
+
+            let mut received = Vec::new();
+            while received.len() < 2 {
+                let mut a = [0u8; 64];
+                let mut b = [0u8; 64];
+                let mut c = [0u8; 64];
+                let mut meta = [quinn::udp::RecvMeta::default(); 3];
+                let count = {
+                    let mut bufs = [
+                        std::io::IoSliceMut::new(&mut a),
+                        std::io::IoSliceMut::new(&mut b),
+                        std::io::IoSliceMut::new(&mut c),
+                    ];
+                    std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta))
+                        .await
+                        .unwrap()
+                };
+                let slices = [&a[..], &b[..], &c[..]];
+                for i in 0..count {
+                    assert_eq!(meta[i].addr, peer.local_addr().unwrap());
+                    received.push(slices[i][..meta[i].len].to_vec());
+                }
+            }
+            assert_eq!(received, vec![b"v6-one".to_vec(), b"v6-two".to_vec()]);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ipv6_share_link_uses_unbracketed_server_name() {
+    let node = Node::from_share_link("hysteria2://pass@[2001:db8::1]:443/").unwrap();
+    assert_eq!(node.host(), "[2001:db8::1]");
+    let client = Hysteria2Handler::new()
+        .build_client(&node, None, None)
+        .await
+        .unwrap();
+    assert_eq!(client.quic.server_name, "2001:db8::1");
+
+    let sni_node =
+        Node::from_share_link("hysteria2://pass@[2001:db8::1]:443/?sni=edge.example").unwrap();
+    let sni_client = Hysteria2Handler::new()
+        .build_client(&sni_node, None, None)
+        .await
+        .unwrap();
+    assert_eq!(sni_client.quic.server_name, "edge.example");
 }

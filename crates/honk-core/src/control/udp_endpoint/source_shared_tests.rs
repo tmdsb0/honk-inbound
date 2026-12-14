@@ -744,7 +744,7 @@ async fn shared_source_uplink_stalled_past_the_limit_fails_the_node() {
         f.alive
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
     };
-    for _ in 0..49 {
+    for _ in 0..2 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -786,7 +786,7 @@ async fn shared_source_uplink_stall_restarts_after_progress() {
         f.alive
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
     };
-    for _ in 0..49 {
+    for _ in 0..2 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -825,7 +825,7 @@ async fn shared_source_admitted_progress_clears_the_stall_run() {
         .map(|entry| Arc::clone(entry.value()))
         .unwrap();
     owner.set_send_timeout_for_test(Duration::from_millis(20));
-    for _ in 0..49 {
+    for _ in 0..2 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -870,7 +870,7 @@ async fn shared_source_view_cancelled_mid_frame_does_not_blame_the_node() {
         f.alive
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
     };
-    for _ in 0..49 {
+    for _ in 0..2 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }

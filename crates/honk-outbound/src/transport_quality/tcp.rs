@@ -140,9 +140,9 @@ impl Carrier {
     }
 
     /// The descriptor behind this carrier, when there is one to probe.
-    pub(crate) fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        use std::os::fd::AsRawFd;
-        self.socket().map(AsRawFd::as_raw_fd)
+    pub(crate) fn borrowed_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd;
+        self.socket().map(AsFd::as_fd)
     }
 
     pub(crate) fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
@@ -196,8 +196,8 @@ impl ObservedTcp {
     }
 
     /// The descriptor behind this carrier, when there is one to probe.
-    pub(crate) fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        self.inner.raw_fd()
+    pub(crate) fn borrowed_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.inner.borrowed_fd()
     }
 
     /// Lends the socket to a relay that bypasses this wrapper's I/O while

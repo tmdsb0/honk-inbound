@@ -7,6 +7,9 @@
 
 mod address_race;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 pub mod alive;
 pub mod bootstrap;
 pub mod descriptor;

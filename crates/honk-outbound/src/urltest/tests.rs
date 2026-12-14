@@ -232,6 +232,39 @@ fn try_probe_runtime_reuses_only_warm_or_stateless_nodes() {
 }
 
 #[test]
+fn try_probe_runtime_ephemeral_inherits_node_detour() {
+    use crate::proxy::ProxyRegistry;
+    use crate::proxy::detour::DetourPath;
+
+    let front = reusable_node("front", NodeProtocol::Trojan);
+    let mut back = reusable_node("back", NodeProtocol::AnyTLS);
+    back.detour = Some("front".into());
+    back.id = back.derive_id();
+    let generation = Arc::new(
+        crate::runtime::OutboundRuntimeRegistry::build(&[front.clone(), back.clone()]).unwrap(),
+    );
+    let path = Arc::new(DetourPath::new(
+        Arc::new(ProxyRegistry::new()),
+        Arc::clone(&generation),
+        front.id,
+        NodeProtocol::Trojan,
+    ));
+    assert!(generation.bind_detour(back.id, Arc::clone(&path)));
+
+    // Cold session node: the probe gets a throwaway runtime, which must
+    // carry the node's detour binding or session warm-up dials direct.
+    let (runtime, guard) =
+        try_probe_runtime(&generation, &back, crate::proxy::WarmRequirement::Session).unwrap();
+    assert!(guard.is_some());
+    assert!(Arc::ptr_eq(&runtime.detour().unwrap(), &path));
+
+    let (runtime, guard) =
+        try_probe_runtime(&generation, &front, crate::proxy::WarmRequirement::Session).unwrap();
+    assert!(guard.is_none());
+    assert!(runtime.detour().is_none());
+}
+
+#[test]
 fn vless_probe_runtime_keeps_cold_udp_pool_ephemeral_without_penalizing_tcp() {
     use std::num::NonZeroU16;
 
@@ -1177,4 +1210,26 @@ async fn urltest_group_fronted_delay_does_not_record_node_latency() {
     );
     assert_eq!(moving_average(), direct_average);
     assert_eq!(last_latency(), direct_last);
+}
+
+#[test]
+fn https_connector_tracks_tls_mode_and_reuses_shared_context() {
+    if crate::bootstrap::run_global_test_in_child(
+        "urltest::tests::https_connector_tracks_tls_mode_and_reuses_shared_context",
+    ) {
+        return;
+    }
+    let build = |mode| {
+        crate::tls::set_tls_mode(mode);
+        let a = https_connector().unwrap();
+        let b = https_connector().unwrap();
+        assert_eq!(a.context_ptr(), b.context_ptr());
+        a
+    };
+    let tls = build("tls");
+    let utls = build("utls");
+    assert!(!tls.is_chrome() && utls.is_chrome());
+    assert_ne!(utls.context_ptr(), tls.context_ptr());
+    let tls_again = build("tls");
+    assert!(!tls_again.is_chrome() && tls_again.context_ptr() == tls.context_ptr());
 }

@@ -107,7 +107,11 @@ fn millis(duration: Option<std::time::Duration>) -> Option<f64> {
     duration.map(|duration| duration.as_secs_f64() * 1000.0)
 }
 
-fn health(observation: HealthObservation, averages: HealthAverages) -> Value {
+fn health(observation: HealthObservation, averages: HealthAverages, alive: bool) -> Value {
+    // An isolated/dead node must not keep showing its last latency.
+    let latency = alive.then_some(observation.latency).flatten();
+    let moving = alive.then_some(averages.moving).flatten();
+    let avg10 = alive.then_some(averages.avg10).flatten();
     json!({
         "transport": observation.transport,
         "purpose": observation.purpose,
@@ -116,9 +120,9 @@ fn health(observation: HealthObservation, averages: HealthAverages) -> Value {
         "measurement": observation.measurement,
         "sample_source": "probe",
         "state": observation.state,
-        "latency_ms": millis(observation.latency),
-        "moving_avg_ms": millis(averages.moving),
-        "avg10_ms": millis(averages.avg10),
+        "latency_ms": millis(latency),
+        "moving_avg_ms": millis(moving),
+        "avg10_ms": millis(avg10),
         "observed_at": timestamp(observation.observed_at),
         "error": observation.error,
     })
@@ -182,7 +186,9 @@ fn node_row<'a>(
         health: alive
             .health_samples(node.id)
             .into_iter()
-            .map(|(observation, averages)| health(observation, averages))
+            .map(|(observation, averages)| {
+                health(observation, averages, alive.tcp_alive_any_measured(node.id))
+            })
             .collect(),
     }
 }
@@ -428,7 +434,10 @@ fn group_observation(
     sample: HealthObservation,
     averages: HealthAverages,
 ) -> Value {
-    let mut result = health(sample, averages);
+    // Group observations measure the member path (with any detour
+    // front), a different concept from the bare node: the node's own
+    // alive flag must not hide or fabricate path latency.
+    let mut result = health(sample, averages, true);
     result["member_id"] = json!(member_id);
     result["resolved_leaf_node_id"] = json!(node_id.to_string());
     result["sorting_latency_ms"] = Value::Null;

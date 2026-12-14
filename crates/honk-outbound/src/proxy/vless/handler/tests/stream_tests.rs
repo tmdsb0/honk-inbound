@@ -450,6 +450,17 @@ fn read_vision_request(tls: &mut boring::ssl::SslStream<TlsRecordCapture>, uuid:
     assert!((900..1400).contains(&padding));
 }
 
+/// Long padding tops a first frame shorter than 900 bytes up to
+/// 900..1400 bytes total; content already at least 900 bytes (a large
+/// inner ClientHello) gets only the short random padding.
+fn assert_long_padding(content_len: usize, padding: usize) {
+    if content_len < 900 {
+        assert!((900..1400).contains(&(content_len + padding)));
+    } else {
+        assert!(padding < 256);
+    }
+}
+
 /// Takes the first Vision frame off `wire`: `(command, content, padding, rest)`.
 fn take_vision_frame(wire: &[u8]) -> (u8, &[u8], usize, &[u8]) {
     assert!(wire.len() >= 5, "truncated Vision frame header");
@@ -463,7 +474,8 @@ fn take_vision_frame(wire: &[u8]) -> (u8, &[u8], usize, &[u8]) {
 
 /// The whole uplink contract against a real outer TLS 1.3 server: the
 /// request shares a record with an empty long-padded frame, the inner
-/// ClientHello is padded, the first application record carries Direct, and
+/// ClientHello is long-padded when short, the first application record
+/// carries Direct, and
 /// afterwards the raw socket carries exactly the payload — no KeyUpdate
 /// acknowledgement, alert or close_notify from the dormant outer session.
 #[tokio::test]
@@ -485,8 +497,7 @@ async fn vision_uplink_pads_tls_then_switches_to_raw_tcp() {
 
         let (command, content, padding) = read_uplink_frame(&mut tls, &[]);
         assert_eq!((command, &content), (0, &expected_hello));
-        assert!(content.len() < 900);
-        assert!((900..1400).contains(&(content.len() + padding)));
+        assert_long_padding(content.len(), padding);
 
         let mut downlink = vec![0, 0];
         downlink.extend_from_slice(&uuid);
@@ -755,7 +766,7 @@ async fn vision_uplink_resumes_stalled_outer_writes_and_flushes_before_direct() 
     let log = log.lock();
     let (command, content, padding, rest) = take_vision_frame(&log.wire);
     assert_eq!((command, content), (0, hello.as_slice()));
-    assert!((900..1400).contains(&(content.len() + padding)));
+    assert_long_padding(content.len(), padding);
     let (command, content, _, rest) = take_vision_frame(rest);
     assert_eq!(
         (command, content),

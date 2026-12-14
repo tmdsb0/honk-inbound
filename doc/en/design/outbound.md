@@ -469,7 +469,9 @@ emulation profile process-wide. It configures:
 - ALPS for h2 using the historical `0x4469` codepoint; the reviewed
   [uTLS Chrome_133 profile](https://github.com/refraction-networking/utls/blob/aa6edf4b11af/u_parrots.go)
   uses `0x44cd`; and
-- ECH GREASE when no real ECHConfigList is available.
+- ECH GREASE enabled orthogonally (BoringSSL sends GREASE whenever no real
+  ECHConfig is selected, including when a valid `ECHConfigList` offers no
+  supported parameters).
 
 Other `utls_imitate` names warn and use this profile. `tls_implementation = "tls"`
 keeps the ordinary BoringSSL ClientHello. Neither setting promises complete
@@ -477,15 +479,29 @@ browser identity.
 
 ### ECH and certificate pins
 
-A node can provide a static ECHConfigList inline or by file. Invalid explicit
-configuration fails registry construction. A server-side `ECH_REJECTED` is
+A node can provide a static Base64-encoded RFC 9849 `ECHConfigList` inline
+(`ech_config`) or by file (`ech_config_path`). `honk-config` performs Base64
+decoding (max 65,537 decoded bytes) and zero-allocation RFC 9849 structural
+validation matching BoringSSL's `ssl_is_valid_ech_config_list` at `Node`
+admission for inline values; TCP TLS and QUIC run the same validator on file
+load and registry preflight (`Node::uses_tls()`, covering QUIC, AnyTLS, and
+ordinary non-REALITY TLS while REALITY ignores ordinary TLS pins and ECH). On
+the QUIC crypto path, `BoringQuicClientConfig::new` fast-fails malformed lists
+with the zero-allocation structural validator before `SslContextBuilder` and
+also validates authoritatively against BoringSSL before `start_session`, so
+malformed bytes fail closed for every caller. A server-side `ECH_REJECTED` is
 fail-closed; offered retry configs are logged but not persisted.
 
-When only ECH discovery is enabled, the connector queries DNS HTTPS records at
-connect time through the bootstrap path. Positive results follow a bounded
-record TTL and negative results cache for five minutes. Discovery is
-best-effort and fail-open: a lookup failure means no real ECH for that
-connection, while Chrome mode can still send ECH GREASE.
+When only ECH discovery is enabled (`uses_ech_discovery()`, shared by TCP TLS
+and QUIC with `node.tls_server_name()`), the connector queries DNS HTTPS
+records at connect time through the bootstrap path. Positive results are
+structurally validated before caching under a bounded record TTL; malformed
+HTTPS RR `ech` payloads are ignored at `DEBUG` and negatively cached for five
+minutes, matching lookup misses. Discovery is best-effort and fail-open: a
+lookup failure or malformed record means no real ECH for that connection. With
+a Chromium fingerprint, both TCP TLS and QUIC enable ECH GREASE orthogonally
+to `set_ech_config_list`, so BoringSSL still sends GREASE when discovery
+yields nothing or a valid `ECHConfigList` offers no supported parameters.
 
 `pinSHA256` (`tls_pin_sha256`) compares the SHA-256 digest of the leaf certificate and replaces
 both PKI chain validation and hostname validation. An invalid pin fails closed.
@@ -974,13 +990,22 @@ competing quic-go datagram reader that deterministically consumes the first Hyst
 
 Hysteria2 follows sing-quic's lazy TCP setup: dial returns after opening the bi stream, the first write merges the request and payload, and the first read validates/strips the response, saving one RTT.
 
-`salamander.rs` implements self-contained Salamander obfuscation: it prefixes
-each wire datagram with an 8-byte random salt and XORs the payload with repeated
+`salamander.rs` together with `salamander/linux.rs` implements self-contained
+Salamander obfuscation and batch UDP I/O: it prefixes each wire datagram with an
+8-byte random salt and XORs the payload with repeated
 `BLAKE2b-256(password || salt)`. Client-side port hopping
-(`hy2_port_hopping`/`hy2_hop_interval`) selects a configured destination port from
-the first send onward.
+(`hy2_port_hopping`/`hy2_hop_interval`) selects a configured destination port
+per outbound batch from the first send onward (with no hop mutex when disabled).
 The server must DNAT the range to its listener. Receive metadata rewrites the
-reply source port to the nominal remote port so QUIC sees one stable peer.
+reply source port to the nominal remote port so QUIC sees one stable peer. On
+Linux, `salamander/linux.rs` reuses `quinn::udp::UdpSocketState` (initialized on
+a temporary probe socket so the traffic socket keeps its original fragmentation
+and mark options) for `recvmmsg` receives and GSO `sendmsg` batches capped at
+both 16 segments and 65,507 wire bytes, latching down to single-packet I/O with
+a warning on runtime GSO or `recvmmsg` failure. Shared `quic/defrag.rs` writes
+reassembled payloads directly into the caller's receive buffer, keeping
+single-fragment `Bytes` zero-copy while copying multi-fragment entries into
+compact owned buffers so shared receive slabs never bypass the per-session cap.
 
 quinn's 1.25 MiB limits streams to ~12.5MB/s per 100ms RTT. The connection window
 also budgets memory; slow consumers buffer ~3× it. It starts at 8 MiB and honk's

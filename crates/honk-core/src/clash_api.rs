@@ -476,9 +476,12 @@ fn build_group_proxy_info(
     let mut history: Vec<serde_json::Value> = Vec::new();
     for name in &node_names {
         // Member tags may name sub-groups; only real nodes carry samples.
-        let sample = group_manager
-            .node_by_name(name)
-            .and_then(|n| alive_set.get_last_real_sample(n.id, ProbeDomain::Tcp, IpVersion::V4));
+        let sample = group_manager.node_by_name(name).and_then(|n| {
+            alive_set
+                .tcp_alive_any_measured(n.id)
+                .then(|| alive_set.get_last_real_sample(n.id, ProbeDomain::Tcp, IpVersion::V4))
+                .flatten()
+        });
         if let Some((latency, at)) = sample {
             history.push(delay_history_entry(latency.as_millis() as u64, at));
         }
@@ -501,15 +504,21 @@ fn build_group_proxy_info(
 ///
 /// Includes the per-node delay history (clash `{time, delay}` shape) so
 /// dashboards can render per-node latencies — group members included.
+/// `alive` is the TCP health of the address families that have a result,
+/// so a single-stack node reads as its one family.
 fn build_node_proxy_info(node: &Node, alive_set: &AliveDialerSet) -> serde_json::Value {
+    let alive = alive_set.tcp_alive_any_measured(node.id);
     let mut info = serde_json::json!({
         "name": node.name,
         "type": clash_protocol_type(node.protocol()),
         "udp": true,
+        "alive": alive,
         "history": [],
     });
-    if let Some((latency, at)) =
-        alive_set.get_last_real_sample(node.id, ProbeDomain::Tcp, IpVersion::V4)
+    // An isolated/dead node must not keep showing its last latency.
+    if alive
+        && let Some((latency, at)) =
+            alive_set.get_last_real_sample(node.id, ProbeDomain::Tcp, IpVersion::V4)
     {
         let ms = latency.as_millis() as u64;
         info["history"] = serde_json::json!([delay_history_entry(ms, at)]);
@@ -1410,7 +1419,10 @@ fn spawn_connection_sampler(
 async fn delete_connections(State(s): State<Arc<ClashState>>) -> StatusCode {
     let summary = s
         .connection_tracker
-        .close_matching(None, None, usize::MAX)
+        .close_matching(
+            &crate::connection_tracker::ConnectionFilter::default(),
+            usize::MAX,
+        )
         .await
         .expect("all current tracked entries fit usize");
     if summary.failed {

@@ -30,7 +30,7 @@ Source administration requires a captured `.dae` startup. Writes additionally re
 | GET | `/api/v1/runtime/outbounds` | Full-width per-kind outbound counters from the shared statistics lifetime. |
 | GET | `/api/v1/runtime/memory` | Actual process RSS and available cgroup-v2 readings; unknown values are null. |
 | GET | `/api/v1/runtime/traffic/history`, `/api/v1/runtime/memory/history` | Bounded samples; optional `window_seconds` and `max_points`, each 1–600 and default 600. |
-| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&limit=100&detail=summary\|full` | Visible active userspace connections; `src` is an optional IP literal without port. |
+| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | Visible active userspace connections; `src` is an optional IP literal without port, `mac` an optional source MAC address. |
 | GET | `/api/v1/flows`, `/api/v1/flows/{flow_id}` | Active and retained terminal userspace decisions; detail includes the source-recorded trace. |
 | GET | `/api/v1/nodes` | Stable node IDs, current direct group membership/provenance and qualified measurements. |
 | POST | `/api/v1/nodes` | Create a main-source node from `{name,link}`; 201 only after activation. |
@@ -77,12 +77,15 @@ Admitted anonymous loopback requests read the same connection data as bearer-aut
 | `detail` | `summary` | `summary` omits `src`, `dst` and `domain`; `full` includes them. Unknown domains are null. |
 | `type` | `all` | `all`, `tcp`, `udp` |
 | `limit` | 100 | 1–1000, shared by TCP and UDP |
+| `mac` | — | Source MAC address in colon, hyphen, dot or bare hex form (case-insensitive); matches only rows whose `src_mac` is equal. |
 
 Full detail does not grant elevated permissions. The API rejects unknown parameters and repeated single-value parameters.
 
 Filters apply before totals and the combined limit. Totals include all matching visible rows. Rows appear newest registered first, with lexical ID tie-breaking.
 
 IPv4-mapped IPv6 sources compare as IPv4.
+
+`src_mac` appears with either detail: the client's MAC address in lower-case colon form, or null when none was captured. It is the source address of the flow's first Ethernet frame: a LAN client's address, or the router's own interface address for traffic the router sends. Non-Ethernet interfaces and flows without an eBPF handoff, such as LAN UDP/53 routed to a `must` group, report null. The `mac` filter accepts the forms of the routing [`mac(...)`](routing.md#condition-functions) condition in any case and matches only rows whose `src_mac` is equal; with `src` both must match.
 
 Connection `outbound` is the routing-time group/action, not a current leaf or a reconstructed selection. With recording enabled, `flow_id`, captured root-first group/leaf IDs, first-observation UTC and domain provenance link to retained evidence. Missing/evicted evidence remains unknown.
 
@@ -1232,7 +1235,7 @@ Closing/Failed is not fabricated Gone/404. Absent IDs or captured owners replace
 
 Unconfirmed retirement returns 503. Closing one shared XUDP view does not kill its carrier or siblings.
 
-Bulk DELETE accepts `type=all|tcp|udp`, optional source IP `src`, and `all=true|false`. Without a narrowing type/source filter, `all=true` is required. It snapshots the live set once and rejects more than 1000 matches with 413 before closing anything.
+Bulk DELETE accepts `type=all|tcp|udp`, optional source IP `src`, optional source MAC `mac`, and `all=true|false`. Without a narrowing type, source or MAC filter, `all=true` is required. It snapshots the live set once and rejects more than 1000 matches with 413 before closing anything.
 
 Success returns `{closed,skipped}`. Vanished rows do not count as closed, and non-closable rows are skipped. A retirement failure returns 503 after every selected close has finished, with the `{closed,skipped}` counts in `error.details`.
 
@@ -1285,7 +1288,7 @@ The table follows the router in `crates/honk-core/src/clash_api.rs`.
 | GET | `/configs` | Return the current mode, the implemented Clash-compatible configuration snapshot, and safe active-generation diagnostics under `honk-diagnostics`. |
 | PUT | `/configs` | Compatibility no-op; accepts the request and returns `204 No Content`. |
 | PATCH | `/configs` | Set `mode` to `Rule`, `Global`, or `Direct`; matching is case-insensitive. |
-| GET | `/proxies` | Return every node and group plus the synthetic `GLOBAL` selector. |
+| GET | `/proxies` | Return every node and group plus the synthetic `GLOBAL` selector. Node objects include boolean `alive`: the TCP health of the address families that have a measured result, so an unmeasured node is `false` and a single-stack node reflects its one family. |
 | GET | `/proxies/{name}` | Return one node, group, or `GLOBAL` selector. |
 | PUT | `/proxies/{name}` | Select a direct member of a Selector group with `{"name":"member"}`; also mutates the synthetic `GLOBAL` selector. Automatic groups, including Score, reject writes. |
 | GET | `/proxies/{name}/delay` | Run an on-demand proxied delay test against the caller's `?url=` for a node or group. Already-warm transports are reused; every cold reusable session or QUIC client is warmed in a throwaway runtime before timing. |

@@ -224,21 +224,23 @@ const fn probe_failure_threshold(domain: ProbeDomain) -> u32 {
 }
 
 /// Returns the failure threshold for traffic-based health checks.
-/// Matches Go thresholds:
-///   TCP traffic = 10 (balance fast discovery with noise resilience)
-///   UDP Data traffic = 50 (protect long-lived UDP flows from transient flips)
-///   DNS UDP traffic = 3 (DNS failures from real user traffic)
-const fn traffic_failure_threshold(domain: ProbeDomain) -> u32 {
-    match domain {
-        ProbeDomain::Tcp => 10,
-        ProbeDomain::DnsUdp => 3,
-        ProbeDomain::DataUdp => 50,
-    }
+///
+/// Three consecutive real-traffic failures with no success in between
+/// isolate the node (alive = false) in every domain: one or two failures
+/// can be a transient glitch or a target-side reset, and any success
+/// resets the streak, so a healthy node never accumulates to three.
+/// Recovery is left to the health-check probe, whose first success
+/// revives the node.
+const fn traffic_failure_threshold(_domain: ProbeDomain) -> u32 {
+    3
 }
 
 #[derive(Debug, Clone)]
 struct PerProtocolState {
     alive: bool,
+    /// A probe or traffic outcome has reached this state; a fresh state's
+    /// `alive: true` is only the optimistic default.
+    measured: bool,
     /// Probe-based consecutive failures.
     consecutive_failures: u32,
     /// Probe-based consecutive successes (for recovery hysteresis).
@@ -256,6 +258,7 @@ impl PerProtocolState {
     /// (shared by all probe/traffic success paths).
     fn reset_on_success(&mut self) {
         self.alive = true;
+        self.measured = true;
         self.consecutive_failures = 0;
         self.consecutive_successes = 0;
         self.traffic_failures = 0;
@@ -263,8 +266,11 @@ impl PerProtocolState {
         self.cooldown_until = Instant::now();
     }
 
+    /// A fresh, never-measured state is not clean, so the first success
+    /// still records `measured`.
     fn is_clean_alive(&self) -> bool {
-        self.alive
+        self.measured
+            && self.alive
             && self.consecutive_failures == 0
             && self.consecutive_successes == 0
             && self.traffic_failures == 0
@@ -274,6 +280,7 @@ impl PerProtocolState {
     fn new() -> Self {
         Self {
             alive: true,
+            measured: false,
             consecutive_failures: 0,
             consecutive_successes: 0,
             traffic_failures: 0,
@@ -814,6 +821,21 @@ impl AliveDialerSet {
             .read()
             .get(&node_id)
             .is_none_or(|s| s[idx].alive)
+    }
+
+    /// TCP liveness across address families: alive when any family with a
+    /// probe or traffic outcome is alive, or when no family has one yet.
+    pub fn tcp_alive_any_measured(&self, node_id: Uuid) -> bool {
+        let states = self.states.read();
+        let Some(states) = states.get(&node_id) else {
+            return true;
+        };
+        let mut measured = [IpVersion::V4, IpVersion::V6]
+            .into_iter()
+            .map(|ipver| &states[alive_index(ProbeDomain::Tcp, ipver)])
+            .filter(|state| state.measured)
+            .peekable();
+        measured.peek().is_none() || measured.any(|state| state.alive)
     }
 
     /// Get (or create) the `DialerCollection` for a given node and domain index.

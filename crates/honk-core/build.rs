@@ -50,12 +50,25 @@ fn emit_version() {
     // can publish a clean tag string even when git describe would yield a
     // counted commit like v0.1.0-beta.6-N-g<hash>. A release ref disambiguates
     // multiple tags pointing at the same commit.
+    // The override is a plain version string, not a ref: take it as-is. The
+    // refs/tags/ strip below only applies to GITHUB_REF; the old chain ran
+    // it over the override too, so "v0.2.3-rc.3" was silently dropped and
+    // git describe won (v0.2.2-rc.5-32-g267456c3 on 6.12-rc, which has no
+    // v0.2.3 tag).
     let version = std::env::var("HONK_VERSION_OVERRIDE")
         .ok()
         .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var("GITHUB_REF").ok())
-        .and_then(|reference| reference.strip_prefix("refs/tags/").map(str::to_string))
-        .filter(|tag| !tag.is_empty())
+        .map(|v| {
+            v.strip_prefix("refs/tags/")
+                .map(str::to_string)
+                .unwrap_or(v)
+        })
+        .or_else(|| {
+            std::env::var("GITHUB_REF")
+                .ok()
+                .and_then(|reference| reference.strip_prefix("refs/tags/").map(str::to_string))
+                .filter(|tag| !tag.is_empty())
+        })
         .or_else(|| git_output(&["describe", "--tags", "--always", "--match", "v*"]))
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     println!("cargo:rustc-env=HONK_VERSION={version}");

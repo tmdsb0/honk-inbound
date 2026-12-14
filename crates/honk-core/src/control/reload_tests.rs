@@ -4388,6 +4388,7 @@ async fn node_death_closes_tracked_connection() {
             crate::connection_tracker::ConnectionEntry {
                 id: uuid::Uuid::new_v4().to_string(),
                 source: "172.20.1.20:50000".into(),
+                src_mac: None,
                 destination: "1.1.1.1:443".into(),
                 proxy: proxy.to_string(),
                 #[cfg(feature = "native-api")]

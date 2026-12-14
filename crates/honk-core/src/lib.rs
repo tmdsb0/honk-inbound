@@ -40,6 +40,10 @@ mod sysctl;
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    /// Minimal RFC 9849 `0xfe0d` ECHConfigList accepted by honk-config and BoringSSL.
+    pub(crate) const VALID_ECH_CONFIG_B64: &str =
+        "AD7+DQA6AQAgACBCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQgAEAAEAAUALZXhhbXBsZS5jb20AAA==";
+
     pub(crate) fn run_exact_in_child(env: &str, name: &str) -> bool {
         if std::env::var(env).as_deref() == Ok(name) {
             return false;

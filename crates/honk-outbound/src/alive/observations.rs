@@ -296,7 +296,7 @@ impl AliveDialerSet {
         // between them must block (its `write()` waits for this `read()`), so
         // a stale ticket cannot write to a replaced node. Lock order matches
         // `register_node` (registered, then states).
-        let revived = self.record_probe_latency_state(ticket.node, domain, ipver, latency, false);
+        let revived = self.record_probe_latency_state(ticket.node, domain, ipver, latency);
         // Notifications run unlocked, as in `apply_probe_result`: the
         // callback below re-reads `registered`, which would deadlock under
         // this guard when a writer is queued.
@@ -819,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_probe_latency_counts_toward_dead_node_recovery() {
+    fn manual_probe_latency_revives_dead_node() {
         let set = AliveDialerSet::new();
         let node = Uuid::from_u128(1);
         set.enable_health_history();
@@ -836,18 +836,8 @@ mod tests {
         ));
         assert_eq!(
             set.get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4),
-            None,
-            "one success must not revive a dead node"
-        );
-        assert!(set.record_manual_probe_latency(
-            &ticket,
-            ProbeDomain::Tcp,
-            IpVersion::V4,
-            Duration::from_millis(20),
-        ));
-        assert_eq!(
-            set.get_moving_average(node, ProbeDomain::Tcp, IpVersion::V4),
-            Some(Duration::from_millis(20))
+            Some(Duration::from_millis(10)),
+            "one success revives a dead node"
         );
     }
 
@@ -878,20 +868,10 @@ mod tests {
             IpVersion::V4,
             Duration::from_millis(10),
         ));
-        assert!(
-            calls.lock().unwrap().is_empty(),
-            "one success must not revive a dead node"
-        );
-        assert!(set.record_manual_probe_latency(
-            &ticket,
-            ProbeDomain::Tcp,
-            IpVersion::V4,
-            Duration::from_millis(20),
-        ));
         assert_eq!(
             calls.lock().unwrap().as_slice(),
             &[(0u8, 0u32, 0u32, true)],
-            "the second success revives the node and must notify"
+            "one success revives the node and must notify"
         );
     }
 }

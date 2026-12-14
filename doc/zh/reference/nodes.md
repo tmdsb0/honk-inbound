@@ -115,8 +115,8 @@ Node 模型包含下列字段。分享链接从协议方案、用户信息、地
 | `tls_alpn` | string[] | `[]` | AnyTLS 与 TCP Trojan/VMess/VLESS 的结构化普通裸 TCP TLS ALPN。XHTTP 将省略或 `h2` 规范化为 `["h2"]`，包括 REALITY 和显式明文 H2；其他关闭 TLS、REALITY、WS/gRPC、QUIC override 仍不支持。TUIC 保留 `tuic_alpn`。 |
 | `skip_cert_verify` | bool | `false` | 跳过证书校验；`allowInsecure`、`allow_insecure` 与 `insecure` 的有效声明必须一致，安全影响见下文 |
 | `ech_enabled` | bool | `false` | 存在静态 ECH 配置，或 `ech=1`/`true` |
-| `ech_config` | string? | null | 来自 `ech_config` 或 `echconfig` 的 Base64 ECHConfigList |
-| `ech_config_path` | string? | null | 结构化 loader 中指向 base64 ECHConfigList 的路径；不是分享链接查询参数 |
+| `ech_config` | string? | null | 来自 `ech_config`、`echconfig` 或 `ech=<base64>` 的 Base64 编码 RFC 9849 `ECHConfigList`（解码后最多 65,537 字节） |
+| `ech_config_path` | string? | null | 结构化 loader 中指向 Base64 编码 RFC 9849 `ECHConfigList` 的路径；不是分享链接查询参数 |
 | `reality_public_key` | string? | null | 来自 `pbk` 的 REALITY X25519 公钥 |
 | `reality_short_id` | string? | null | 来自 `sid` 的 REALITY short ID |
 | `reality_spider_x` | string? | null | 存储的 `spx`；REALITY 链接默认设为 `/` |
@@ -130,8 +130,9 @@ Node 模型包含下列字段。分享链接从协议方案、用户信息、地
 | `hy2_up_mbps` / `hy2_down_mbps` | u32? | null | Hysteria2 brutal 发送端/接收端带宽提示 |
 | `hy2_port_hopping` / `hy2_hop_interval` | string? / u64? | null | Hysteria2 `mport` 列表与 `mhop` 秒数；默认间隔为 30 秒；配置值的下限为 5 秒 |
 | `hy2_init_stream_recv_window` / `hy2_init_conn_recv_window` | u64? | null | Hysteria2 QUIC 接收窗口；有效默认值为 8 MiB / 8 MiB，应用读取足够快时 conn 窗口自动增长至最多 32 MiB（conn 窗口同时是每连接内存预算，慢消费者最多缓冲约 3 倍该值） |
-| `hy2_disable_mtu_discovery` | bool? | null | Hysteria2 `disablePathMTUDiscovery` |
-| `quic_mtu` | u16? | null | 来自 `mtu` 的 QUIC UDP 载荷大小。通告的接收大小默认 1252，范围为 1200–65527。发送 MTU 从 1200 开始，通过路径 MTU 发现增长。显式 `mtu` 同时设置初始发送 MTU 和发现上限。大于 1252 时在常规套接字上启用 GSO，但不包括 Hysteria2 混淆/跳端口套接字。`HONK_QUIC_GSO=0` 强制关闭 GSO。 |
+| `hy2_disable_mtu_discovery` | bool? | null | Hysteria2 上 `quic_disable_mtu_discovery` 的兼容别名；同时提供两者时必须一致。Hysteria2 输出为 true 时同时写两个键。 |
+| `quic_disable_mtu_discovery` | bool? | null | 为 Hysteria2、TUIC 和 Juicity 关闭 QUIC 路径 MTU 发现。省略、null 或 false 时保持发现开启，发送 MTU 从 1200 开始，可增长至显式 `quic_mtu` 上限；true 时停止 PMTU 探测。不兼容协议会按常规规则剥离该字段并告警。分享链接依次检查 `disablePathMTUDiscovery`、`disable_mtu_discovery`、`disable-mtu-discovery`；只有 `1` 或 ASCII 大小写不敏感的 `true` 会关闭发现。 |
+| `quic_mtu` | u16? | null | 来自 `mtu` 的 QUIC UDP 载荷大小。通告的接收大小默认 1252，范围为 1200–65527。发送 MTU 从 1200 开始，通过路径 MTU 发现增长。显式 `mtu` 同时设置初始发送 MTU 和发现上限。大于 1252 时在常规套接字上启用 GSO；在 Linux 上也对 Hysteria2 混淆和跳端口套接字启用 GSO（受最多 16 个 segment 和 65,507 字节 UDP 批量上限双重限制，不支持时自动回退为单包发送）。`HONK_QUIC_GSO=0` 强制关闭 GSO。 |
 | `tls_pin_sha256` | string? | null | 来自 `pinSHA256` 或 `pin_sha256` 的叶证书 SHA-256 pin |
 | `tuic_uuid` / `tuic_password` | string? | null | TUIC 凭据；扁平字段须与别名 `username` / `password` 一致 |
 | `tuic_congestion` / `tuic_alpn` | string? | null | TUIC `congestion_control` 与逗号分隔的 `alpn` |
@@ -655,11 +656,23 @@ REALITY 不使用 CA 校验或 `skip_cert_verify`。目标 TLS 记录的缓冲�
 
 | 输入 | 行为 |
 | --- | --- |
-| `ech_config=<base64>` / `echconfig=<base64>` | 静态 ECHConfigList；隐含 `ech_enabled` 且优先 |
-| `ech_config_path` | 结构化 loader 文件路径；两者同时存在时 `ech_config` 优先 |
-| `ech=1` / `ech=true` | 没有静态配置时开启 DNS HTTPS-RR 发现 |
+| `ech_config=<base64>` / `echconfig=<base64>` | 静态 RFC 9849 `ECHConfigList`；隐含 `ech_enabled` 且优先于 `ech`。空值以及与 `ech=0`/`false` 的冲突会被拒绝。 |
+| `ech_config_path` | 结构化 loader 文件路径，指向 Base64 编码的 RFC 9849 `ECHConfigList`；两者同时存在时 `ech_config` 优先。 |
+| `ech=1` / `ech=true` | 没有静态配置时开启 DNS HTTPS-RR 发现。 |
+| `ech=0` / `ech=false` / `ech=` | 关闭 ECH。 |
+| `ech=<base64>` | 静态 RFC 9849 `ECHConfigList`；隐含 `ech_enabled`。`ech=https://...`、`ech=name+https://...` 等不支持的形式会拒绝该条目。 |
 
-静态配置会提供真实 ECH，ECH 被拒绝时握手 fail-closed。发现是尽力而为且 fail-open：找不到 ECHConfigList 时，握手不带真实 ECH 继续；`utls` 仍发送 ECH GREASE。发现使用 bootstrap resolver，未配置时使用系统首个 nameserver，并按域名缓存结果。同一组控制项也适用于 QUIC 协议。
+**破坏性变更：** 分享链接中无法识别的 `ech=...` 值（例如 `ech=https://...` 或 `ech=name+https://...` 这类解析器 URL 形式）现在会 fail-closed 拒绝该条目，不再像之前那样静默按禁用处理。
+
+分享链接的 ECH 查询参数（`ech_config`、`echconfig`、`ech`）在原始查询值中保留字面 `+`（`%2B` 等价于 `+`；`%20` 保持为空格）。优先级为 `ech_config` > `echconfig` > `ech`，同名键重复出现时取最后一个值。静态配置值会先去除首尾 ASCII 空白再存储，并在 `Node` admission 阶段完成单次 Base64 与 RFC 9849 线格式校验。
+
+`ech_config`、`echconfig` 和 `ech_config_path` 文件保存 Base64 编码的 RFC 9849 `ECHConfigList` 文本（标准或 URL-safe 均可，填充可选，解码后最多 65,537 字节；不能是原始二进制数据）。Base64 与 RFC 9849 结构化线格式均按 fail-closed 校验：内联 `ech_config` 在 `Node` admission 阶段校验，`ech_config_path` 在文件加载或预检阶段校验。读取、解码或语法错误都会拒绝该条目，不会回退到发现或明文 SNI。
+
+明文节点（非 QUIC、非 AnyTLS 且非 REALITY 的 `tls: false` 节点）携带活跃 ECH 字段时会被拒绝。REALITY 使用自己的握手流程并忽略普通 TLS pin 与 ECH（包括预检与离线校验阶段未使用的 `ech_config_path`），仅在使用 Chromium 指纹时发送 ECH GREASE。
+
+静态配置会提供真实 ECH；服务端拒绝 ECH 时，握手 fail-closed。发现走 bootstrap resolver，未配置时使用系统首个 nameserver，按域名缓存结果，并保持尽力而为且 fail-open：格式错误的 DNS HTTPS RR `ech` 载荷会被忽略并负缓存 5 分钟，既不缓存为有效值，也不导致握手失败。使用 Chromium 指纹时，只要没有选中受支持的真实 ECH 参数，ECH GREASE 就会保持开启，包括发现未返回结果或有效 `ECHConfigList` 不含受支持参数的情况。
+
+QUIC 与 AnyTLS 节点即使 `tls` 为 `false`，也与普通非 REALITY TCP TLS 共用相同的 `Node::uses_tls()` 预检与离线依赖校验（原生离线校验仅在满足 `node.uses_tls()` 且未设置内联 `ech_config` 时授权已生效节点上的 `ech_config_path`）；QUIC 协议还与 TCP TLS 共用 `uses_ech_discovery()` 判定与 `tls_server_name()`。
 
 ## 链式代理与 MASQUE 节点
 

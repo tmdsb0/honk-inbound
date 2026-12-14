@@ -508,6 +508,30 @@ fn test_alive_set_per_protocol() {
 }
 
 #[test]
+fn tcp_alive_any_measured_reports_only_measured_tcp_families() {
+    let set = AliveDialerSet::new();
+    let node = id(2);
+    // Never probed: optimistic, matching mihomo's default.
+    assert!(set.tcp_alive_any_measured(node));
+
+    // An IPv4-only node never gets a V6 result, so V4 alone decides.
+    set.report_unavailable_forced(node, ProbeDomain::Tcp, IpVersion::V4);
+    assert!(!set.tcp_alive_any_measured(node));
+    set.report_available_traffic(node, ProbeDomain::Tcp, IpVersion::V4);
+    assert!(set.tcp_alive_any_measured(node));
+
+    // Dual-stack: one dead family does not hide the live one.
+    let dual = id(3);
+    set.report_available_traffic(dual, ProbeDomain::Tcp, IpVersion::V4);
+    set.report_unavailable_forced(dual, ProbeDomain::Tcp, IpVersion::V6);
+    assert!(set.tcp_alive_any_measured(dual));
+
+    // Both families dead reads dead.
+    set.report_unavailable_forced(dual, ProbeDomain::Tcp, IpVersion::V4);
+    assert!(!set.tcp_alive_any_measured(dual));
+}
+
+#[test]
 fn available_traffic_fast_path_preserves_clean_state_and_resets_dirty_state() {
     let set = AliveDialerSet::new();
     let node = id(9);
@@ -596,6 +620,29 @@ fn test_traffic_failures_ignored_during_grace() {
         set.is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4),
         "traffic failures during grace must not kill the node"
     );
+}
+
+/// Three consecutive real-traffic failures isolate a node in every domain;
+/// a success in between resets the streak, and one probe success revives it.
+#[test]
+fn test_traffic_failures_isolate_after_three() {
+    for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        let set = AliveDialerSet::new();
+        // Unregistered → outside the grace period, failures count immediately.
+        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        assert!(set.is_alive_for(id(1), domain, IpVersion::V4));
+        // A success breaks the streak.
+        set.report_available_traffic(id(1), domain, IpVersion::V4);
+        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        assert!(set.is_alive_for(id(1), domain, IpVersion::V4));
+        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        assert!(!set.is_alive_for(id(1), domain, IpVersion::V4));
+        // Recovery is the health check's job: one probe success revives.
+        set.record_probe_latency(id(1), domain, IpVersion::V4, Duration::from_millis(5));
+        assert!(set.is_alive_for(id(1), domain, IpVersion::V4));
+    }
 }
 
 #[test]
@@ -2175,10 +2222,7 @@ fn test_stopped_node_probes_on_slow_cadence_and_recovers() {
     }
     assert!(set.should_probe(id(1), idx_domain, IpVersion::V4));
 
-    // Recovery hysteresis still applies: two consecutive successes revive
-    // the node and clear the stopped flag.
-    set.record_probe_latency(id(1), idx_domain, IpVersion::V4, Duration::from_millis(50));
-    assert!(!set.is_alive_for(id(1), idx_domain, IpVersion::V4));
+    // One successful probe revives the node and clears the stopped flag.
     set.record_probe_latency(id(1), idx_domain, IpVersion::V4, Duration::from_millis(50));
     assert!(set.is_alive_for(id(1), idx_domain, IpVersion::V4));
     assert!(!set.is_probe_stopped(id(1), idx_domain, IpVersion::V4));
@@ -4897,7 +4941,6 @@ fn wake_staleness_clears_only_when_a_probe_refreshes_the_data() {
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(10),
-        false,
     );
     assert!(!set.is_stale(c));
 }

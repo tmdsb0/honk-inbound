@@ -412,6 +412,54 @@ async fn udp_exchange_accepts_only_the_reply_matching_the_query() {
     );
 }
 
+/// The first query is dropped (only mismatched replies come back, continuously);
+/// the exchange must retransmit on its absolute schedule and accept the answer
+/// to the retransmitted query.
+#[tokio::test]
+async fn udp_exchange_retransmits_after_dropped_query_despite_spoofed_packets() {
+    let good = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77));
+    let spoofed = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        let (n1, p1) = server.recv_from(&mut buf).await.unwrap();
+        let (q1, t0) = (buf[..n1].to_vec(), tokio::time::Instant::now());
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        let (n2, p2) = loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    for reply in mismatched_replies(&q1, spoofed) {
+                        let _ = server.send_to(&reply, p1).await;
+                    }
+                }
+                received = server.recv_from(&mut buf) => break received.unwrap(),
+            }
+        };
+        let delay = t0.elapsed();
+        assert_eq!((p2, &buf[..n2]), (p1, q1.as_slice()));
+        server
+            .send_to(&addr_response(&buf[..n2], &[good]), p2)
+            .await
+            .unwrap();
+        delay
+    });
+    let resolver = BootstrapResolver::parse(&format!("udp://{addr}")).unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        resolver.query_raw("node.example.com", 1, None),
+    )
+    .await
+    .expect("retransmit recovers the dropped query")
+    .unwrap();
+    assert_eq!(parse_answers(&response, 1).unwrap(), vec![good]);
+    let delay = peer.await.unwrap();
+    assert!(
+        delay >= Duration::from_millis(350) && delay < Duration::from_millis(1000),
+        "retransmit arrived after {delay:?}, expected the 400ms offset"
+    );
+}
+
 /// Build a DNS response carrying one HTTPS (65) answer for the query's
 /// question, with the given priority and `ech` SvcParam (or none).
 fn make_https_response(query: &[u8], priority: u16, ech: Option<&[u8]>, ttl: u32) -> Vec<u8> {
