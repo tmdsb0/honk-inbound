@@ -22,6 +22,7 @@ pub(crate) mod operations;
 mod pages;
 pub(crate) mod probes;
 pub(crate) mod providers;
+mod restart;
 pub(crate) mod routing;
 pub(crate) mod secrets;
 mod security;
@@ -80,6 +81,7 @@ pub struct NativeState {
     backend: Arc<RwLock<Box<dyn crate::ebpf::EbpfBackend>>>,
     datapath_flags: Option<crate::mode::DatapathFlagsHandle>,
     control_tx: tokio::sync::mpsc::Sender<crate::control::ControlCommand>,
+    restart: Arc<restart::RestartTrigger>,
     runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     proxy_registry: Arc<crate::proxy::ProxyRegistry>,
     phase: watch::Receiver<EnginePhase>,
@@ -188,6 +190,7 @@ impl NativeState {
             backend: control.ebpf_handle(),
             datapath_flags: control.datapath_flags_handle(),
             control_tx: control.command_sender(),
+            restart: restart::RestartTrigger::new(control.command_sender()),
             runtime_registry: control.runtime_registry(),
             proxy_registry: control.proxy_registry(),
             started_at,

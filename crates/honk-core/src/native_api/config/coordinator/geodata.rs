@@ -167,6 +167,9 @@ impl Worker {
         };
         let mut stopping = self.stopping.clone();
         for (asset, urls) in plan.assets.iter().zip(&plan.urls) {
+            if let Some(sources) = &plan.sources {
+                sources.set_progress("downloading", Some(asset.kind));
+            }
             // Shutdown must not wait out `DOWNLOAD_LIMIT`; nothing is written yet.
             let result = tokio::select! {
                 biased;
@@ -195,6 +198,9 @@ impl Worker {
                 bytes,
             });
             fetched.push(origin);
+        }
+        if let Some(sources) = &plan.sources {
+            sources.set_progress("applying", None);
         }
         let service = Arc::clone(&self.service);
         let store = self.store.clone();

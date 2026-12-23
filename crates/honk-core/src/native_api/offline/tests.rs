@@ -478,6 +478,70 @@ fn external_hosts_require_active_authorization_including_symlink_targets() {
     );
 }
 
+#[test]
+fn ech_is_bounded_and_inline_material_wins_without_opening_a_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut loaded = fixture(
+        temp.path(),
+        "node { tls: 'trojan://credential@127.0.0.1:443#tls' }",
+    );
+    let ech = temp.path().join("private.ech");
+    let tls = loaded.config.nodes[0].tls_mut().unwrap();
+    tls.ech_config_path = Some(ech.to_string_lossy().into_owned());
+    loaded.config.nodes[0].id = loaded.config.nodes[0].derive_id();
+    let active = loaded.config.clone();
+    let node = format!(
+        "nodes[{}].ech_config_path",
+        active
+            .nodes
+            .iter()
+            .position(|node| node.name == "tls")
+            .unwrap()
+            + 1
+    );
+    let error = admit(loaded.clone(), &active).err().unwrap();
+    assert_eq!(error.diagnostic.code, "missing-offline-dependency");
+    assert_eq!(error.diagnostic.setting.to_string(), node);
+    fs::write(&ech, "not base64!!").unwrap();
+    let error = admit(loaded.clone(), &active).err().unwrap();
+    assert_eq!(error.diagnostic.code, "invalid-tls-config");
+    assert_eq!(error.diagnostic.setting.to_string(), node);
+    assert!(!error.to_string().contains("credential"));
+    assert!(!error.to_string().contains("private.ech"));
+    let text = format!("{}\n", crate::test_support::VALID_ECH_CONFIG_B64);
+    fs::write(&ech, &text).unwrap();
+    let admitted = admit(loaded.clone(), &active).unwrap();
+    assert_eq!(admitted.dependencies[0].bytes, text.len());
+    assert_eq!(
+        admitted.dependencies,
+        admitted
+            .recapture_dependencies(
+                &active,
+                Path::new(&active.global.data_dir),
+                SourceLimits::default(),
+                &[],
+            )
+            .unwrap()
+    );
+    fs::remove_file(&ech).unwrap();
+    loaded.config.nodes[0].tls_mut().unwrap().ech_config =
+        Some(crate::test_support::VALID_ECH_CONFIG_B64.into());
+    loaded.config.nodes[0].id = loaded.config.nodes[0].derive_id();
+    let admitted = admit(loaded, &active).unwrap();
+    assert!(admitted.dependencies.is_empty());
+    assert!(
+        admitted
+            .recapture_dependencies(
+                &active,
+                Path::new(&active.global.data_dir),
+                SourceLimits::default(),
+                &[],
+            )
+            .unwrap()
+            .is_empty()
+    );
+}
+
 fn cache_body(
     data_dir: &Path,
     subscription: &honk_config::subscription::Subscription,
@@ -662,13 +726,11 @@ fn cached_presence_and_rebased_active_semantics_are_both_required() {
             .iter()
             .any(|node| node.name == "cached")
     );
-    assert_eq!(
-        admit(loaded.clone(), &active)
-            .err()
-            .unwrap()
-            .diagnostic
-            .code,
-        "invalid-tls-config"
+    let rejected = admit(loaded.clone(), &active).err().unwrap().diagnostic;
+    assert_eq!(rejected.code, "invalid-config-value");
+    assert!(
+        rejected.setting.to_string().ends_with("tls_pin_sha256"),
+        "{rejected:?}"
     );
     active.nodes[0].tls_mut().unwrap().pin_sha256 = None;
     active.nodes[0].id = active.nodes[0].derive_id();

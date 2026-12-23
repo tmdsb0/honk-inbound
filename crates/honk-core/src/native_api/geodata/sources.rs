@@ -429,6 +429,15 @@ pub(crate) struct Fetched {
     pub(crate) group: Option<String>,
 }
 
+/// Where a running update is, for the panel's progress line. Memory only:
+/// a restart mid-update leaves no stale progress behind.
+#[derive(Clone, Copy)]
+pub(crate) struct Progress {
+    pub(crate) stage: &'static str,
+    pub(crate) asset: Option<&'static str>,
+    pub(crate) started_at: SystemTime,
+}
+
 #[derive(Default)]
 struct Status {
     last_checked_at: Option<SystemTime>,
@@ -438,6 +447,7 @@ struct Status {
     failures: u32,
     schedule_unavailable: bool,
     fetched: [Option<Fetched>; 2],
+    progress: Option<Progress>,
 }
 
 impl Status {
@@ -776,10 +786,24 @@ impl Sources {
     /// Records a finished attempt, manual or automatic; `replaced` when it
     /// changed a loaded file. A status the state db cannot store is kept in
     /// memory and logged.
+    /// Publishes where the running update is; `record` clears it.
+    pub(crate) fn set_progress(&self, stage: &'static str, asset: Option<&'static str>) {
+        let mut status = self.status.lock();
+        let started_at = status
+            .progress
+            .map_or_else(SystemTime::now, |progress| progress.started_at);
+        status.progress = Some(Progress {
+            stage,
+            asset,
+            started_at,
+        });
+    }
+
     pub(crate) fn record(&self, outcome: Result<(Vec<Fetched>, bool), String>) {
         let now = SystemTime::now();
         let stored = {
             let mut status = self.status.lock();
+            status.progress = None;
             status.last_checked_at = Some(now);
             match outcome {
                 Ok((fetched, replaced)) => {
@@ -847,6 +871,15 @@ impl Sources {
                 "code": code,
                 "message": "Geodata update did not complete successfully",
                 "details": null,
+            })),
+            "progress": status.progress.map(|progress| json!({
+                "stage": progress.stage,
+                "asset": progress.asset,
+                "started_at": timestamp(progress.started_at),
+                "elapsed_seconds": progress
+                    .started_at
+                    .elapsed()
+                    .map_or(0, |elapsed| elapsed.as_secs()),
             })),
         })
     }

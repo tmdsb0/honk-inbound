@@ -1086,7 +1086,7 @@ fn test_hysteria2_auth_and_obfs_params() {
 
     // Port hopping and certificate pin.
     let node = Node::from_share_link(
-        "hysteria2://pass@example.com:443/?mport=20000-20010,30000&mhop=15&pinSHA256=aabbcc",
+        "hysteria2://pass@example.com:443/?mport=20000-20010,30000&mhop=15&pinSHA256=abababababababababababababababababababababababababababababababab",
     )
     .unwrap();
     assert_eq!(
@@ -1094,7 +1094,10 @@ fn test_hysteria2_auth_and_obfs_params() {
         Some("20000-20010,30000")
     );
     assert_eq!(node.hysteria2().unwrap().hop_interval, Some(15));
-    assert_eq!(node.tls().unwrap().pin_sha256.as_deref(), Some("aabbcc"));
+    assert_eq!(
+        node.tls().unwrap().pin_sha256.as_deref(),
+        Some("abababababababababababababababababababababababababababababababab")
+    );
 }
 
 #[test]
@@ -1114,11 +1117,83 @@ fn shadowrocket_hysteria2_peer_preserves_sni_and_identity() {
 }
 
 #[test]
+fn hysteria2_empty_pin_placeholder_keeps_certificate_verification() {
+    let base = "hysteria2://secret@example.com:443";
+    let original = Node::from_share_link(base).unwrap();
+    for query in ["pinSHA256=&insecure=0&allowInsecure=0", "pin_sha256="] {
+        let node = Node::from_share_link(&format!("{base}?{query}")).unwrap();
+        let tls = node.tls().unwrap();
+        assert_eq!(tls.pin_sha256, None);
+        assert!(!tls.skip_cert_verify);
+        assert_eq!(node.id, original.id);
+    }
+
+    let pin = "ab".repeat(32);
+    let node = Node::from_share_link(&format!("{base}?pinSHA256=&pin_sha256={pin}")).unwrap();
+    assert_eq!(
+        node.tls().unwrap().pin_sha256.as_deref(),
+        Some(pin.as_str())
+    );
+    let error = Node::from_share_link(&format!("{base}?pinSHA256=&pin_sha256=invalid"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("nodes.tls_pin_sha256"), "{error}");
+    let node = Node::from_share_link(&format!(
+        "{base}?pinSHA256={pin}&pinSHA256=&pin_sha256=invalid"
+    ))
+    .unwrap();
+    assert_eq!(
+        node.tls().unwrap().pin_sha256.as_deref(),
+        Some(pin.as_str())
+    );
+    let insecure = Node::from_share_link(&format!("{base}?pinSHA256=&insecure=1")).unwrap();
+    let tls = insecure.tls().unwrap();
+    assert_eq!(tls.pin_sha256, None);
+    assert!(tls.skip_cert_verify);
+}
+
+#[test]
+fn malformed_certificate_pin_rejects_tls_share_links() {
+    let colon = ["ab"; 32].join(":");
+    let node =
+        Node::from_share_link(&format!("trojan://pw@example.com:443?pinSHA256={colon}")).unwrap();
+    assert_eq!(
+        node.tls().unwrap().pin_sha256.as_deref(),
+        Some(colon.as_str())
+    );
+
+    let signed = format!(
+        "trojan://pw@example.com:443?pinSHA256=%2BA{}",
+        "B".repeat(62)
+    );
+    for link in [
+        "trojan://pw@example.com:443?pinSHA256=PRIVATE_PIN",
+        "trojan://pw@example.com:443?pin_sha256=abcd",
+        signed.as_str(),
+        "trojan://pw@example.com:443?pinSHA256=",
+        "trojan://pw@example.com:443?pinSHA256=%20",
+        "anytls://pw@example.com:443?pinSHA256=PRIVATE_PIN",
+        "hysteria2://pw@example.com:443?pinSHA256=PRIVATE_PIN",
+    ] {
+        let mut diagnostics = Vec::new();
+        let error =
+            Node::from_share_link_with_detailed_diagnostics(link, &mut diagnostics).unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-config-value", "{link}");
+        assert_eq!(
+            error.diagnostic.setting.to_string(),
+            "nodes.tls_pin_sha256",
+            "{link}"
+        );
+        assert!(!format!("{error:?} {diagnostics:?}").contains("PRIVATE_PIN"));
+    }
+}
+
+#[test]
 fn test_hysteria2_embedded_hop_ports() {
     // Official client style: the hop set lives in the authority; the first
     // entry becomes the nominal port.
     let node = Node::from_share_link(
-        "hysteria2://letmein@example.com:123,5000-6000/?insecure=1&obfs=salamander&obfs-password=gawrgura&pinSHA256=deadbeef&sni=real.example.com#cool-server",
+        "hysteria2://letmein@example.com:123,5000-6000/?insecure=1&obfs=salamander&obfs-password=gawrgura&pinSHA256=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef&sni=real.example.com#cool-server",
     )
     .unwrap();
     assert_eq!(node.port, 123);

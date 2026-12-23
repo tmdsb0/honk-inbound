@@ -28,6 +28,7 @@ Source administration requires a captured `.dae` startup. Writes additionally re
 | GET | `/api/v1/capabilities` | Implemented resources and request limits. |
 | GET | `/api/v1/runtime?detail=summary\|full` | Engine phase, accepted generation and independently timestamped visible userspace traffic. |
 | GET | `/api/v1/runtime/outbounds` | Full-width per-kind outbound counters from the shared statistics lifetime. |
+| POST | `/api/v1/runtime/restart` | Acknowledge, then gracefully shut the process down for the service manager to restart; empty body or `{}`. |
 | GET | `/api/v1/runtime/memory` | Actual process RSS and available cgroup-v2 readings; unknown values are null. |
 | GET | `/api/v1/runtime/traffic/history`, `/api/v1/runtime/memory/history` | Bounded samples; optional `window_seconds` and `max_points`, each 1–600 and default 600. |
 | GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | Visible active userspace connections; `src` is an optional IP literal without port, `mac` an optional source MAC address. |

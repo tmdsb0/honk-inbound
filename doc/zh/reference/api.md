@@ -41,6 +41,7 @@
 | PATCH | `/api/v1/groups/{groupId}/config` | 对可写 `.dae` 来源执行受限 JSON Patch，返回真实更新操作。 |
 | GET | `/api/v1/events` | 有界且需认证的 SSE，支持绑定过滤器的续传游标。 |
 | GET | `/api/v1/runtime/outbounds` | 共用计数生命周期内按 `kind/name` 区分的全宽出站计数。 |
+| POST | `/api/v1/runtime/restart` | 先确认，再优雅关停进程，由服务管理器拉起；正文留空或为 `{}`。 |
 | GET | `/api/v1/runtime/memory` | 实际进程 RSS 与可读的 cgroup v2 内存事实。 |
 | GET | `/api/v1/runtime/traffic/history`、`/api/v1/runtime/memory/history` | 可选 `window_seconds`、`max_points`，均默认 600、范围 1–600。 |
 | GET / PUT | `/api/v1/x-honk/runtime/mode` | 失败契约未完整固定，保持 `404 capability_not_supported`。 |

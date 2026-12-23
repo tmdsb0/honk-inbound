@@ -276,6 +276,26 @@ send 系统调用失败仍按既有行为把原始错误返回当前交换，不
 实现了引用归属，也不在该交换内重新发送；发送与等待响应共用一个绝对
 deadline。只有 socket-fatal 接收错误会停止池并结束其余等待者；重复目的地
 错误本身不证明 socket 已死亡。
+每个上游和地址族为当前地址保留最多四个可复用 socket，每个 socket 最多 1,024 个 pending 交换。pending 超过 768，或者发送前 ID/容量耗尽时，可以增加分片。整个进程包括退役的 generation 在内，最多持有 16 个额外 socket，每个分片还必须持有物理 socket 额度。切换分片不会重放已经接受的发送。
+直连 UDP 首次查询和复用当前地址时都通过 `UpstreamPool::select_udp_pool` 选取分片。
+交换前会跳过已关闭、已停止或已软退役的 socket，按需只替换受影响的分片。
+等待创建许可或 socket 额度时，创建方不持有候选分片的强引用。备用分片只保留弱引用，
+维护时会从主槽和额外槽中移除已停止或已软退役的分片。60 s 空闲超时只适用于额外分片，
+但额度紧张时也可以回收未被借用的主分片。在途请求完成前，新旧 socket 可以并存。
+退役分片满足清理条件后，池会先同步关闭请求入口，再启动清理任务。
+Linux 下由 `transport/udp_pool/error_queue.rs` 读取 `IP_RECVERR`/`IPV6_RECVERR` 提供的原始
+报文；ERROR 就绪位和普通报文的 READABLE 就绪位由不同的消费者处理。只有完整匹配
+DNS ID 和 question 的错误引用才能结束对应请求，并保留原始的 I/O 错误原因。过短、
+已退役或不相关的引用不影响其他请求；已归属的 ICMP 错误按 abandoned ID 隔离三秒。
+接收错误没有可用引用时，请求仍按原定期限等待，不支持错误队列的平台也一样。
+致命的 socket 接收错误会停止接收新请求，并让其余等待中的请求失败。
+`send` 失败时，当前交换直接收到原始错误，不按引用归属，也不在交换内重发。
+- 路由、源地址或 socket 错误（`ENETUNREACH`、`EADDRNOTAVAIL`、`ENETDOWN`、
+  `ENODEV`、`EBADF`、`ENOTSOCK`、`EINVAL`、`EIO`）会使分片软退役。
+  新请求登记时会收到已记录的错误，已发送的请求仍可等待应答。下次选取分片时就能
+- 其他发送错误不影响分片复用，包括 `EMSGSIZE`、`EAGAIN`/`EWOULDBLOCK`、
+  `EINTR`、`ENOBUFS`、`ENOMEM`、`ECONNREFUSED`、`ECONNRESET`、`EPERM`、
+  `EACCES` 和 `EHOSTUNREACH`。超时也不会使分片退役。
 
 透明 DNS 回复 socket 遇到目的地相关发送错误时也保持复用；其他发送错误
 保留原有的一次替换／重试路径。独立 `dns.bind` 回复仍使用原 listener socket。

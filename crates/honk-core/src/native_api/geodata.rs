@@ -27,7 +27,7 @@ pub(crate) use sources::{Error as SourcesError, Fetched, Patch as SourcesPatch, 
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a file download may take in all, so a trickle cannot hold the
 /// update forever.
-pub(crate) const DOWNLOAD_LIMIT: Duration = Duration::from_secs(600);
+pub(crate) const DOWNLOAD_LIMIT: Duration = Duration::from_secs(240);
 /// The checksum request gets its own deadline instead of whatever a slow file
 /// download left. It covers the whole request: a fresh route decision,
 /// resolution, the tunnel, TLS and a body of at most `MAX_CHECKSUM_BYTES`.
@@ -517,6 +517,26 @@ impl From<&'static str> for Failure {
 /// direct instead. Without `verify_checksum`
 /// no checksum is requested and every downloaded file is accepted unverified.
 pub(crate) async fn fetch(
+    kind: &'static str,
+    urls: &[String],
+    egress: &Egress<'_>,
+    max_bytes: usize,
+    verify_checksum: bool,
+) -> Result<(Arc<[u8]>, Fetched), Failure> {
+    // A CDN can serve the file and its .sha256sum from different release
+    // snapshots; one refetch of the pair often lands on a consistent pair.
+    for attempt in 0..2 {
+        match fetch_once(kind, urls, egress, max_bytes, verify_checksum).await {
+            Err(failure) if failure.code == "checksum_mismatch" && attempt == 0 => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the second attempt returns")
+}
+
+async fn fetch_once(
     kind: &'static str,
     urls: &[String],
     egress: &Egress<'_>,

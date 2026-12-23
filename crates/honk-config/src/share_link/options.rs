@@ -317,10 +317,17 @@ pub(super) fn apply_tls(
         if let Some(value) = verification {
             tls.skip_cert_verify = value;
         }
-        tls.pin_sha256 = query
-            .get("pinSHA256")
-            .or_else(|| query.get("pin_sha256"))
-            .cloned();
+        // Some Hysteria2 exporters emit an empty pin placeholder; it carries no pin.
+        let skip_empty = protocol == NodeProtocol::Hysteria2;
+        tls.pin_sha256 = ["pinSHA256", "pin_sha256"]
+            .into_iter()
+            .find_map(|key| {
+                query
+                    .values(key)
+                    .filter(|value| !skip_empty || !value.is_empty())
+                    .last()
+            })
+            .map(str::to_owned);
         if let Some(fp) = query.get("fp") {
             tls.fingerprint = crate::node::TlsOptions::normalize_fingerprint(Some(fp)).map_err(
                 |_| {

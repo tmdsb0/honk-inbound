@@ -27,6 +27,14 @@ node {
 
 The parser accepts both tagged and untagged entries. A non-empty dae tag replaces the link's `#fragment` name. An untagged link keeps its decoded fragment; without one, it receives the credential-free fallback `{scheme}-{host}`.
 
+Hysteria2 share links discard exactly empty pin values before applying the usual alias and last-value precedence; if no pin remains, the node has none. Elsewhere an empty pin is rejected. A selected malformed nonempty pin is always rejected.
+
+
+    hy2_pin: 'hysteria2://secret@example.com:443?pinSHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef#hy2-pin'
+`tls_alpn` is deliberately excluded from legacy stripping; see [`tls_alpn`](#tls_alpn).
+Duration conversion rejects negative, nonfinite, and out-of-range values instead of saturating them. Structured feed seconds fields round integer milliseconds up: `500ms` and `1000ms` both become `1`, and zero stays zero. Aliases are compared after that conversion. In share links, Hy2 `mhop` follows [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval). AnyTLS share-link durations keep the seconds parser, and dae millisecond settings keep bare/ms/s syntax while truncating fractional milliseconds.
+- UUID-based protocols require valid UUIDs. Unsupported cipher, transport, packet capability, flow, ALPN context, or hopping sets reject before identity derivation.
+- On a TLS or QUIC node, a malformed `tls_pin_sha256` rejects the node before identity derivation, so it is never loaded without its pin. A node list, such as a `node` section or a subscription body, warns and skips that entry; `Node::from_share_link`, which parses a single link, returns an error.
 An absent or empty VMess JSON `ps` remark uses `vmess-{host}` before validation. A non-empty dae tag then replaces it.
 
 In quoted tags and links, a backslash escapes the next character when locating the closing quote; the source escape is retained in the parsed text.

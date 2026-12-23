@@ -6,6 +6,26 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.4-rc.1] - 2026-12-22
+
+### Changed
+
+- Point the embedded doona panel at v0.1.2 (4a2db359): restart button beside Reload, geodata update progress, and swapped dashboard cards.
+
+### Added
+
+- Native API `POST /api/v1/runtime/restart` gracefully shuts the process down so the service manager restarts it.
+
+### Fixed
+
+- Direct UDP DNS can recover without a restart when a WAN address change leaves the upstream socket unable to send.
+- Geodata updates report downloading/applying progress with elapsed time, retry once when a CDN serves a file and checksum from different snapshots, and bound each download to 240 seconds.
+- Import Hysteria2 share links with empty certificate pin placeholders.
+- Keep NFQUEUE `DirectArmed` activation (`ArmDirect`, FIFO `NF_ACCEPT`, and grace-free `ActivateDirect`) inside a single backend write lock hold so competing backend writers, continuous UDP followers, or crossing the 3-second hold wall clock after arming no longer trigger fatal exits or livelock.
+- Register NFQUEUE `Notify` waiters before checking state in `wait_armed`, `AdmissionGate::close_and_wait`, and `PendingUdpVerdicts::wait_empty`, batch pending flow and token retirements with blocking cleanup drain in `cancel_all`, and remove duplicate formatting from `NfqueueRuntimeFatal::Pending`.
+- A share link with a malformed TLS certificate pin is dropped with a warning at parse time instead of stopping every node from being published; the link is never loaded without its pin.
+- Registry admission and TLS preflight errors name the rejected node and the setting or TLS input class, without the value or file path.
+
 ## [0.2.3] - 2026-12-14
 
 ### Added
@@ -409,7 +429,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.1...HEAD
+[0.2.4-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.3...v0.2.4-rc.1
 [0.2.3]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.1...v0.2.3
 [0.2.3-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.5...v0.2.3-rc.1
 [0.2.2]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.5...v0.2.2

@@ -142,7 +142,7 @@ impl ControlPlane {
                 config.experimental.native_api.enabled,
                 None,
             )
-            .map_err(|e| anyhow::anyhow!("invalid node set: {}", e))?;
+            .map_err(|e| anyhow::Error::new(e).context("invalid node set"))?;
         group_manager
             .read()
             .bind_transport_quality(&runtime_registry);

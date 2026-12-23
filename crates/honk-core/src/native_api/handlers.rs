@@ -10,8 +10,8 @@ use axum::{Json, Router};
 
 use super::{
     ApiError, ErrorCode, NativeState, catalog, config, connections, datapath, dns, error, events,
-    flows, geodata, groups, logs, management, parse_query, probes, providers, routing, security,
-    settings, telemetry, types,
+    flows, geodata, groups, logs, management, parse_query, probes, providers, restart, routing,
+    security, settings, telemetry, types,
 };
 use types::RequestId;
 
@@ -165,6 +165,17 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
                     },
                 ),
                 &["GET"],
+            ),
+        )
+        .route(
+            "/api/v1/runtime/restart",
+            resource(
+                post(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        respond(restart::restart(&state, request, &id).await, id)
+                    },
+                ),
+                &["POST"],
             ),
         )
         .route(

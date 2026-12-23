@@ -401,6 +401,17 @@ impl EbpfBackend for MockEbpfBackend {
         transition: UdpDecisionTransition,
     ) -> anyhow::Result<UdpDecisionCommitResult> {
         #[cfg(test)]
+        if matches!(transition, UdpDecisionTransition::ActivateDirect(_)) {
+            let hook = self.nfqueue_hooks.lock().on_activate_direct.take();
+            if let Some(mut hook) = hook {
+                let override_result = hook(key, token);
+                self.nfqueue_hooks.lock().on_activate_direct = Some(hook);
+                if let Some(result) = override_result {
+                    return result;
+                }
+            }
+        }
+        #[cfg(test)]
         anyhow::ensure!(
             !self.commit_fence_unresolved,
             "retirement ownership is unresolved"
@@ -459,6 +470,9 @@ impl EbpfBackend for MockEbpfBackend {
         visit: &mut ebpf::UdpCommitVisit<'_>,
     ) -> anyhow::Result<()> {
         #[cfg(test)]
+        self.tc_mut_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
         anyhow::ensure!(
             !self.commit_fence_unresolved,
             "retirement ownership is unresolved"
@@ -510,6 +524,14 @@ impl EbpfBackend for MockEbpfBackend {
                 visit(index, &mut || {
                     self.commit_udp_decision(&request.key, request.token, request.transition)
                 })?;
+                #[cfg(test)]
+                {
+                    let hook = self.nfqueue_hooks.lock().on_batch_item_after.take();
+                    if let Some(mut hook) = hook {
+                        hook(index);
+                        self.nfqueue_hooks.lock().on_batch_item_after = Some(hook);
+                    }
+                }
             }
             #[cfg(test)]
             if let Some(delay) = self.commit_release_delay
@@ -521,6 +543,14 @@ impl EbpfBackend for MockEbpfBackend {
             if fenced && std::mem::take(&mut self.commit_release_fault) {
                 self.commit_fence_unresolved = true;
                 anyhow::bail!("injected UDP commit fence release failure");
+            }
+            #[cfg(test)]
+            {
+                let hook = self.nfqueue_hooks.lock().after_commit_batch.take();
+                if let Some(mut hook) = hook {
+                    hook();
+                    self.nfqueue_hooks.lock().after_commit_batch = Some(hook);
+                }
             }
             Ok(())
         })();
@@ -602,6 +632,15 @@ impl EbpfBackend for MockEbpfBackend {
         requests: &[RetireRequest<'_>],
         outcomes: &mut [RetireOutcome],
     ) -> Result<RetireCounts, RetireError> {
+        #[cfg(test)]
+        {
+            self.retire_batch_sizes.lock().push(requests.len());
+            let hook = self.nfqueue_hooks.lock().on_retire_batch.take();
+            if let Some(mut hook) = hook {
+                hook();
+                self.nfqueue_hooks.lock().on_retire_batch = Some(hook);
+            }
+        }
         outcomes.fill(RetireOutcome::NotRun);
         let mut counts = RetireCounts::default();
         let result = self

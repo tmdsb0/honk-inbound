@@ -47,7 +47,7 @@ fn canonical_node(name: &str) -> Node {
 }
 fn assert_admission(error: RuntimeRegistryError, code: &'static str, index: usize) {
     let index = index + 1;
-    let RuntimeRegistryError::Admission(error) = error else {
+    let RuntimeRegistryError::Admission { error, .. } = error else {
         panic!("expected canonical registry admission error");
     };
     assert_eq!(error.diagnostic.code, code);
@@ -813,9 +813,9 @@ fn registry_build_validates_uri_parsed_quic_nodes() {
         assert!(
             matches!(
                 OutboundRuntimeRegistry::build(&[bad_pin]),
-                Err(RuntimeRegistryError::Tls(None))
+                Err(RuntimeRegistryError::Admission { .. })
             ),
-            "{label}: bad pin_sha256 must be rejected at registry build"
+            "{label}: bad pin_sha256 must be rejected at registry admission"
         );
 
         let mut missing = base.clone();
@@ -825,7 +825,8 @@ fn registry_build_validates_uri_parsed_quic_nodes() {
             Some(missing_ech.to_string_lossy().into_owned());
         missing.id = missing.derive_id();
         match OutboundRuntimeRegistry::build(&[missing]) {
-            Err(RuntimeRegistryError::Tls(Some(io_err))) => {
+            Err(RuntimeRegistryError::Tls { error, .. }) if error.io.is_some() => {
+                let io_err = error.io.unwrap();
                 assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound, "{label}");
             }
             other => panic!("{label}: expected Tls(NotFound), got {other:?}"),
@@ -838,7 +839,7 @@ fn registry_build_validates_uri_parsed_quic_nodes() {
         assert!(
             matches!(
                 OutboundRuntimeRegistry::build(&[malformed]),
-                Err(RuntimeRegistryError::Tls(None))
+                Err(RuntimeRegistryError::Tls { .. })
             ),
             "{label}: malformed ech_config_path must be rejected at registry build"
         );
@@ -852,28 +853,22 @@ fn registry_build_validates_uri_parsed_quic_nodes() {
         );
     };
 
-    for (label, base_uri, bad_pin_uri) in [
-        (
-            "hysteria2",
-            "hysteria2://pw@example.com:443#hy2",
-            "hysteria2://pw@example.com:443?pinSHA256=not-a-pin#hy2-bad-pin",
-        ),
+    for (label, base_uri) in [
+        ("hysteria2", "hysteria2://pw@example.com:443#hy2"),
         (
             "tuic",
             "tuic://00000000-0000-4000-8000-000000000001:pw@example.com:443#tuic",
-            "tuic://00000000-0000-4000-8000-000000000001:pw@example.com:443?pinSHA256=not-a-pin#tuic-bad-pin",
         ),
         (
             "juicity",
             "juicity://00000000-0000-4000-8000-000000000001:pw@example.com:443#juicity",
-            "juicity://00000000-0000-4000-8000-000000000001:pw@example.com:443?pinSHA256=not-a-pin#juicity-bad-pin",
         ),
     ] {
-        check(
-            label,
-            Node::from_share_link(base_uri).unwrap(),
-            Node::from_share_link(bad_pin_uri).unwrap(),
-        );
+        let base = Node::from_share_link(base_uri).unwrap();
+        let mut bad_pin = base.clone();
+        bad_pin.tls_mut().unwrap().pin_sha256 = Some("not-a-pin".into());
+        bad_pin.id = bad_pin.derive_id();
+        check(label, base, bad_pin);
     }
 
     let mut flat_anytls = node("flat-anytls", NodeProtocol::AnyTLS);
@@ -985,5 +980,58 @@ mod fallible_factory_tests {
         // A generation that drops the detour must not inherit the old front.
         runtime.clear_detour();
         assert!(runtime.detour().is_none());
+    }
+
+    #[test]
+    fn implicit_tls_preflight_precedes_runtime_reuse() {
+        for protocol in [
+            NodeProtocol::Hysteria2,
+            NodeProtocol::Tuic,
+            NodeProtocol::Juicity,
+            NodeProtocol::AnyTLS,
+        ] {
+            let mut n = node("implicit", protocol);
+            let first = OutboundRuntimeRegistry::build(std::slice::from_ref(&n)).unwrap();
+            if let Some(quic) = n.outbound.quic_mut() {
+                quic.disable_mtu_discovery = true;
+                let (_, reused) = OutboundRuntimeRegistry::build_reusing(
+                    std::slice::from_ref(&n),
+                    64,
+                    Some(&first),
+                )
+                .unwrap();
+                assert!(reused.is_empty());
+            }
+            let tls = n.tls_mut().unwrap();
+            assert!(!tls.enabled && tls.alpn.is_empty());
+            tls.pin_sha256 = Some("private-pin".into());
+            let build = |n: &Node| {
+                OutboundRuntimeRegistry::build_reusing(std::slice::from_ref(n), 64, Some(&first))
+            };
+            let err = build(&n).unwrap_err();
+            let debug = format!("{err:?}");
+            let report = format!("{debug} {:#}", anyhow::Error::from(err));
+            assert!(report.contains("node 'implicit'"), "{report}");
+            assert!(report.contains("tls_pin_sha256"), "{report}");
+            assert!(!report.contains("private-pin"), "{report}");
+            let tls = n.tls_mut().unwrap();
+            tls.pin_sha256 = None;
+            tls.ech_config_path = Some(format!("/missing-{}", uuid::Uuid::new_v4()));
+            let err = build(&n).unwrap_err();
+            let report = format!("{:#}", anyhow::Error::from(err));
+            assert!(
+                report.starts_with("node 'implicit' failed TLS preflight: TLS ECH configuration"),
+                "{report}"
+            );
+            let err = build(&n).unwrap_err();
+            assert!(!format!("{err:?}").contains("missing-"));
+            assert!(matches!(
+                err,
+                RuntimeRegistryError::Tls {
+                    error: crate::tls::TlsPreflightError { io: Some(e) },
+                    ..
+                } if e.kind() == std::io::ErrorKind::NotFound
+            ));
+        }
     }
 }

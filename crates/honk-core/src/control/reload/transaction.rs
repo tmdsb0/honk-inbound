@@ -472,7 +472,10 @@ impl ControlPlane {
             ) {
                 Ok((registry, reused)) => (Arc::new(registry), reused),
                 Err(e) => {
-                    warn!("Failed to build runtime registry (reload aborted): {}", e);
+                    warn!(
+                        "Failed to build runtime registry (reload aborted): {:#}",
+                        anyhow::Error::new(e)
+                    );
                     self.stop_reload_rejection_if_healthy(drain);
                     return Ok(ReloadOutcome::Rejected);
                 }
