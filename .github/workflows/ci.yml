@@ -681,7 +681,8 @@ jobs:
     name: eBPF object + real VM kernel tests
     # These tests attach TC/cgroup programs and therefore cannot run in a job container.
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Two VM gates run here (floor 6.12 and floor_66 6.6); keep headroom for both.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Read Rust toolchains
@@ -759,6 +760,7 @@ jobs:
           source .github/ci/pins.env
           echo "geo=$GEOSITE_SHA256-$GEOIP_SHA256" >> "$GITHUB_OUTPUT"
           echo "kernel=$KERNEL_FLOOR_IMAGE_SHA256-$KERNEL_FLOOR_MODULES_SHA256" >> "$GITHUB_OUTPUT"
+          echo "kernel_floor_66=$KERNEL_FLOOR_66_IMAGE_SHA256-$KERNEL_FLOOR_66_MODULES_SHA256" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/geo-assets
@@ -874,6 +876,70 @@ jobs:
         with:
           name: ci-report-ebpf
           path: target/ci-report/ebpf.json
+          retention-days: 30
+          if-no-files-found: error
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/kernel-floor_66/*.deb
+          key: kernel-floor_66-${{ steps.pins.outputs.kernel_floor_66 }}
+      - name: Run all real-kernel gates on Linux 6.6
+        if: always()
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+        run: .github/ci/run-vm-gate.sh floor_66
+      - name: Upload guest output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-tests-floor_66
+          path: target/vm-tests/floor_66
+      - name: Write floor_66-VM CI report
+        if: always()
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+          JOB_STATUS: ${{ job.status }}
+          MEASURED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TOOLCHAIN: ${{ steps.toolchain.outputs.stable }}
+        with:
+          script: |
+            const fs = require("node:fs");
+            const cp = require("node:child_process");
+            fs.mkdirSync("target/ci-report", {recursive: true});
+            const values = {};
+            const units = {};
+            try {
+              const rustc = cp.execFileSync("rustc", ["-V"], {encoding: "utf8"}).trim();
+              const raw = process.env.CACHE_HIT;
+              const cache = raw === "true" ? true : raw === "false" ? false : null;
+              units.toolchain = "rustc-cache";
+              values.toolchain = {value: {rustc, cache_hit: cache}, unit: "rustc-cache", available: true};
+            } catch {}
+            try {
+              const summary = fs.readFileSync("target/vm-tests/floor_66/summary.md", "utf8");
+              const kernel = summary.match(/^Guest uname -r: (.+)$/m)?.[1];
+              if (kernel) {
+                units.vm_environment = "kernel-accelerator";
+                values.vm_environment = {
+                  value: {kernel, accelerator: process.env.HONK_CI_VNG_DISABLE_KVM === "1" ? "TCG" : "KVM"},
+                  unit: "kernel-accelerator", available: true,
+                };
+              }
+            } catch {}
+            const status = process.env.JOB_STATUS;
+            fs.writeFileSync("target/ci-report/ebpf-floor-66.json", JSON.stringify({
+              schema_version: 1, run_id: context.runId,
+              run_attempt: Number(process.env.GITHUB_RUN_ATTEMPT), lane: "ebpf",
+              matrix: {target: "x86_64-unknown-linux-gnu", toolchain: process.env.TOOLCHAIN, kernel: "floor_66"},
+              measured_sha: process.env.MEASURED_SHA, baseline_sha: null, units, values, signals: [],
+              failure: status === "success" ? null : {summary: `ebpf lane ${status}`, detail_lines: []},
+            }, null, 2) + "\n");
+      - name: Upload floor_66-VM CI report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-report-ebpf-floor-66
+          path: target/ci-report/ebpf-floor-66.json
           retention-days: 30
           if-no-files-found: error
 

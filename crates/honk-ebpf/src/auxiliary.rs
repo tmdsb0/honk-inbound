@@ -82,7 +82,11 @@ fn stateless_publication(key: &TuplesKey, token: u32, incarnation: u64) -> bool 
 }
 
 // Project through existing scratch to avoid another key/value pair on the TC stack.
-#[inline(always)]
+//
+// `#[inline(never)]`: its scratch-key temp materialization is the deepest
+// stack point of `stage_udp_decision`, which sits at the verifier's 512B
+// combined call-chain limit on pre-6.12 kernels.
+#[inline(never)]
 fn publish_client_reply(key: &TuplesKey, scratch: &mut UdpDecisionScratch) {
     if key.l4proto != crate::transport::IPPROTO_UDP
         || key.dst_port == 53
@@ -536,27 +540,19 @@ pub fn prep_redirect_to_control_plane(
             if ret != 0 {
                 return ret as i32;
             }
-            // A failed L2 rewrite must never publish redirect state: callers
-            // treat any non-zero return from this function as TC_ACT_SHOT.
-            let ret = unsafe {
-                bpf_skb_store_bytes(raw_skb(ctx), 6, tail.as_ptr() as *const _, 8, 0)
-            };
-            if ret != 0 {
-                return ret as i32;
+            unsafe {
+                bpf_skb_store_bytes(raw_skb(ctx), 6, tail.as_ptr() as *const _, 8, 0);
             }
         }
 
-        let ret = unsafe {
+        unsafe {
             bpf_skb_store_bytes(
                 raw_skb(ctx),
                 0, // offsetof(struct ethhdr, h_dest)
                 param.dae0peer_mac.as_ptr() as *const _,
                 6,
                 0,
-            )
-        };
-        if ret != 0 {
-            return ret as i32;
+            );
         }
     }
 

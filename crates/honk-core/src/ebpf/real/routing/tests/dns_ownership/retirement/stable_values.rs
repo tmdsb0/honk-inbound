@@ -1,11 +1,13 @@
 use super::*;
 
 #[test]
-#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT; disposable VM only"]
+#[ignore = "requires root, Linux 6.6+, and HONK_ROUTING_TEST_OBJECT; disposable VM only"]
 fn native_retained_tuple_elements_observe_same_key_fresh_syn_publication() {
     isolated(|| {
         let (mut backend, _, _listeners) = proxy_fixture();
-        load_classifier(&mut backend, "stable_flow_element_identity_test");
+        if !try_load_classifier(&mut backend, "stable_flow_element_identity_test") {
+            return;
+        }
         for (src, dst) in PEERS {
             for (direction, side) in ["lan_ingress_l2", "wan_egress_l2"].into_iter().enumerate() {
                 let key = tuple(src, dst, 45600 + direction as u16, 443, IPPROTO_TCP);

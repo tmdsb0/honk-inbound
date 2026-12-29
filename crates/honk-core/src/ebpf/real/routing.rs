@@ -624,8 +624,8 @@ impl RealEbpfBackend {
         let version =
             kernel_version().ok_or_else(|| anyhow::anyhow!("cannot determine kernel version"))?;
         anyhow::ensure!(
-            version >= (6, 12, 0),
-            "routing tests require Linux 6.12 or newer"
+            meets_floor(version),
+            "routing tests require Linux 6.6.40 or newer"
         );
         layout::validate_object(obj)?;
         param.tcp_daens_netns_id = crate::daens::daens_netns_id()?;

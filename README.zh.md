@@ -23,7 +23,7 @@ honk 的 eBPF 数据面和配置语法参考 dae 的设计，出站组与 Clash 
 - 通过 TC eBPF、`dae0`/`daens` 与编译路由，处理 LAN 转发流量与本机发起的 TCP/UDP。
 - 域名嗅探（`dial_mode: domain` / `domain+` / `domain++`）与目的 IP 校验，按域名重新执行路由。
 - 有歧义的 LAN UDP 经 NFQUEUE 320 暂存裁决（`global.nfqueue_enable`，默认开启）。
-- 需要 root 权限、Linux 6.12+、所需内核选项与 bpffs。
+- 需要 root 权限、Linux 6.6.40+、所需内核选项与 bpffs。
 
 ### 出站协议
 
@@ -319,7 +319,7 @@ honk 可配合以下两类网页界面使用：
 ## 版本与兼容性
 
 - 自 `v0.1.0` 起，发布遵循 [SemVer](https://semver.org/lang/zh-CN/)；带 `-alpha.N`、`-beta.N` 或 `-rc.N` 后缀的标签为预发布。`1.0` 之前，次版本可能改变配置或行为，升级前应阅读发布说明。
-- 透明代理需要 root 权限、Linux 6.12+、所需内核选项和 bpffs。详见上方链接的启动指南。
+- 透明代理需要 root 权限、Linux 6.6.40+、所需内核选项和 bpffs。详见上方链接的启动指南。
 - 配置使用 [dae 语法](doc/zh/configuration.md)。修改已有部署前，请查阅 [NFQUEUE 运行说明](doc/zh/design/nfqueue.md)和 [VLESS 迁移指南](doc/zh/reference/nodes.md#从-vless_mode-迁移)。
 - 原生 API 使用 `/api/v1`，其契约在 `1.0` 之前可能随次版本变化。`GET /api/v1/version` 返回契约标识。
 - 本 fork 当前版本为 `v0.2.1`（2026-11-20），内嵌 doona `v0.1.0`。

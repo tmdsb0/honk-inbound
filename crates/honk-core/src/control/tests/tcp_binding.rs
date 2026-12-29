@@ -69,7 +69,7 @@ enum Kind {
 macro_rules! kernel_case {
     ($name:ident, [$($family:literal),+], $case:path) => {
         #[test]
-        #[ignore = "requires Linux 6.12+, root and the disposable kernel VM gate"]
+        #[ignore = "requires Linux 6.6+, root and the disposable kernel VM gate"]
         fn $name() -> anyhow::Result<()> {
             run_isolated(
                 concat!("control::tests::tcp_binding::", stringify!($name)),
@@ -825,6 +825,18 @@ fn cookie_child(family: &str) -> anyhow::Result<()> {
 }
 
 fn child_storage_full(family: &str) -> anyhow::Result<()> {
+    // The 6.6 floor VM hides net.core.optmem_max inside daens, so the storage
+    // allocation failure cannot be injected there. Skip only that injection.
+    let injectable = daens::with_daens_netns(
+        "check child storage injection",
+        || -> anyhow::Result<bool> {
+            Ok(std::path::Path::new("/proc/sys/net/core/optmem_max").exists())
+        },
+    )?;
+    if !injectable {
+        eprintln!("skip: net.core.optmem_max is unavailable in daens");
+        return Ok(());
+    }
     run_child(family, Kind::Proxy, async |lab: &Lab| {
         let mut hs = Handshake::open(lab, false).await?;
         let child = release_without_storage(&mut hs).await?;
