@@ -26,61 +26,24 @@ use honk_ebpf_common::{
 const UDP_CONN_STATE_UPDATE_INTERVAL_NS: u64 = 1_000_000_000;
 
 /// Atomically reserve a fresh UDP tuple for this producer, never replacing a hit.
-///
-/// Returns the fresh incarnation, or 0 on failure (incarnation 0 is
-/// exclusion-only and never a valid allocation).
-///
-/// `#[inline(never)]`: the 80B `FlowMapValue` staging temp otherwise inflates
-/// every caller's frame — `do_tproxy_lan_ingress` sits at the verifier's
-/// 512B combined-stack limit on pre-6.12 kernels, and so does the
-/// `__mark_udp_seen` chain under it. The scalar return also keeps the
-/// cross-subprogram ABI single-register: a 16B `Option<u64>` would come back
-/// in the r0:r2 pair, and the pre-6.12 verifier rejects reads of r2 after a
-/// bpf-to-bpf call (`R2 !read_ok`).
-#[inline(never)]
-pub fn claim_udp_preparing(key: &TuplesKey, mac: &[u8; 6]) -> u64 {
+#[inline(always)]
+pub fn claim_udp_preparing(key: &TuplesKey, mac: &[u8; 6]) -> Option<u64> {
     if tuple_retiring(key) {
-        return 0;
+        return None;
     }
-    let Some(incarnation) = allocate_flow_incarnation() else {
-        return 0;
-    };
-    // Field-by-field initialization directly into a `FlowMapValue` (instead of
-    // a bulk `mem::zeroed()`): a contiguous constant-zero store run is merged
-    // by LLVM into a call to the embedded memset subprogram, whose frame adds
-    // 32 bytes to every verifier call chain through here (see event.rs for
-    // the full rationale). Zero stores are interleaved with the runtime stores
-    // so no two of them cover adjacent addresses back to back; `dir|state|
-    // flags|token` (bytes 0..8) and `pid|trace_id` (48..56), `tcp_syn_isn|
-    // reserved` (64..72) collapse into single wider stores. Building the
-    // `FlowMapValue` in place also removes the 72B intermediate `ConnState`
-    // stack local and the `FlowMapValue::new` zero+copy (a further memset(80)
-    // source).
-    let mut entry = core::mem::MaybeUninit::<FlowMapValue<ConnState>>::uninit();
-    let p = entry.as_mut_ptr();
-    let vp = unsafe { core::ptr::addr_of_mut!((*p).value) };
-    let now_ns = unsafe { bpf_ktime_get_ns() };
-    unsafe {
-        (p.cast::<u64>()).write_unaligned(0); // Z lock+padding (0..8)
-        (vp.cast::<u64>()).write_unaligned((UdpDecisionState::Preparing as u64) << 8, // Z dir=0,state=Preparing,flags=0,token=0
-        );
-        (&raw mut (*vp).last_seen_ns).write_unaligned(now_ns); // R
-        (&raw mut (*vp).meta).write_unaligned(RoutingMeta { raw: 0 }); // Z @16
-        core::ptr::addr_of_mut!((*vp).mac).write(*mac); // R
-        (&raw mut (*vp).padding).write_unaligned([0; 2]); // Z @30
-        ((&raw mut (*vp).pname).cast::<u64>().add(1)).write_unaligned(0); // Z @40
-        (&raw mut (*vp).incarnation).write_unaligned(incarnation); // R
-        ((&raw mut (*vp).pname).cast::<u64>()).write_unaligned(0); // Z @32
-        ((&raw mut (*vp).pid).cast::<u64>()).write_unaligned(0); // Z @48 pid+trace_id
-        ((&raw mut (*vp).tcp_syn_isn).cast::<u64>()).write_unaligned(0); // Z @64 isn+reserved
-    }
+    let incarnation = allocate_flow_incarnation()?;
+    let mut state: ConnState = unsafe { core::mem::zeroed() };
+    state.state = UdpDecisionState::Preparing as u8;
+    state.incarnation = incarnation;
+    state.last_seen_ns = unsafe { bpf_ktime_get_ns() };
+    state.mac.copy_from_slice(mac);
 
     if CONN_STATE_MAP
-        .insert(key, unsafe { entry.assume_init_ref() }, BPF_NOEXIST as u64)
+        .insert(key, &FlowMapValue::new(state), BPF_NOEXIST as u64)
         .is_ok()
     {
         occupancy_add(OCCUPANCY_INSERTS);
-        return incarnation;
+        return Some(incarnation);
     }
 
     if CONN_STATE_MAP.get_ptr(key).is_none() {
@@ -102,7 +65,7 @@ pub fn claim_udp_preparing(key: &TuplesKey, mac: &[u8; 6]) -> u64 {
             key.dst_port,
         );
     }
-    0
+    None
 }
 
 /// Publish only the captured unpublished claim; followers cannot complete it.
@@ -437,15 +400,8 @@ fn __mark_udp_seen(
         return core::ptr::null_mut();
     }
     let has_rt = args.has_routing();
-    let has_mac = has_rt && args.has_mac();
-    let has_pname = has_rt && args.has_pname();
 
-    // Field-by-field initialization of the invocation scratch instead of
-    // `write_bytes(0)` (see event.rs: a bulk zero lowers to a memset
-    // subprogram call whose frame breaks the pre-6.12 512B combined-stack
-    // budget). Every byte is written exactly once; zero stores are
-    // interleaved with runtime stores and `tcp_syn_isn|reserved` (64..72)
-    // collapses into one wider store.
+    unsafe { core::ptr::write_bytes(output, 0, 1) };
     let new_state = unsafe { &mut *output };
     new_state.is_wan_ingress_direction = (is_wan_ingress_direction != 0) as u8;
     new_state.state = UdpDecisionState::None as u8;
@@ -454,6 +410,8 @@ fn __mark_udp_seen(
     new_state.pid = args.pid;
     new_state.trace_id = args.trace_id;
     if has_rt {
+        new_state.meta = build_routing_meta(args.outbound, args.mark, args.must, args.dscp);
+        unsafe { new_state.meta.raw |= routing_meta_flags };
         if args.has_mac() {
             new_state.mac.copy_from_slice(&args.mac);
         }
