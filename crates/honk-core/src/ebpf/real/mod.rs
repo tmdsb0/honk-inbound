@@ -59,6 +59,16 @@ fn parse_kernel_release(release: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+/// Minimum kernel for the real eBPF backend: 6.6.40, the first release with
+/// the backported `bpf_redirect_peer` fix.
+pub(crate) const MIN_KERNEL_VERSION: (u32, u32, u32) = (6, 6, 40);
+
+/// Whether a parsed kernel release meets the real-backend floor.
+#[inline(always)]
+pub(crate) fn meets_floor(version: (u32, u32, u32)) -> bool {
+    version >= MIN_KERNEL_VERSION
+}
+
 #[cfg(test)]
 mod kernel_version_tests {
     use super::parse_kernel_release;
