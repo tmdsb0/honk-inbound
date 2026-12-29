@@ -7,8 +7,7 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(unused_unsafe)]
 
-use crate::ctx::raw_skb;
-use crate::ctx::tc_context;
+use crate::ctx::{raw_skb, tc_context};
 use aya_ebpf::programs::TcContext;
 use aya_ebpf_bindings::{
     bindings::__sk_buff,
