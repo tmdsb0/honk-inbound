@@ -36,6 +36,7 @@ pub(super) struct RuntimeEpoch {
     inbound: Option<inbound::InboundListenerSet>,
     janitor: Option<tokio::task::JoinHandle<()>>,
     removals: Option<retirement_worker::RetirementWorker>,
+    deadlines: Option<flow_deadline::FlowDeadlineWorker>,
     removal_errors: mpsc::UnboundedReceiver<anyhow::Error>,
     critical_errors: mpsc::UnboundedReceiver<anyhow::Error>,
     health_updates: Option<HealthUpdates>,
@@ -223,10 +224,10 @@ impl ControlPlane {
     /// group custom-URL probes need it, while the global path still falls
     /// back to TCP connect when the URL is empty.
     pub(in crate::control) async fn install_http_prober(&self) {
-        let (check_url, check_method) = {
+        let (check_urls, check_method) = {
             let c = self.config.read().await;
             (
-                c.global.tcp_check_url.first().cloned().unwrap_or_default(),
+                c.global.tcp_check_url.clone(),
                 if c.global.tcp_check_http_method.is_empty() {
                     "HEAD".to_string()
                 } else {
@@ -242,9 +243,9 @@ impl ControlPlane {
             self.group_manager.clone(),
         ));
         self.alive_set
-            .set_http_probe(prober, check_url.clone(), check_method)
+            .set_http_probes(prober, check_urls.clone(), check_method)
             .await;
-        if check_url.is_empty() {
+        if check_urls.iter().all(|url| url.trim().is_empty()) {
             info!("HTTP health check disabled (no tcp_check_url configured), using TCP connect");
         }
     }
@@ -367,6 +368,7 @@ impl ControlPlane {
             maintenance: OwnedTasks::default(),
             janitor: None,
             removals: None,
+            deadlines: None,
             removal_errors,
             critical_errors,
             health_updates: None,
@@ -452,6 +454,7 @@ impl ControlPlane {
                     "UDP receive trace unavailable"
                 );
             }
+            let retry_rx = flow_deadline::install_retry_channel(&self.retirement);
             epoch.removals = Some(spawn_retirement_worker(
                 self.udp_pool.clone(),
                 self.ebpf.clone(),
@@ -459,6 +462,26 @@ impl ControlPlane {
                 removal_tx,
                 self.tcp_flow_pins.clone(),
                 Arc::clone(&self.retirement),
+            ));
+            let scheduled_tx = self
+                .retirement
+                .scheduled
+                .lock()
+                .clone()
+                .expect("retirement worker installed its scheduled-hint ingress");
+            let retained_created = self.retirement.flow_created.lock().take();
+            let created_events = match retained_created {
+                Some(receiver) => Some(receiver),
+                None => self.ebpf.write().await.take_flow_created_events(),
+            };
+            epoch.deadlines = Some(flow_deadline::spawn_flow_deadline_worker(
+                Arc::clone(&self.flow_deadlines),
+                Arc::clone(&self.ebpf),
+                scheduled_tx,
+                created_events,
+                retry_rx,
+                critical_tx.clone(),
+                epoch.stop.subscribe(),
             ));
             epoch.janitor = Some(
                 BpfJanitor::new(self.ebpf.clone(), self.tcp_flow_pins.clone())
@@ -852,6 +875,9 @@ impl ControlPlane {
                         if let Err(error) = set_so_mark_zero(&stream) {
                             warn!(%error, "failed to clear accepted socket bypass mark");
                         }
+                        // The same prompt client-liveness policy as mixed-listener
+                        // connections: do not rely on listener keepalive defaults.
+                        arm_client_liveness(&stream);
                         let handle = self.spawn_handle();
                         let guard = ConnectionGuard::new(self.drain_tracker.clone());
                         let flow = self.stats.track_tcp_flow();

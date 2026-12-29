@@ -25,6 +25,15 @@ fn aux_pressure_uses_current_scan_result() {
 }
 
 #[test]
+fn conn_scan_incomplete_or_full_keeps_pressure_backlog() {
+    assert!(!conn_scan_is_pressured(0, true));
+    assert!(conn_scan_is_pressured(0, false));
+    let at_watermark = (f64::from(MAX_CONN_STATE_NUM) * CONN_STATE_PRESSURE_WATERMARK) as usize;
+    assert!(!conn_scan_is_pressured(at_watermark, true));
+    assert!(conn_scan_is_pressured(at_watermark + 1, true));
+}
+
+#[test]
 fn scan_tuning_grows_with_pressure() {
     let steady = scan_tuning(0.5);
     let elevated = scan_tuning(CONN_STATE_ELEVATED_WATERMARK);
@@ -576,10 +585,11 @@ async fn pinned_tcp_prefix_does_not_consume_candidate_budget() -> anyhow::Result
         };
         match map {
             "conn" => {
-                let (deleted, scanned) = janitor
+                let result = janitor
                     .cleanup_conn_state_at(now_ns, &mut gauge, Some(((0, 0), 0)), tuning)
                     .await?;
-                assert_eq!((deleted, scanned), (1, order.len()));
+                assert_eq!((result.deleted, result.scanned), (1, order.len()));
+                assert!(result.complete);
                 assert_eq!(gauge.estimate(0, 0, 0), order.len() as u64);
             }
             "redirect" | "handoff" => {

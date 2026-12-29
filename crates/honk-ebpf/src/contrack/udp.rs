@@ -4,7 +4,7 @@ use super::{
     ConntrackArgs, allocate_flow_incarnation, build_routing_meta, conntrack_output, occupancy_add,
 };
 use crate::{
-    event::{send_dae_event, send_flow_expired},
+    event::{send_dae_event, send_flow_created, send_flow_expired},
     maps::{
         BPF_STATS_MAP, CONN_STATE_MAP, CONNTRACK_ARGS_MAP, UDP_DECISION_SEQUENCE, tuple_retiring,
     },
@@ -16,8 +16,8 @@ use aya_ebpf_bindings::{
 use honk_ebpf_common::{
     NFQUEUE_TOKEN_MASK, RoutingMeta, UDP_DECISION_SEQUENCE_MASK,
     conn::{
-        BpfStatsKey, ConnState, FlowMapValue, OCCUPANCY_INSERTS, UDP_CONN_STATE_TIMEOUT_NS,
-        UdpDecisionState,
+        BpfStatsKey, ConnState, FlowMapValue, OCCUPANCY_INSERTS, UdpDecisionState,
+        is_udp_direct_cache,
     },
     redirect_need::TuplesKey,
 };
@@ -151,6 +151,25 @@ pub fn abort_udp_preparing(key: &TuplesKey, incarnation: u64, actual_token: u32)
 }
 
 #[inline(always)]
+fn populate_udp_conn_state_at(
+    conn: &mut ConnState,
+    meta: RoutingMeta,
+    mac: &[u8; 6],
+    state: UdpDecisionState,
+    decision_token: u32,
+    incarnation: u64,
+    now_ns: u64,
+) {
+    *conn = unsafe { core::mem::zeroed() };
+    conn.state = state as u8;
+    conn.decision_token = decision_token;
+    conn.incarnation = incarnation;
+    conn.last_seen_ns = now_ns;
+    conn.meta = meta;
+    conn.mac.copy_from_slice(mac);
+}
+
+#[inline(always)]
 pub fn populate_udp_conn_state(
     conn: &mut ConnState,
     meta: RoutingMeta,
@@ -159,26 +178,15 @@ pub fn populate_udp_conn_state(
     decision_token: u32,
     incarnation: u64,
 ) {
-    // Field-by-field initialization of the target scratch (see event.rs and
-    // claim_udp_preparing: a bulk zero lowers to a memset subprogram call
-    // whose frame breaks the pre-6.12 512B combined-stack budget). Zero
-    // stores are interleaved with runtime stores; `pid|trace_id` (48..56)
-    // and `tcp_syn_isn|reserved` (64..72) collapse into single wider stores.
-    unsafe {
-        (&raw mut (*conn).is_wan_ingress_direction).write_unaligned(0); // Z @0
-        (&raw mut (*conn).state).write_unaligned(state as u8); // R
-        (&raw mut (*conn).tcp_syn_flags).write_unaligned(0); // Z @2
-        (&raw mut (*conn).decision_token).write_unaligned(decision_token); // R
-        (&raw mut (*conn).padding).write_unaligned([0; 2]); // Z @30
-        (&raw mut (*conn).incarnation).write_unaligned(incarnation); // R
-        ((&raw mut (*conn).pname).cast::<u64>().add(1)).write_unaligned(0); // Z @40
-        (&raw mut (*conn).last_seen_ns).write_unaligned(unsafe { bpf_ktime_get_ns() }); // R
-        ((&raw mut (*conn).pname).cast::<u64>()).write_unaligned(0); // Z @32
-        (&raw mut (*conn).meta).write_unaligned(meta); // R
-        ((&raw mut (*conn).pid).cast::<u64>()).write_unaligned(0); // Z @48 pid+trace_id
-        conn.mac.copy_from_slice(mac); // R
-        ((&raw mut (*conn).tcp_syn_isn).cast::<u64>()).write_unaligned(0); // Z @64 isn+reserved
-    }
+    populate_udp_conn_state_at(
+        conn,
+        meta,
+        mac,
+        state,
+        decision_token,
+        incarnation,
+        unsafe { bpf_ktime_get_ns() },
+    );
 }
 
 /// Allocate each generation-tagged mark token once until userspace rotates it.
@@ -225,11 +233,61 @@ pub fn allocate_udp_decision_token(key: &TuplesKey) -> Option<u32> {
     if token == 0 { None } else { Some(token) }
 }
 
-/// Unpublished aborts are immediately eligible; other UDP entries retain the age backstop.
+/// Unpublished aborts are immediately eligible; cache entries use their short
+/// TTL, and owned or staged entries retain the 120 s age backstop.
 #[inline(always)]
 fn udp_conn_state_expired(state: &ConnState, now: u64) -> bool {
-    state.state == UdpDecisionState::Aborted as u8
-        || now.saturating_sub(state.last_seen_ns) > UDP_CONN_STATE_TIMEOUT_NS
+    honk_ebpf_common::conn::udp_conn_state_expired(state, now)
+}
+
+/// Reset an expired pure direct-offload cache entry to a fresh Preparing claim
+/// in place.
+///
+/// A pure cache entry (`state=None`, offload bit set) has no userspace owner
+/// and no reply rewrite; the next forward packet can simply route again. The
+/// caller treats the return value like a successful `claim_udp_preparing` and
+/// publishes through the existing owner-checked path. Unrelated or live
+/// entries are left untouched (returns 0).
+///
+/// `#[inline(never)]`: keeps its staging locals out of the classifier frame
+/// (see `claim_udp_preparing`).
+#[inline(never)]
+pub fn recycle_expired_direct_cache(key: &TuplesKey, mac: &[u8; 6]) -> u64 {
+    if tuple_retiring(key) {
+        return 0;
+    }
+    // Allocate before taking the map lock: BPF spin locks cannot nest, and a
+    // skipped sequence value on the unrecyclable path is harmless.
+    let Some(incarnation) = allocate_flow_incarnation() else {
+        return 0;
+    };
+    let now_ns = unsafe { bpf_ktime_get_ns() };
+    let Some(ptr) = CONN_STATE_MAP.get_ptr_mut(key) else {
+        return 0;
+    };
+    unsafe { bpf_spin_lock(&mut (*ptr).lock) };
+    let state = unsafe { &mut (*ptr).value };
+    let recyclable = is_udp_direct_cache(state) && udp_conn_state_expired(state, now_ns);
+    if recyclable {
+        // The lock word stays untouched: only the published state is reset to
+        // an unpublished Preparing claim owned by the new incarnation.
+        populate_udp_conn_state_at(
+            state,
+            RoutingMeta { raw: 0 },
+            mac,
+            UdpDecisionState::Preparing,
+            0,
+            incarnation,
+            now_ns,
+        );
+    }
+    unsafe { bpf_spin_unlock(&mut (*ptr).lock) };
+    if recyclable {
+        send_flow_created(key, incarnation);
+        incarnation
+    } else {
+        0
+    }
 }
 
 #[inline(always)]
@@ -271,15 +329,35 @@ pub fn lookup_udp_seen(key: &TuplesKey) -> Option<&'static mut ConnState> {
 }
 
 /// A live hit already decided expiry and renewal under one lock. A failed
-/// lookup may be a fence/expired hit, never permission to replace that owner.
+/// lookup may be a fence or an expired owned entry, never permission to
+/// replace that owner. An expired pure direct-offload cache entry is reported
+/// as a miss so the ingress can rebuild it in place instead of dropping until
+/// the retirement worker reaches it.
 #[inline(always)]
 pub(crate) fn lookup_udp_available(key: &TuplesKey) -> Result<Option<&'static mut ConnState>, ()> {
     match lookup_udp_seen(key) {
         Some(state) if state.state == UdpDecisionState::Preparing as u8 => Err(()),
         Some(state) => Ok(Some(state)),
-        None if tuple_retiring(key) || CONN_STATE_MAP.get_ptr(key).is_some() => Err(()),
+        None if tuple_retiring(key) => Err(()),
+        None if expired_direct_cache_reclaimable(key) => Ok(None),
+        None if CONN_STATE_MAP.get_ptr(key).is_some() => Err(()),
         None => Ok(None),
     }
+}
+
+/// Whether `key` still holds an expired pure direct-offload cache entry that
+/// the next forward packet may replace in place (checked under the entry lock).
+#[inline(always)]
+fn expired_direct_cache_reclaimable(key: &TuplesKey) -> bool {
+    let Some(ptr) = CONN_STATE_MAP.get_ptr_mut(key) else {
+        return false;
+    };
+    let now = unsafe { bpf_ktime_get_ns() };
+    unsafe { bpf_spin_lock(&mut (*ptr).lock) };
+    let state = unsafe { &(*ptr).value };
+    let reclaimable = is_udp_direct_cache(state) && udp_conn_state_expired(state, now);
+    unsafe { bpf_spin_unlock(&mut (*ptr).lock) };
+    reclaimable
 }
 
 /// Queued decisions keep a userspace-owned clock until their final state is published.
@@ -343,7 +421,18 @@ fn __mark_udp_seen(
         return core::ptr::null_mut();
     };
     let mac = if args.has_mac() { args.mac } else { [0; 6] };
-    let incarnation = claim_udp_preparing(key, &mac);
+    let incarnation = match claim_udp_preparing(key, &mac) {
+        Some(incarnation) => {
+            send_flow_created(key, incarnation);
+            incarnation
+        }
+        None if args.has_routing() => {
+            // A forward WAN UDP packet may replace an expired pure direct-offload
+            // cache entry in place; reverse-only observation keeps its old rule.
+            recycle_expired_direct_cache(key, &mac)
+        }
+        None => 0,
+    };
     if incarnation == 0 {
         return core::ptr::null_mut();
     }
@@ -358,38 +447,12 @@ fn __mark_udp_seen(
     // interleaved with runtime stores and `tcp_syn_isn|reserved` (64..72)
     // collapses into one wider store.
     let new_state = unsafe { &mut *output };
-    unsafe {
-        (
-            &raw mut (*output).is_wan_ingress_direction).write_unaligned((is_wan_ingress_direction != 0) as u8,
-        ); // R
-        (&raw mut (*output).state).write_unaligned(UdpDecisionState::None as u8); // Z @1
-        (&raw mut (*output).pid).write_unaligned(args.pid); // R
-        (&raw mut (*output).tcp_syn_flags).write_unaligned(0); // Z @2
-        (&raw mut (*output).incarnation).write_unaligned(incarnation); // R
-        (&raw mut (*output).decision_token).write_unaligned(0); // Z @4
-        if has_rt {
-            new_state.meta = build_routing_meta(args.outbound, args.mark, args.must, args.dscp);
-            new_state.meta.raw |= routing_meta_flags;
-        } else {
-            (&raw mut (*output).meta).write_unaligned(RoutingMeta { raw: 0 }); // Z @16
-        }
-        (&raw mut (*output).last_seen_ns).write_unaligned(now); // R
-        if !has_mac {
-            // mac[6] + padding[2] are adjacent: one zero store covers both.
-            ((&raw mut (*output).mac).cast::<u64>()).write_unaligned(0); // Z @24
-        }
-        if has_pname {
-            (&raw mut (*output).padding).write_unaligned([0; 2]); // Z @30
-        }
-        if !has_pname {
-            ((&raw mut (*output).pname).cast::<u64>().add(1)).write_unaligned(0); // Z @40
-        }
-        (&raw mut (*output).trace_id).write_unaligned(args.trace_id); // R
-        if !has_pname {
-            ((&raw mut (*output).pname).cast::<u64>()).write_unaligned(0); // Z @32
-        }
-        ((&raw mut (*output).tcp_syn_isn).cast::<u64>()).write_unaligned(0); // Z @64 isn+reserved
-    }
+    new_state.is_wan_ingress_direction = (is_wan_ingress_direction != 0) as u8;
+    new_state.state = UdpDecisionState::None as u8;
+    new_state.incarnation = incarnation;
+    new_state.last_seen_ns = now;
+    new_state.pid = args.pid;
+    new_state.trace_id = args.trace_id;
     if has_rt {
         if args.has_mac() {
             new_state.mac.copy_from_slice(&args.mac);

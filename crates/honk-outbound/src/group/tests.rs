@@ -2629,7 +2629,9 @@ fn selector_update_defers_probe_wake_and_excludes_builtin_finals() {
 
     assert!(!alive.is_probe_suspended(a));
     assert!(!alive.is_probe_suspended(backup));
-    assert!(alive.is_probe_suspended(DIRECT_NODE_ID));
+    // direct is never suspended: its IPv4/IPv6 support record must stay fresh
+    // for DNS AAAA and literal-IPv6 admission decisions.
+    assert!(!alive.is_probe_suspended(DIRECT_NODE_ID));
     assert!(alive.is_probe_suspended(BLOCK_NODE_ID));
     assert!(trigger_rx.try_recv().is_err());
 
@@ -3208,4 +3210,69 @@ fn selection_after_idle_wake_races_stale_picks_with_old_measurements() {
     assert_eq!(plan.mode, SelectionPlanMode::Authoritative);
     assert_eq!(plan.nodes.len(), 1);
     assert_eq!(plan.nodes[0].name, pick);
+}
+
+#[test]
+fn outbound_ipv6_capability_checks_group_health_and_direct_record() {
+    let a = make_node(nid("cap-a"), "cap-a");
+    let group = make_group("cap-group", GroupPolicy::Selector, vec![a.id]);
+    let final_group = Group {
+        name: "cap-final".into(),
+        policy: GroupPolicy::Selector,
+        final_outbound: Some("direct".into()),
+        ..Default::default()
+    };
+    let alive = Arc::new(AliveDialerSet::new());
+    alive.enable_health_history();
+    let manager = GroupManager::with_alive_set(
+        &[group, final_group],
+        std::slice::from_ref(&a),
+        Some(Arc::clone(&alive)),
+    );
+    assert!(manager.outbound_has_alive_family("cap-group", ProbeDomain::Tcp, IpVersion::V6));
+    alive.report_unavailable_forced(a.id, ProbeDomain::Tcp, IpVersion::V6);
+    assert!(
+        !manager.outbound_has_alive_family("cap-group", ProbeDomain::Tcp, IpVersion::V6),
+        "group with only a V6-dead leaf has no usable IPv6 exit"
+    );
+    assert!(manager.outbound_has_alive_family("cap-group", ProbeDomain::Tcp, IpVersion::V4));
+
+    // Direct starts unknown: no usable IPv6 capability until a healthy
+    // observation is recorded.
+    assert!(!manager.outbound_has_alive_family("direct", ProbeDomain::Tcp, IpVersion::V6));
+    assert!(!manager.outbound_has_alive_family("cap-final", ProbeDomain::Tcp, IpVersion::V6));
+    let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10);
+    let direct = honk_config::config::DIRECT_NODE_ID;
+    let ticket = alive.probe_ticket(direct);
+    assert!(alive.complete_probe(
+        &ticket,
+        None,
+        crate::alive::HealthObservation::probe(
+            ProbeDomain::Tcp,
+            crate::alive::HealthMeasurement::HttpHeaders,
+            IpVersion::V6,
+            Some(Duration::from_millis(12)),
+            at,
+        )
+    ));
+    assert!(manager.outbound_has_alive_family("direct", ProbeDomain::Tcp, IpVersion::V6));
+    assert!(manager.outbound_has_alive_family("cap-final", ProbeDomain::Tcp, IpVersion::V6));
+    // A newer unavailable observation flips the record back to false.
+    let at2 = at + std::time::Duration::from_secs(1);
+    let ticket = alive.probe_ticket(direct);
+    assert!(alive.complete_probe(
+        &ticket,
+        None,
+        crate::alive::HealthObservation::probe(
+            ProbeDomain::Tcp,
+            crate::alive::HealthMeasurement::HttpHeaders,
+            IpVersion::V6,
+            None,
+            at2,
+        )
+    ));
+    assert!(!manager.outbound_has_alive_family("direct", ProbeDomain::Tcp, IpVersion::V6));
+    assert!(!manager.outbound_has_alive_family("cap-final", ProbeDomain::Tcp, IpVersion::V6));
+    // Unknown names never suppress routing.
+    assert!(manager.outbound_has_alive_family("missing", ProbeDomain::Tcp, IpVersion::V6));
 }

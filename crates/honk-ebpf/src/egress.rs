@@ -1011,5 +1011,3 @@ fn do_wan_egress_udp_tail(ctx: &TcContext) -> Verdict {
     };
     do_tproxy_wan_egress_udp(ctx, link_h_len, unsafe { &mut *pkt })
 }
-
-

@@ -3,6 +3,59 @@
 use super::*;
 
 impl GroupManager {
+    /// Whether the built-in direct egress currently has a healthy record for
+    /// `ipver`. Without an alive set (uninstrumented tests) nothing can be
+    /// judged, so the caller keeps its existing behavior.
+    fn direct_family_available(&self, ipver: IpVersion) -> bool {
+        match &self.alive_set {
+            Some(alive) => alive.direct_family_health(ipver) == Some(true),
+            None => true,
+        }
+    }
+
+    fn node_family_available(
+        &self,
+        node: &honk_config::node::Node,
+        domain: ProbeDomain,
+        ipver: IpVersion,
+    ) -> bool {
+        match node.protocol() {
+            honk_config::types::NodeProtocol::Direct => self.direct_family_available(ipver),
+            honk_config::types::NodeProtocol::Block => false,
+            _ => self.is_node_selectable_for_domain(node.id, domain, ipver),
+        }
+    }
+
+    /// Whether a routed outbound name (group tag, bare node name, or builtin
+    /// `direct`/`block`) currently has a usable exit for `domain` over
+    /// `ipver`. Pure in-memory lookup of the router target and health table;
+    /// no network I/O and no selection side effects. Unknown outbound names
+    /// return `true` so a missing manager/snapshot never suppresses routing.
+    pub fn outbound_has_alive_family(
+        &self,
+        outbound: &str,
+        domain: ProbeDomain,
+        ipver: IpVersion,
+    ) -> bool {
+        if outbound.eq_ignore_ascii_case("direct") {
+            return self.direct_family_available(ipver);
+        }
+        if outbound.eq_ignore_ascii_case("block") {
+            return false;
+        }
+        if let Some(node) = self.node_by_name(outbound) {
+            return self.node_family_available(node, domain, ipver);
+        }
+        if self.groups.contains_key(outbound) {
+            let plan = self.peek_selection_plan_for_domain(outbound, domain, ipver);
+            return plan
+                .nodes
+                .iter()
+                .any(|node| self.node_family_available(node, domain, ipver));
+        }
+        true
+    }
+
     /// Whether a node is selectable for this traffic domain and IP version.
     ///
     /// UDP capability is required even without health tracking; block remains

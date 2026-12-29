@@ -327,7 +327,7 @@ fn reserve_source(
         EndpointReservation::Initializing(lease) => lease,
         _ => panic!("source test expected a fresh endpoint"),
     };
-    assert!(lease.bind_selected_node(node_id));
+    assert!(lease.bind_selected_node_family(node_id, honk_outbound::alive::IpVersion::V4));
     lease
 }
 
@@ -625,9 +625,6 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
         receive_reply(&client).await,
         (b"reply-a".to_vec(), target_a)
     );
-    endpoint_b.source_flow_idle_expired();
-    assert!(pool.sources.get(&scope).is_some());
-    assert!(!endpoint_b.dead.load(Ordering::Acquire));
     assert_eq!(endpoint_a.byte_counters().1.load(Ordering::Relaxed), 7);
     assert_eq!(endpoint_b.byte_counters().1.load(Ordering::Relaxed), 0);
     replies[&first.connection]
@@ -859,7 +856,10 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
         identity_b.0,
         identity_b.1,
     ));
-    for _ in 0..2 {
+    // Five failures sit on the node — one below the traffic-death threshold
+    // of six. The transport-timeout failure below supplies the sixth and
+    // marks DataUdp dead.
+    for _ in 0..5 {
         alive.report_unavailable_traffic(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,

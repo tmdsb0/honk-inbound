@@ -41,6 +41,8 @@ pub(super) struct InboundDial {
 pub(super) enum InboundDialError {
     #[error("connection blocked by outbound '{0}'")]
     Blocked(String),
+    #[error("outbound '{0}' has no usable IPv6 exit for a literal IPv6 target")]
+    Ipv6Unavailable(String),
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -118,6 +120,17 @@ impl ControlPlaneHandle {
         };
         if outbound == "block" {
             return Err(InboundDialError::Blocked(outbound));
+        }
+        // A literal IPv6 destination cannot be steered back to IPv4
+        // (there is no DNS answer to suppress): reject it before dialing when
+        // the routed outbound has no usable IPv6 exit instead of hanging
+        // until the dial timeout. Domain targets are unaffected; their AAAA
+        // answers are already gated at the DNS response stage.
+        if target_domain.is_none()
+            && target_ip.is_ipv6()
+            && !groups.outbound_has_alive_family(&outbound, ProbeDomain::Tcp, IpVersion::V6)
+        {
+            return Err(InboundDialError::Ipv6Unavailable(outbound));
         }
 
         let node = resolve_inbound_node(&groups, &outbound, ipver, ProbeDomain::Tcp)?;

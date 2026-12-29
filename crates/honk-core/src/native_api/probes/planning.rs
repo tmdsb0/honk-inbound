@@ -16,8 +16,16 @@ pub(super) struct Candidate {
     pub(super) family: Family,
     pub(super) rows: Vec<usize>,
 }
+/// One probe destination. HTTP probes can carry several configured URLs
+/// (each with its own request/Host/SNI); the DNS probe carries one target.
+pub(super) struct Destination {
+    pub(super) http: Option<http::Request<()>>,
+    pub(super) host: String,
+    pub(super) port: u16,
+}
 pub(super) struct Attempt {
-    pub(super) candidate: Candidate,
+    pub(super) candidate: usize,
+    pub(super) target: usize,
     pub(super) addr: SocketAddr,
     pub(super) server: Option<IpAddr>,
 }
@@ -34,8 +42,7 @@ pub(super) struct Context {
     // Retain the DNS generation until every prepared attempt has completed.
     pub(super) dns: PinnedNameResolver,
     pub(super) group: Option<String>,
-    pub(super) http: Option<http::Request<()>>,
-    destination: Option<(String, u16)>,
+    pub(super) destinations: Vec<Destination>,
 }
 pub(super) struct Plan {
     pub(super) context: Context,
@@ -45,6 +52,7 @@ pub(super) struct Plan {
 pub(super) struct PreparedPlan {
     pub(super) context: Context,
     pub(super) result: ProbeResult,
+    pub(super) candidates: Vec<Candidate>,
     pub(super) attempts: Vec<Attempt>,
     pub(super) skipped: Vec<AddressUnavailable>,
 }
@@ -283,44 +291,79 @@ fn plan(
             }
         }
     }
-    let (http, destination) = match request.kind {
-        Kind::TcpConnect => (None, None),
+    let destinations = match request.kind {
+        Kind::TcpConnect => Vec::new(),
         Kind::Http => {
             const URLS: [&str; 2] = ["check_url", "tcp_check_url"];
             let unusable_url = || configured("The configured HTTP check URL is not usable", &URLS);
-            let url = group
+            let custom = group
                 .as_ref()
                 .and_then(|name| manager.group(name))
-                .and_then(|group| group.check_url.as_deref())
-                .or_else(|| config.global.tcp_check_url.first().map(String::as_str))
-                .ok_or_else(|| configured("No HTTP check URL is configured", &URLS))?;
-            let method = &config.global.tcp_check_http_method;
-            let http =
-                honk_outbound::urltest::health_http_probe_request(url, method).map_err(|_| {
-                    if honk_outbound::urltest::probe_method(method).is_err() {
-                        configured(
-                            "The configured HTTP check method is not usable",
-                            &["tcp_check_http_method"],
-                        )
-                    } else {
-                        unusable_url()
+                .and_then(|group| group.check_url.as_deref());
+            let urls: Vec<&str> = match custom {
+                Some(url) => vec![url],
+                None => {
+                    let urls: Vec<&str> = config
+                        .global
+                        .tcp_check_url
+                        .iter()
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|url| !url.is_empty())
+                        .collect();
+                    if urls.is_empty() {
+                        return Err(configured("No HTTP check URL is configured", &URLS));
                     }
-                })?;
-            let host = http
-                .uri()
-                .host()
-                .ok_or_else(unusable_url)?
-                .trim_matches(['[', ']'])
-                .to_owned();
-            let port =
-                http.uri()
-                    .port_u16()
-                    .unwrap_or(if http.uri().scheme_str() == Some("https") {
-                        443
-                    } else {
-                        80
-                    });
-            (Some(http), Some((host, port)))
+                    urls
+                }
+            };
+            let method = &config.global.tcp_check_http_method;
+            if honk_outbound::urltest::probe_method(method).is_err() {
+                return Err(configured(
+                    "The configured HTTP check method is not usable",
+                    &["tcp_check_http_method"],
+                ));
+            }
+            let mut destinations = Vec::new();
+            for url in urls {
+                let Ok(http) = honk_outbound::urltest::health_http_probe_request(url, method)
+                else {
+                    // A custom group URL is the group's only target, so an
+                    // invalid one is an error; a global list skips bad entries
+                    // as long as at least one usable target remains.
+                    if custom.is_some() {
+                        return Err(unusable_url());
+                    }
+                    continue;
+                };
+                let Some(host) = http
+                    .uri()
+                    .host()
+                    .map(|host| host.trim_matches(['[', ']']).to_owned())
+                else {
+                    if custom.is_some() {
+                        return Err(unusable_url());
+                    }
+                    continue;
+                };
+                let port =
+                    http.uri()
+                        .port_u16()
+                        .unwrap_or(if http.uri().scheme_str() == Some("https") {
+                            443
+                        } else {
+                            80
+                        });
+                destinations.push(Destination {
+                    http: Some(http),
+                    host,
+                    port,
+                });
+            }
+            if destinations.is_empty() {
+                return Err(unusable_url());
+            }
+            destinations
         }
         Kind::Dns => {
             let dns_check_target = || {
@@ -329,17 +372,23 @@ fn plan(
                     &["udp_check_dns"],
                 )
             };
-            match honk_config::check::select_dns_check_target(&config.global.udp_check_dns)
-                .map_err(|_| dns_check_target())?
-                .ok_or_else(dns_check_target)?
-            {
-                honk_config::check::DnsCheckTarget::Literal(addr) => {
-                    (None, Some((addr.ip().to_string(), addr.port())))
-                }
-                honk_config::check::DnsCheckTarget::Domain { host, port } => {
-                    (None, Some((host.to_owned(), port)))
-                }
-            }
+            let (host, port) =
+                match honk_config::check::select_dns_check_target(&config.global.udp_check_dns)
+                    .map_err(|_| dns_check_target())?
+                    .ok_or_else(dns_check_target)?
+                {
+                    honk_config::check::DnsCheckTarget::Literal(addr) => {
+                        (addr.ip().to_string(), addr.port())
+                    }
+                    honk_config::check::DnsCheckTarget::Domain { host, port } => {
+                        (host.to_owned(), port)
+                    }
+                };
+            vec![Destination {
+                http: None,
+                host,
+                port,
+            }]
         }
     };
     let result = ProbeResult {
@@ -366,8 +415,7 @@ fn plan(
             registry,
             dns,
             group,
-            http,
-            destination,
+            destinations,
         },
         result,
         candidates,
@@ -416,32 +464,9 @@ pub(super) async fn prepare(plan: Plan) -> Result<PreparedPlan, ApiError> {
         candidates,
     } = plan;
     let mut resolved = HashMap::new();
-    let mut attempts = Vec::with_capacity(candidates.len());
+    let mut attempts = Vec::new();
     let mut skipped = Vec::new();
-    for candidate in candidates {
-        let (host, port) = context
-            .destination
-            .as_ref()
-            .map(|(host, port)| (host.as_str(), *port))
-            .unwrap_or((candidate.node.host(), candidate.node.port));
-        if port == 0 {
-            return Err(unsupported(
-                "The probe destination requires a nonzero port",
-                json!({"check":"port"}),
-            ));
-        }
-        let ips = resolve(
-            &context.dns,
-            &mut resolved,
-            host,
-            "Resolving the probe destination was refused locally",
-        )
-        .await?;
-        let addr = ips
-            .iter()
-            .copied()
-            .find(|&ip| candidate.family.matches(ip))
-            .map(|ip| SocketAddr::new(ip, port));
+    for (candidate_index, candidate) in candidates.iter().enumerate() {
         let needs_server = context.spec.kind != Kind::TcpConnect
             && candidate.node.protocol() != honk_config::types::NodeProtocol::Direct;
         let server = if needs_server {
@@ -456,31 +481,89 @@ pub(super) async fn prepare(plan: Plan) -> Result<PreparedPlan, ApiError> {
         } else {
             None
         };
-        if candidate.transport == Transport::Udp
-            && !honk_outbound::descriptor::udp_target_allowed(&candidate.node, port)
-        {
-            return Err(unsupported(
-                "The probed node does not carry UDP to the probe port",
-                json!({"field":"transport","allowed":["tcp"]}),
-            ));
-        }
-        match addr {
-            Some(addr) if !needs_server || server.is_some() => {
+        // TCP connect has no configured destination: it dials the node's own
+        // server address. HTTP/DNS use the captured destination(s); a global
+        // HTTP probe can have one per configured tcp_check_url entry.
+        let target_count = if context.spec.kind == Kind::TcpConnect {
+            1
+        } else {
+            context.destinations.len()
+        };
+        let mut added_any = false;
+        for target_index in 0..target_count {
+            let (host, port) = if context.spec.kind == Kind::TcpConnect {
+                (candidate.node.host(), candidate.node.port)
+            } else {
+                let destination = &context.destinations[target_index];
+                (destination.host.as_str(), destination.port)
+            };
+            if port == 0 {
+                return Err(unsupported(
+                    "The probe destination requires a nonzero port",
+                    json!({"check":"port"}),
+                ));
+            }
+            let ips = match resolve(
+                &context.dns,
+                &mut resolved,
+                host,
+                "Resolving the probe destination was refused locally",
+            )
+            .await
+            {
+                Ok(ips) => ips,
+                Err(error) => {
+                    // One refused target host in a multi-target global HTTP
+                    // probe must not discard the other usable targets.
+                    if context.spec.kind == Kind::Http && target_count > 1 {
+                        tracing::debug!(
+                            host,
+                            "probe destination resolution refused; skipping target"
+                        );
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            let Some(addr) = ips
+                .iter()
+                .copied()
+                .find(|&ip| candidate.family.matches(ip))
+                .map(|ip| SocketAddr::new(ip, port))
+            else {
+                // This target has no address in the requested family; skip it
+                // rather than counting it as a family failure.
+                continue;
+            };
+            if candidate.transport == Transport::Udp
+                && !honk_outbound::descriptor::udp_target_allowed(&candidate.node, port)
+            {
+                return Err(unsupported(
+                    "The probed node does not carry UDP to the probe port",
+                    json!({"field":"transport","allowed":["tcp"]}),
+                ));
+            }
+            if !needs_server || server.is_some() {
                 attempts.push(Attempt {
-                    candidate,
+                    candidate: candidate_index,
+                    target: target_index,
                     addr,
                     server,
                 });
+                added_any = true;
             }
-            _ => skipped.push(AddressUnavailable {
-                rows: candidate.rows,
+        }
+        if !added_any {
+            skipped.push(AddressUnavailable {
+                rows: candidate.rows.clone(),
                 observed_at: SystemTime::now(),
-            }),
+            });
         }
     }
     Ok(PreparedPlan {
         context,
         result,
+        candidates,
         attempts,
         skipped,
     })

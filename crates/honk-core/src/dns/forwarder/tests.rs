@@ -469,6 +469,7 @@ mod cache_routing;
 #[cfg(feature = "native-api")]
 mod diagnostic;
 mod family_and_failures;
+mod ipv6_gate;
 mod rule_pipeline;
 mod service_flush;
 mod singleflight;

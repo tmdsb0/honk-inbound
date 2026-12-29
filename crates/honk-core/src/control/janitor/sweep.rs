@@ -208,7 +208,7 @@ impl BpfJanitor {
         gauge: &mut OccupancyGauge,
         occ_counters: Option<((u64, u64), u64)>,
         tuning: ScanTuning,
-    ) -> anyhow::Result<(u64, usize)> {
+    ) -> anyhow::Result<AuxScanResult> {
         let (scan, retired) = self
             .sweep(
                 ("conn-state", 0),
@@ -239,7 +239,7 @@ impl BpfJanitor {
             );
         }
         retired?;
-        Ok((scan.deleted, scan.scanned))
+        Ok(scan)
     }
 
     pub(super) async fn cleanup_redirect_track_at(

@@ -185,3 +185,112 @@ async fn cap_eviction_after_release_shuts_down_outbound_and_reports_cleanup_fail
         Err(DnsPauseError::TaskFailed)
     ));
 }
+
+#[tokio::test]
+async fn released_retirement_drops_the_outbound_registry() {
+    let outbound = outbound();
+    let (old, _) = pooled_runtime(1, Some(Arc::clone(&outbound)));
+    let provider = DnsServiceProvider::new(old);
+    let outbound_weak = Arc::downgrade(&outbound);
+    drop(outbound);
+
+    provider.publish(runtime(2, 0).0);
+
+    assert!(eventually(|| outbound_weak.upgrade().is_none()).await);
+    provider.shutdown().await;
+}
+
+#[tokio::test]
+async fn released_retirements_do_not_count_towards_the_cap() {
+    let provider = DnsServiceProvider::new(runtime(0, 0).0);
+
+    // Three quick generations drain and release while their entries remain
+    // listed in the retired deque.
+    for generation in 1..=3 {
+        let previous = Arc::downgrade(&provider.current());
+        provider.publish(runtime(generation, 0).0);
+        assert!(eventually(|| previous.upgrade().is_none()).await);
+    }
+    let (draining, draining_transport) = runtime(4, 0);
+    let draining_weak = Arc::downgrade(&draining);
+    let previous = Arc::downgrade(&provider.current());
+    provider.publish(draining);
+    assert!(eventually(|| previous.upgrade().is_none()).await);
+    let lease = provider.try_acquire().unwrap();
+
+    // Every later publication retires a generation that drains immediately;
+    // the released entries must not fill the cap and evict the leased one.
+    let mut replacement_weak = None;
+    for generation in 5..=10 {
+        let (replacement, _) = runtime(generation, 0);
+        let weak = Arc::downgrade(&replacement);
+        provider.publish(replacement);
+        if let Some(previous) = replacement_weak.replace(weak) {
+            assert!(eventually(|| previous.upgrade().is_none()).await);
+        }
+    }
+
+    assert_eq!(draining_transport.closes.load(Ordering::SeqCst), 0);
+    assert_ne!(lease.runtime().state(), RuntimeState::Closed);
+    assert_eq!(provider.unreleased_retired_count(), 1);
+    assert_eq!(provider.retired_count(), 2);
+
+    drop(lease);
+    assert!(eventually(|| draining_transport.closes.load(Ordering::SeqCst) == 1).await);
+    assert!(eventually(|| draining_weak.upgrade().is_none()).await);
+    assert_eq!(provider.unreleased_retired_count(), 0);
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lease_churn_during_publication_drains_every_retired_generation() {
+    let provider = Arc::new(DnsServiceProvider::new(runtime(0, 0).0));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut churners = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let provider = Arc::clone(&provider);
+        let stop = Arc::clone(&stop);
+        churners.spawn(async move {
+            while !stop.load(Ordering::Acquire) {
+                if let Ok(lease) = provider.try_acquire() {
+                    tokio::task::yield_now().await;
+                    drop(lease);
+                } else {
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+    }
+
+    let mut retired = Vec::new();
+    let mut current = Arc::downgrade(&provider.current());
+    for generation in 1..=24 {
+        let (replacement, _) = runtime(generation, 0);
+        retired.push(current);
+        current = Arc::downgrade(&replacement);
+        provider.publish(replacement);
+        if generation % 4 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    stop.store(true, Ordering::Release);
+    while let Some(result) = churners.join_next().await {
+        result.unwrap();
+    }
+
+    // Every retired generation must drain once lease churn stops: no
+    // supervisor may stay parked on a missed lease wakeup.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while retired.iter().any(|weak| weak.upgrade().is_some()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("lease churn must not strand a retired generation");
+
+    assert!(eventually(|| provider.unreleased_retired_count() == 0).await);
+    assert!(provider.retired_count() <= MAX_RETIRED_RUNTIMES);
+    provider.shutdown().await;
+    assert_eq!(provider.unreleased_retired_count(), 0);
+    assert_eq!(provider.supervisor_count(), 0);
+}

@@ -48,6 +48,10 @@ fn repeated_expiry_hints_are_bounded_without_renewing_or_releasing_refused_flows
             {
                 let key = tuple(src, dst, 45500 + index as u16, 443, proto);
                 seed(&backend, side, &key, src, dst);
+                while let Some(item) = ring.next() {
+                    let event: DaeEvent = unsafe { ptr::read_unaligned(item.as_ptr().cast()) };
+                    assert_eq!(event.type_, DaeEventType::FlowCreated as u32);
+                }
                 let mut expired = backend.conn_state_lookup(&key).unwrap().unwrap();
                 expired.state = state;
                 expired.last_seen_ns = now_ns() - age;

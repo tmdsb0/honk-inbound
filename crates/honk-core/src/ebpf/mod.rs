@@ -724,6 +724,13 @@ pub trait EbpfBackend: Send + Sync {
     ) -> anyhow::Result<TcpSocketOwnership>;
     fn take_expiry_hints(&mut self) -> Option<tokio::sync::mpsc::Receiver<FlowExpiryHint>>;
 
+    /// Receiver of kernel `FlowCreated` notifications for the deadline-driven
+    /// expiry queue. Taken once and returned on worker stop, mirroring
+    /// `take_expiry_hints`; backends without a kernel event stream return None.
+    fn take_flow_created_events(&mut self) -> Option<tokio::sync::mpsc::Receiver<FlowCreated>> {
+        None
+    }
+
     /// Validate the pinned allocator map and its locked value before admission.
     fn verify_udp_decision_sequence(&self) -> anyhow::Result<()>;
 

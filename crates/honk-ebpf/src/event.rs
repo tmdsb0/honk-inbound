@@ -128,3 +128,30 @@ pub fn send_flow_expired(key: &honk_ebpf_common::redirect_need::TuplesKey, incar
         );
     }
 }
+
+/// Announce one newly installed conn-state incarnation.
+///
+/// Emitted once when a flow's `CONN_STATE_MAP` entry is created (and when a
+/// TCP flow enters CLOSING, shortening its deadline) — never per packet.
+/// Userspace uses it to arm its deadline-sorted expiry queue; a lost ring
+/// reservation only leaves that flow to the janitor backstop.
+#[inline(never)]
+pub fn send_flow_created(key: &honk_ebpf_common::redirect_need::TuplesKey, incarnation: u64) {
+    let now = unsafe { bpf_ktime_get_ns() };
+    let Some(mut reservation) = EVENT_RINGBUF.reserve(0) else {
+        return;
+    };
+    let event: &mut DaeEvent = unsafe {
+        reservation.as_mut_ptr().write_bytes(0, 1);
+        reservation.assume_init_mut()
+    };
+    event.timestamp = now;
+    event.type_ = honk_ebpf_common::event::DaeEventType::FlowCreated as u32;
+    event.incarnation = incarnation;
+    event.l4proto = key.l4proto;
+    event.sip = unsafe { key.src_ip.u6_addr32 };
+    event.dip = unsafe { key.dst_ip.u6_addr32 };
+    event.sport = key.src_port;
+    event.dport = key.dst_port;
+    reservation.submit(0);
+}

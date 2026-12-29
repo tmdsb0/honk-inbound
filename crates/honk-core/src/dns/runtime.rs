@@ -222,7 +222,11 @@ impl DnsRuntime {
     }
 
     async fn cancelled(&self) {
+        // Register before checking the flag: `notify_waiters` stores no permit,
+        // so a wakeup between the check and the first poll would be lost.
         let cancelled = self.cancellation.notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
         if !self.cancellation_requested.load(Ordering::Acquire) {
             cancelled.await;
         }
@@ -289,7 +293,12 @@ impl DnsRuntime {
 
     async fn wait_for_zero_leases(&self) {
         loop {
+            // `notify_waiters` stores no permit; enable the waiter before
+            // reading the count so a lease drop cannot be missed between the
+            // check and the first poll of `released`.
             let released = self.lease_released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
             if self.lease_count() == 0 {
                 return;
             }
@@ -299,7 +308,10 @@ impl DnsRuntime {
 
     pub(crate) async fn wait_closed(&self) {
         loop {
+            // Same lost-wakeup ordering as `wait_for_zero_leases`.
             let closed = self.closed.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
             if self.state() == RuntimeState::Closed {
                 return;
             }

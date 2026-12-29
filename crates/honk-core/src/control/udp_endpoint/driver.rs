@@ -236,6 +236,17 @@ impl From<Arc<UdpSocket>> for DriverReplySocket {
 }
 
 impl DriverReplySocket {
+    /// Whether a reply source of the other address family than the client
+    /// must be dropped before delivery. The raw anyfrom arms send the
+    /// payload unchanged through a socket bound to the dialed target, so the
+    /// client must share the source's family; the SOCKS5 arm writes a UDP
+    /// reply header whose ATYP encodes the real peer's own family
+    /// independently of the client socket, so IPv6 replies reach an IPv4
+    /// client (and vice versa) just as validly.
+    pub(super) fn requires_client_family_match(&self) -> bool {
+        !matches!(self, Self::Socks5(_))
+    }
+
     /// Folds the test-only untracked socket into the bounded arm so the
     /// receive paths only ever see production sinks.
     fn normalize(self) -> Self {
@@ -632,9 +643,9 @@ pub(super) async fn run_endpoint_driver(
     };
     #[cfg(feature = "native-api")]
     endpoint.finish_native_driver(&result);
-    if endpoint.is_source() && result.as_ref().err().is_some_and(is_reply_idle_timeout) {
-        endpoint.source_flow_idle_expired();
-    }
+    // A reply-idle timeout only retires this endpoint through the driver
+    // cleanup guard (`retire_if_same`); it never upgrades to an owner-wide
+    // or node-health failure. A quiet flow is not node evidence.
     // Capture the score before the error-triggered death callback can retire it.
     let outcome = score_driver_outcome(&endpoint, &result);
     if let Err(error) = &result
@@ -646,7 +657,7 @@ pub(super) async fn run_endpoint_driver(
             honk_outbound::proxy::PacketErrorClass::Congestion
                 | honk_outbound::proxy::PacketErrorClass::Rejected
         )
-        && !(is_reply_idle_timeout(error) && endpoint.has_reply())
+        && !is_reply_idle_timeout(error)
     {
         alive_set.report_unavailable_traffic(
             endpoint.node_id,
@@ -699,12 +710,8 @@ async fn send_source_followers(
     outbound_tracker: OutboundTracker,
     mut send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> io::Result<()> {
-    let mut reply_epoch = endpoint.reply_epoch.load(Ordering::Acquire);
-    let reply_idle_timeout = tokio::time::sleep(if endpoint.has_reply() {
-        REPLY_IDLE_TIMEOUT
-    } else {
-        NO_REPLY_TIMEOUT
-    });
+    let mut activity_epoch = endpoint.reply_epoch.load(Ordering::Acquire);
+    let reply_idle_timeout = tokio::time::sleep(endpoint.idle_timeout());
     tokio::pin!(reply_idle_timeout);
     loop {
         tokio::select! {
@@ -723,16 +730,29 @@ async fn send_source_followers(
                     packet,
                     false,
                 ).await {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        // Sending is liveness evidence: a unidirectional flow
+                        // (nothing ever comes back) must not idle out while
+                        // datagrams keep leaving.
+                        reply_idle_timeout
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
+                    }
                     Err(PacketSendFailure::Congestion(error)) => {
                         debug!("UDP endpoint packet dropped under send congestion: {}", error);
+                        // A congestion drop still proves the sender is active:
+                        // refresh the idle clock so sustained back-pressure
+                        // cannot retire a flow that keeps sending.
+                        reply_idle_timeout
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
                     }
                     Err(PacketSendFailure::Rejected(error))
                     | Err(PacketSendFailure::Transport(error)) => return Err(error),
                 }
             }
-            changed = endpoint.wait_for_reply_after(reply_epoch) => {
-                reply_epoch = changed;
+            changed = endpoint.wait_for_activity_after(activity_epoch) => {
+                activity_epoch = changed;
                 reply_idle_timeout
                     .as_mut()
                     .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
@@ -856,6 +876,7 @@ async fn send_one(
     match result {
         Ok(started_at) => {
             endpoint.refresh();
+            endpoint.note_send();
             endpoint.tracker_upload(packet.data.len() as u64);
             if let Some(reporter) = &endpoint.score_reporter {
                 if let Some(started_at) = started_at {
@@ -868,6 +889,12 @@ async fn send_one(
             Ok(())
         }
         Err(failure) => {
+            if matches!(failure, PacketSendFailure::Congestion(_)) {
+                // Local back-pressure means this flow is still actively
+                // sending: refresh its idle/NAT clocks and the source owner
+                // receiver without counting a delivered datagram.
+                endpoint.note_send_activity();
+            }
             endpoint.native.dropped(
                 if first {
                     "first_send_failed"

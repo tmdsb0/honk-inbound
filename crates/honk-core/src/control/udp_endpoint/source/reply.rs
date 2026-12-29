@@ -99,12 +99,59 @@ impl UdpEndpointPool {
         state.active_foreign_reply = Some(peer);
         Some(ForeignReplyGuard(owner))
     }
+
+    /// A foreign reply belongs to one of this owner's flows, whose dialed
+    /// tuple did not match the reply source. Refresh activity on all of them
+    /// so a flow whose replies arrive from another address stays alive.
+    fn note_owner_reply_activity(&self, owner: &SourceOwner) {
+        for entry in self.endpoints.iter() {
+            if let EndpointEntry::Ready(ready) = entry.value()
+                && let EndpointTransport::Source(source) = &ready.endpoint.transport
+                && source.owner.id == owner.id
+            {
+                ready.endpoint.note_reply_activity();
+            }
+        }
+    }
+
+    /// A foreign reply that missed admission is still activity for a live
+    /// owner when neither the peer nor its tuple is fenced, dead, or claimed
+    /// by another flow: the carrier delivered a datagram for this scope.
+    /// Fenced peers, retiring owners, and misdirected tuples stay silent.
+    fn foreign_reply_refreshes_owner(&self, owner: &SourceOwner, peer: SocketAddr) -> bool {
+        if !owner.is_ready()
+            || !matches!(owner.scope.reply, ReplyProjection::ActualPeer)
+            || self
+                .sources
+                .get(&owner.scope)
+                .is_none_or(|entry| entry.id != owner.id)
+        {
+            return false;
+        }
+        let normalized = normalize_socket_addr(peer);
+        {
+            let state = owner.state.lock();
+            if state.retirement.is_some() || state.retired_reply_peers.contains(&normalized) {
+                return false;
+            }
+        }
+        match self
+            .endpoints
+            .get(&EndpointKey::new(owner.scope.client, peer))
+        {
+            None => true,
+            Some(entry) => matches!(entry.value(), EndpointEntry::Initializing(_)),
+        }
+    }
 }
 
 pub(super) enum SourceReplyDisposition {
     Delivered,
     Observed,
     Drop,
+    /// The reply matched a live owner (and endpoint) but could not be
+    /// delivered; it still counts as activity for the idle clocks.
+    DroppedLive,
 }
 
 /// Sends one reply within `TRANSPORT_SEND_TIMEOUT`. An immediately writable
@@ -130,11 +177,19 @@ pub(super) async fn deliver_source_reply(
     match pool.classify_source_reply(owner, peer) {
         SourceReplyTarget::Flow { endpoint, source } => {
             endpoint.native.reply_received();
-            if source.is_ipv4() != owner.scope.client.is_ipv4() {
+            if endpoint
+                .source_reply_socket()
+                .requires_client_family_match()
+                && source.is_ipv4() != owner.scope.client.is_ipv4()
+            {
+                // The tuple matched a live flow, so the carrier is still
+                // delivering: refresh activity even though this reply is
+                // dropped for its address family.
+                endpoint.note_reply_activity();
                 endpoint
                     .native
                     .dropped("reply_family_mismatch", Some("reply_family_mismatch"));
-                return SourceReplyDisposition::Drop;
+                return SourceReplyDisposition::DroppedLive;
             }
             #[cfg(test)]
             {
@@ -159,6 +214,7 @@ pub(super) async fn deliver_source_reply(
                 }
             };
             if !delivered {
+                endpoint.note_reply_activity();
                 endpoint
                     .native
                     .dropped("client_delivery_failed", Some("client_send_failed"));
@@ -173,13 +229,17 @@ pub(super) async fn deliver_source_reply(
             SourceReplyDisposition::Delivered
         }
         SourceReplyTarget::Foreign(source) => {
-            if source.is_ipv4() != owner.scope.client.is_ipv4() {
-                return SourceReplyDisposition::Drop;
-            }
             // A SOCKS5 flow wraps a foreign reply through its relay socket
             // like any other reply; a raw flow keeps the foreign anyfrom
             // socket, whose source is the replying peer.
             let sink = owner.reply_sink();
+            if sink
+                .as_ref()
+                .is_none_or(DriverReplySocket::requires_client_family_match)
+                && source.is_ipv4() != owner.scope.client.is_ipv4()
+            {
+                return SourceReplyDisposition::Drop;
+            }
             let wrapped;
             let foreign_socket;
             let (socket, payload): (&UdpSocket, &[u8]) = match &sink {
@@ -199,6 +259,10 @@ pub(super) async fn deliver_source_reply(
                 }
             };
             let Some(_reply) = pool.admit_foreign_source_reply(owner, source) else {
+                if pool.foreign_reply_refreshes_owner(owner, source) {
+                    pool.note_owner_reply_activity(owner);
+                    return SourceReplyDisposition::DroppedLive;
+                }
                 return SourceReplyDisposition::Drop;
             };
             #[cfg(test)]
@@ -214,6 +278,7 @@ pub(super) async fn deliver_source_reply(
                 SourceReplyDisposition::Observed
             } else {
                 owner.node_tracker.add_bytes(0, data.len() as u64);
+                pool.note_owner_reply_activity(owner);
                 SourceReplyDisposition::Delivered
             }
         }

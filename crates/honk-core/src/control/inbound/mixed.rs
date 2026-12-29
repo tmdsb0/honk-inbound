@@ -10,6 +10,7 @@
 //! CONNECT is a tunnel: it returns after the relay ends.
 
 use super::super::connection::ControlPlaneHandle;
+use super::super::sockets::{arm_client_liveness, clear_client_keepalive};
 use super::dial::{InboundDial, InboundDialError};
 use super::http::{self, CONNECT_ESTABLISHED};
 use super::param::{self, ClientParam, InboundTarget, ProtoError, ReadBuffer};
@@ -22,7 +23,6 @@ use honk_config::ListenerConfig;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
@@ -147,36 +147,6 @@ impl Drop for Tracked {
     }
 }
 
-/// Listener sockets have no eBPF janitor. A client that vanishes without
-/// FIN/RST (cellular handover, radio drop) must therefore be detected by the
-/// kernel, not by a userspace timer. Keepalive covers the idle case;
-/// `TCP_USER_TIMEOUT` bounds how long unacknowledged upstream data may pin a
-/// relay. There is no userspace idle watchdog here: a live long-lived
-/// connection that carries no application bytes (push, keep-alive) must not
-/// be cut, and a dead peer is reported by the kernel instead.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn arm_client_liveness(stream: &TcpStream) {
-    let sock = socket2::SockRef::from(stream);
-    if let Err(error) = sock.set_keepalive(true) {
-        tracing::debug!(%error, "入站连接 keepalive 开启失败");
-        return;
-    }
-    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let keepalive = keepalive
-        .with_interval(Duration::from_secs(10))
-        .with_retries(3);
-    if let Err(error) = sock.set_tcp_keepalive(&keepalive) {
-        tracing::debug!(%error, "入站连接 keepalive 参数失败");
-    }
-    if let Err(error) = sock.set_tcp_user_timeout(Some(Duration::from_secs(120))) {
-        tracing::debug!(%error, "入站连接 user timeout 设置失败");
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn arm_client_liveness(_stream: &TcpStream) {}
-
 pub(super) async fn serve_mixed_connection(
     stream: TcpStream,
     client_addr: SocketAddr,
@@ -243,7 +213,7 @@ async fn serve_socks(
     };
     let (target, port, user) = match request {
         SocksRequest::Connect { target, port, user } => (target, port, user),
-        SocksRequest::UdpAssociate { user, .. } => {
+        SocksRequest::UdpAssociate { user, hint } => {
             param.user = user;
             let Some(relay) = relay else {
                 tracing::debug!("listener has no UDP relay; rejecting UDP ASSOCIATE");
@@ -259,9 +229,15 @@ async fn serve_socks(
                 tracing::debug!(%error, "SOCKS5 UDP ASSOCIATE 回复失败");
                 return Ok(());
             }
+            // A UDP association's control connection carries no data, so the
+            // socket keepalive armed at accept would reap a live client whose
+            // traffic all runs over UDP. From here the association's UDP
+            // activity is its liveness evidence (see clear_client_keepalive).
+            clear_client_keepalive(rb.stream_mut());
             return udp::serve_udp_associate(
                 rb.stream_mut(),
                 param.client_addr,
+                hint,
                 handle,
                 relay,
                 deadline,
@@ -276,6 +252,11 @@ async fn serve_socks(
         Err(InboundDialError::Blocked(name)) => {
             tracing::debug!(%name, "SOCKS5 connection blocked by routing");
             let _ = socks::write_reply(rb, 0x02).await;
+            return Ok(());
+        }
+        Err(InboundDialError::Ipv6Unavailable(name)) => {
+            tracing::debug!(%name, "SOCKS5 literal IPv6 target rejected: outbound has no IPv6 exit");
+            let _ = socks::write_reply(rb, 0x03).await; // network unreachable
             return Ok(());
         }
         Err(InboundDialError::Failed(error)) => {
@@ -367,6 +348,11 @@ async fn serve_http(
                 param::http_error(rb, 403, "Forbidden").await;
                 return Ok(());
             }
+            Err(InboundDialError::Ipv6Unavailable(name)) => {
+                tracing::debug!(%name, "HTTP literal IPv6 target rejected: outbound has no IPv6 exit");
+                param::http_error(rb, 502, "Bad Gateway").await;
+                return Ok(());
+            }
             Err(InboundDialError::Failed(error)) => {
                 tracing::debug!(%error, "HTTP dial failed");
                 param::http_error(rb, 502, "Bad Gateway").await;
@@ -440,6 +426,7 @@ mod tests {
     use crate::routing::Router;
     use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
     use honk_config::types::NodeProtocol;
+    use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
@@ -584,5 +571,117 @@ mod tests {
             .unwrap();
         assert_eq!(&buf, b"pong");
         drop(client);
+    }
+
+    async fn socks_connect_ipv6(mixed_addr: SocketAddr, target: SocketAddr) -> [u8; 10] {
+        let mut client = TcpStream::connect(mixed_addr).await.unwrap();
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut method = [0u8; 2];
+        client.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [0x05, 0x00]);
+        let IpAddr::V6(ip) = target.ip() else {
+            unreachable!("test target is IPv6")
+        };
+        let mut request = vec![0x05, 0x01, 0x00, 0x04];
+        request.extend_from_slice(&ip.octets());
+        request.extend_from_slice(&target.port().to_be_bytes());
+        client.write_all(&request).await.unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        reply
+    }
+
+    /// A literal IPv6 destination is rejected immediately with the listener's
+    /// protocol failure (SOCKS reply 0x03 / HTTP 502) when direct has no
+    /// recorded IPv6 support, and succeeds once a healthy V6 record exists.
+    #[tokio::test]
+    async fn literal_ipv6_inbound_is_rejected_fast_until_exit_supports_ipv6() {
+        use crate::outbound::{HealthMeasurement, HealthObservation, IpVersion, ProbeDomain};
+        let handle = Arc::new(tcp_direct_handle());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mixed_addr = listener.local_addr().unwrap();
+        let cfg = ListenerConfig::default();
+        let accept = {
+            let handle = Arc::clone(&handle);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, client_addr)) = listener.accept().await else {
+                        return;
+                    };
+                    let handle = Arc::clone(&handle);
+                    let cfg = cfg.clone();
+                    tokio::spawn(async move {
+                        let _ =
+                            serve_mixed_connection(stream, client_addr, &cfg, &handle, None).await;
+                    });
+                }
+            })
+        };
+        let v6_listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let v6_addr = v6_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = v6_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        // SOCKS5 literal IPv6 with direct unknown -> 0x03 network unreachable,
+        // not a dial hang.
+        let reply = tokio::time::timeout(
+            Duration::from_millis(500),
+            socks_connect_ipv6(mixed_addr, v6_addr),
+        )
+        .await
+        .expect("SOCKS literal IPv6 rejection must not hang");
+        assert_eq!(reply[1], 0x03, "reply was {reply:?}");
+
+        // HTTP CONNECT literal IPv6 -> 502 Bad Gateway fast.
+        let status = tokio::time::timeout(Duration::from_millis(500), async {
+            let mut client = TcpStream::connect(mixed_addr).await.unwrap();
+            let target = format!("[{}]:{}", v6_addr.ip(), v6_addr.port());
+            let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(client.read_u8().await.unwrap());
+            }
+            String::from_utf8_lossy(&head).into_owned()
+        })
+        .await
+        .expect("HTTP literal IPv6 rejection must not hang");
+        assert!(status.contains("502"), "response head was {status}");
+
+        // Record direct IPv6 healthy -> the same literal IPv6 destination now
+        // succeeds and relays.
+        handle.alive_set.enable_health_history();
+        let ticket = handle
+            .alive_set
+            .probe_ticket(honk_config::config::DIRECT_NODE_ID);
+        assert!(handle.alive_set.complete_probe(
+            &ticket,
+            None,
+            HealthObservation::probe(
+                ProbeDomain::Tcp,
+                HealthMeasurement::HttpHeaders,
+                IpVersion::V6,
+                Some(Duration::from_millis(10)),
+                std::time::SystemTime::now(),
+            ),
+        ));
+        let reply = tokio::time::timeout(
+            Duration::from_secs(1),
+            socks_connect_ipv6(mixed_addr, v6_addr),
+        )
+        .await
+        .expect("allowed literal IPv6 connect must not hang");
+        assert_eq!(reply[1], 0x00, "reply was {reply:?}");
+        accept.abort();
     }
 }

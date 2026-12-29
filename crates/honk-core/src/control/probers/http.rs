@@ -133,17 +133,14 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                     .into();
                 }
             };
-            let host = request
-                .uri()
-                .host()
-                .unwrap_or_default()
-                .trim_matches(['[', ']']);
-            let target_domain =
-                if protocol == NodeProtocol::Direct || host.parse::<std::net::IpAddr>().is_ok() {
-                    None
-                } else {
-                    Some(host.to_string())
-                };
+            // The dial stays pinned to `addr` (`target_domain = None`): the
+            // check URL's host is carried only as the HTTP `Host` header and
+            // TLS SNI, both taken from the request URI by
+            // `measure_http_probe_mode`. Passing the host as `target_domain`
+            // would make the protocol put a domain (ATYP_DOMAIN) on the wire
+            // and ignore the caller's IPv4 / IPv6 address, so a node would
+            // answer over whichever family it prefers while the observation
+            // is recorded under the other one.
             let (runtime, ephemeral) = match honk_outbound::urltest::try_probe_runtime(
                 &generation,
                 &node,
@@ -242,7 +239,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                         entry.tcp.as_ref(),
                         &request,
                         addr,
-                        target_domain.as_deref(),
+                        None,
                         connect_timeout,
                         timeout,
                         feedback,

@@ -6,6 +6,93 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.5-rc.1] - 2026-12-28
+
+### Added
+
+- Health and latency checks now probe every configured `tcp_check_url` target per address family with family-pinned addresses: any target success keeps that family alive and the recorded latency is the lowest successful target's, while a target without an address in a family is skipped rather than counted as a failure. The default config adds a domestic target `https://www.qq.com/` beside `https://www.gstatic.com/generate_204`; configs with a single check URL keep working unchanged.
+- The built-in `direct` node now joins periodic, latency-sweep and manual probing through its real bypass-marked egress and records its IPv4/IPv6 support as healthy/unavailable observations, without ever being marked dead or affecting selection.
+- DNS `AAAA` answers are suppressed to NODATA when the domain's routed outbound (group/node or `direct`) has no alive IPv6 exit; config-level IPv6 restrictions (`Ipv4Only`, `PreferIpv4`, AAAA reject rules) stay authoritative and probe target hostnames stay exempt, and cached AAAA answers are re-checked against current health on every query.
+- Literal IPv6 destinations from SOCKS5, HTTP CONNECT and transparent TCP/UDP are rejected immediately with the listener's failure reply instead of hanging to timeout when the routed outbound has no usable IPv6 exit; IPv4 and domain targets are unaffected.
+
+### Fixed
+
+- A SOCKS5 UDP reply's address-family consistency check now applies only to raw anyfrom reply sockets, so IPv6 target replies reach IPv4 SOCKS5 clients and count bytes in both reply paths.
+- A SOCKS5 `UDP ASSOCIATE` control association is renewed at its hourly boundary while any live pooled UDP flow belongs to its client peers, instead of tearing down live voice-call UDP flows after one hour.
+
+## [0.2.4] - 2026-12-28
+
+### Added
+
+- Native API `POST /api/v1/runtime/restart` gracefully shuts the process down so the service manager restarts it.
+
+### Changed
+
+- Point the embedded doona panel at v0.1.3 (210f569a): restart button beside Reload, geodata update progress, swapped dashboard cards and a compact narrow-screen layout.
+- Real-traffic failures now need six consecutive failures to mark a node dead (probe-based death stays at three), so a short burst of failed or reset flows no longer isolates a healthy node and tears down its live calls.
+- Subscription, geodata and external UI downloads request `Accept-Encoding: gzip, br` and stream-decode the response under the existing wire and plaintext size caps.
+
+### Fixed
+
+- HTTP health / slow probes and Score QUIC probes now dial the exact IP family they are probing instead of handing the node the check URL's domain: `ProxyHttpProber::probe_http` (`crates/honk-core/src/control/probers/http.rs`) and `score_quic_probe` (`crates/honk-core/src/control/probers.rs`) pass `target_domain = None` while keeping the HTTP `Host` header and TLS/QUIC SNI as the configured host. An IPv4-only node no longer gets a false `IPv6` healthy result from health checks or the slow latency sweep.
+- A node death in one address family no longer retires the other family's UDP work: a `(DataUdp, V6)` death removes only V6-attributed pooled UDP endpoints and V6-destination tracked rows, leaving live V4 flows (such as Telegram calls) and their endpoints untouched; the UDP sibling-domain shield also covers only the same address family.
+- UDP health probes report the address family they actually probed (DNS check target or Score QUIC target): a V4-only probe no longer marks V6 alive and a V4 failure no longer condemns V6, ending the V4-probe → V6-alive → V6 error → death → V4 kill loop on IPv4-only nodes.
+- UDP reply-idle and no-reply timeouts no longer charge node traffic health or escalate to sibling flows: only real transport errors do, while congestion and live dropped replies keep the idle clocks fresh.
+- Linux kernels with two-segment release strings (such as `7.4` or `7.4-rc1`) now attach TCX classifiers and FD-owned cgroup BPF links directly instead of falling back to legacy netlink TC or `BPF_PROG_ATTACH`, and parse kernel release strings without failing or truncating the patch version.
+- A DNS over TCP or TLS query retries on a new connection when the reused one fails, instead of on another idle one that the upstream may have closed as well.
+- `POST /api/v1/config/validate` accepts JSON bodies up to 1 MiB instead of 64 KiB, so a configuration spread over several files can be checked in one request.
+- Routing parenthesis errors point to the start of the unfinished statement or to the line with the extra closing parenthesis.
+- A reload releases its retired DNS generation and old outbound registry instead of keeping them alive for several more reloads, and the pool retirement bookkeeping no longer grows without bound.
+- Closing a reload race where a wakeup between the check and the wait could strand a retirement supervisor and pin an old generation forever.
+- A node death in one liveness domain no longer tears down the other domain's flows: a TCP probe failure clears only tracked TCP rows and leaves the UDP pool running, and a UDP probe failure clears only the UDP pool.
+- Idle UDP flows are reclaimed by deadline: a userspace expiry queue fed by conn-state creation events retires one-shot flows (including kernel direct-offload QUIC flows) without waiting for a later packet or the janitor sweep.
+- Pure kernel direct-offload UDP cache entries expire after 20 s and are rebuilt in place on the next packet.
+- TPROXY accepted sockets share one client liveness policy with mixed listeners (60 s idle, 10 s x 3 keepalive, 120 s TCP_USER_TIMEOUT).
+- A SOCKS5 `UDP ASSOCIATE` control connection clears the TCP keepalive when the association is established: the control channel carries no data by protocol, so a live association whose traffic all runs over UDP is no longer reaped after 90 s of keepalive silence. EOF/RST still ends the association at once, and its UDP flows retire on their own idle timeout.
+- A UDP flow is kept alive by traffic in either direction: successful sends reset the idle timer alongside replies, so a one-way stream that keeps sending is no longer retired for lack of a reply. The 6 s timeout stays only for a single probe datagram with no reply; a flow that has seen a reply or sent a second datagram gets the 120 s idle timeout.
+- SOCKS5 `UDP ASSOCIATE` sessions are keyed by client IP and UDP source port, so several associations from one client coexist (an association declaring an existing port replaces and closes the old one), and each association closes only the flows it owns, so an old association no longer retires a flow a newer one is using. At the 256-flow session cap the least recently active window record is evicted — releasing only its claim while the pooled flow stays alive to rejoin without redialing — instead of dropping the new datagram.
+- Direct UDP DNS can recover without a restart when a WAN address change leaves the upstream socket unable to send.
+- Geodata updates report downloading/applying progress with elapsed time, retry once when a CDN serves a file and checksum from different snapshots, and bound each download to 240 seconds.
+- Import Hysteria2 share links with empty certificate pin placeholders.
+- Keep NFQUEUE `DirectArmed` activation (`ArmDirect`, FIFO `NF_ACCEPT`, and grace-free `ActivateDirect`) inside a single backend write lock hold so competing backend writers, continuous UDP followers, or crossing the 3-second hold wall clock after arming no longer trigger fatal exits or livelock.
+- Register NFQUEUE `Notify` waiters before checking state in `wait_armed`, `AdmissionGate::close_and_wait`, and `PendingUdpVerdicts::wait_empty`, batch pending flow and token retirements with blocking cleanup drain in `cancel_all`, and remove duplicate formatting from `NfqueueRuntimeFatal::Pending`.
+- A share link with a malformed TLS certificate pin is dropped with a warning at parse time instead of stopping every node from being published; the link is never loaded without its pin.
+- Registry admission and TLS preflight errors name the rejected node and the setting or TLS input class, without the value or file path.
+
+## [0.2.4-rc.3] - 2026-12-28
+
+### Changed
+
+- Point the embedded doona panel at v0.1.3 (210f569a).
+- Real-traffic failures now need six consecutive failures to mark a node dead (probe-based death stays at three), so a short burst of failed or reset flows no longer isolates a healthy node and tears down its live calls.
+- Subscription, geodata and external UI downloads request `Accept-Encoding: gzip, br` and stream-decode the response under the existing wire and plaintext size caps.
+
+### Fixed
+
+- A node death in one address family no longer retires the other family's UDP work: a `(DataUdp, V6)` death removes only V6-attributed pooled UDP endpoints and V6-destination tracked rows, leaving live V4 flows (such as Telegram calls) and their endpoints untouched; the UDP sibling-domain shield also covers only the same address family.
+- UDP health probes report the address family they actually probed (DNS check target or Score QUIC target): a V4-only probe no longer marks V6 alive and a V4 failure no longer condemns V6, ending the V4-probe → V6-alive → V6 error → death → V4 kill loop on IPv4-only nodes.
+- UDP reply-idle and no-reply timeouts no longer charge node traffic health or escalate to sibling flows: only real transport errors do, while congestion and live dropped replies keep the idle clocks fresh.
+- Linux kernels with two-segment release strings (such as `7.4` or `7.4-rc1`) now attach TCX classifiers and FD-owned cgroup BPF links directly instead of falling back to legacy netlink TC or `BPF_PROG_ATTACH`, and parse kernel release strings without failing or truncating the patch version.
+- A DNS over TCP or TLS query retries on a new connection when the reused one fails, instead of on another idle one that the upstream may have closed as well.
+- `POST /api/v1/config/validate` accepts JSON bodies up to 1 MiB instead of 64 KiB, so a configuration spread over several files can be checked in one request.
+- Routing parenthesis errors point to the start of the unfinished statement or to the line with the extra closing parenthesis.
+
+## [0.2.4-rc.2] - 2026-12-27
+
+### Fixed
+
+- A reload releases its retired DNS generation and old outbound registry instead of keeping them alive for several more reloads, and the pool retirement bookkeeping no longer grows without bound.
+- Closing a reload race where a wakeup between the check and the wait could strand a retirement supervisor and pin an old generation forever.
+- A node death in one liveness domain no longer tears down the other domain's flows: a TCP probe failure clears only tracked TCP rows and leaves the UDP pool running, and a UDP probe failure clears only the UDP pool.
+- Idle UDP flows are reclaimed by deadline: a userspace expiry queue fed by conn-state creation events retires one-shot flows (including kernel direct-offload QUIC flows) without waiting for a later packet or the janitor sweep.
+- Pure kernel direct-offload UDP cache entries expire after 20 s and are rebuilt in place on the next packet.
+- TPROXY accepted sockets share one client liveness policy with mixed listeners (60 s idle, 10 s x 3 keepalive, 120 s TCP_USER_TIMEOUT).
+- A SOCKS5 `UDP ASSOCIATE` control connection clears the TCP keepalive when the association is established: the control channel carries no data by protocol, so a live association whose traffic all runs over UDP is no longer reaped after 90 s of keepalive silence. EOF/RST still ends the association at once, and its UDP flows retire on their own idle timeout.
+- A UDP flow is kept alive by traffic in either direction: successful sends reset the idle timer alongside replies, so a one-way stream that keeps sending is no longer retired for lack of a reply. The 6 s timeout stays only for a single probe datagram with no reply; a flow that has seen a reply or sent a second datagram gets the 120 s idle timeout.
+- SOCKS5 `UDP ASSOCIATE` sessions are keyed by client IP and UDP source port, so several associations from one client coexist (an association declaring an existing port replaces and closes the old one), and each association closes only the flows it owns, so an old association no longer retires a flow a newer one is using. At the 256-flow session cap the least recently active window record is evicted — releasing only its claim while the pooled flow stays alive to rejoin without redialing — instead of dropping the new datagram.
+- The WAN egress eBPF classifier is split into tail-called TCP and UDP handlers so it fits the kernel verifier's 1M-instruction per-program limit on 6.12; the routing decision is evaluated once at the TC entry and carried to the tails through scratch.
+- LAN ingress keeps the claimed `incarnation` in `claim_udp_preparing` when publishing UDP conn state, so new non-short-lived UDP flows on LAN ingress are no longer dropped with a stale or zero incarnation.
+
 ## [0.2.4-rc.1] - 2026-12-22
 
 ### Changed
@@ -429,7 +516,11 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.1...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.1...HEAD
+[0.2.5-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.4...v0.2.5-rc.1
+[0.2.4]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.3...v0.2.4
+[0.2.4-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.2...v0.2.4-rc.3
+[0.2.4-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.1...v0.2.4-rc.2
 [0.2.4-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.3...v0.2.4-rc.1
 [0.2.3]: https://github.com/daeuniverse/honk/compare/v0.2.3-rc.1...v0.2.3
 [0.2.3-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.2-rc.5...v0.2.3-rc.1

@@ -1226,3 +1226,330 @@ async fn warmup_failure_records_unavailable_observation() {
     assert_eq!(observation.warmth, HealthWarmth::Unknown);
     assert!(observation.latency.is_none());
 }
+
+/// One recorded dial: the target address and the domain override, if any.
+type DialRecord = (SocketAddr, Option<String>);
+/// Every dial a [`PinCapturingOutbound`] handled, in order.
+type CapturedDials = Arc<std::sync::Mutex<Vec<DialRecord>>>;
+
+/// Records every dial's target and domain override, refusing the V6 family
+/// when asked (an IPv4-only node), then serves the probe from a local
+/// listener standing in for the pinned address.
+struct PinCapturingOutbound {
+    dials: CapturedDials,
+    serve: SocketAddr,
+    refuse_v6: bool,
+}
+
+#[async_trait::async_trait]
+impl TcpOutbound for PinCapturingOutbound {
+    async fn dial(
+        &self,
+        _node: &Node,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        _connect_timeout: Duration,
+    ) -> anyhow::Result<ProxyStream> {
+        self.dials
+            .lock()
+            .unwrap()
+            .push((target, target_domain.map(str::to_owned)));
+        if self.refuse_v6 && target.is_ipv6() {
+            anyhow::bail!("network is unreachable");
+        }
+        Ok(ProxyStream {
+            stream: Box::new(tokio::net::TcpStream::connect(self.serve).await?),
+            target_addr: target,
+            target_domain: target_domain.map(str::to_owned),
+        })
+    }
+}
+
+fn pin_test_node() -> Node {
+    let mut node = Node {
+        name: "pin-probe-test".into(),
+        address: "127.0.0.1:1".into(),
+        host: "127.0.0.1".into(),
+        port: 1,
+        outbound: honk_config::node::OutboundConfig::from_protocol(NodeProtocol::Socks5),
+        ..Node::default()
+    };
+    node.id = node.derive_id();
+    node
+}
+
+fn prober_with_tcp_outbound<T: TcpOutbound + 'static>(
+    node: &Node,
+    handler: Arc<T>,
+    check_url: &str,
+) -> ProxyHttpProber {
+    let mut config = Config {
+        nodes: vec![node.clone()],
+        ..Config::default()
+    };
+    config.global.tcp_check_url = vec![check_url.into()];
+    let mut registry = ProxyRegistry::new();
+    registry.register(ProtocolEntry::new(node.protocol(), handler));
+    let generation = Arc::new(
+        honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(node)).unwrap(),
+    );
+    ProxyHttpProber::new(
+        Arc::new(RwLock::new(Arc::new(config))),
+        Arc::new(registry),
+        Arc::new(parking_lot::RwLock::new(generation)),
+        "HEAD".into(),
+        Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
+            &[],
+            std::slice::from_ref(node),
+        )))),
+    )
+}
+
+#[tokio::test]
+async fn health_http_probe_pins_non_direct_dials_to_requested_family_and_keeps_host() {
+    let node = pin_test_node();
+    let url = "http://www.gstatic.com/generate_204";
+    for addr in [
+        "198.51.100.10:80".parse::<SocketAddr>().unwrap(),
+        "[2001:db8::10]:80".parse::<SocketAddr>().unwrap(),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let serve = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for _ in 0..2 {
+                let request = read_request_head(&mut stream).await;
+                let host_line = request
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("host:"))
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                assert_eq!(
+                    host_line.trim(),
+                    "host: www.gstatic.com",
+                    "check URL host must stay the HTTP Host header: {request:?}"
+                );
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let dials = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prober = prober_with_tcp_outbound(
+            &node,
+            Arc::new(PinCapturingOutbound {
+                dials: Arc::clone(&dials),
+                serve,
+                refuse_v6: false,
+            }),
+            url,
+        );
+        let outcome = prober
+            .probe_http(
+                node.id,
+                addr,
+                url,
+                Duration::from_secs(2),
+                Default::default(),
+            )
+            .await;
+        finish_server(server).await;
+        assert!(
+            matches!(outcome.result, HttpProbeResult::WarmSuccess(_)),
+            "{addr}: {outcome:?}"
+        );
+        let dials = dials.lock().unwrap();
+        assert_eq!(dials.len(), 1, "{addr}: {dials:?}");
+        assert_eq!(
+            dials[0].0, addr,
+            "dial must use the exact address of the requested family"
+        );
+        assert_eq!(
+            dials[0].1, None,
+            "a domain override would let the node ignore the requested family"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ipv4_only_non_direct_node_records_v6_probe_as_unavailable() {
+    let node = pin_test_node();
+    let url = "http://www.gstatic.com/generate_204";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let serve = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        for _ in 0..2 {
+            let _ = read_request_head(&mut stream).await;
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    let dials = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prober = prober_with_tcp_outbound(
+        &node,
+        Arc::new(PinCapturingOutbound {
+            dials: Arc::clone(&dials),
+            serve,
+            refuse_v6: true,
+        }),
+        url,
+    );
+    let v4: SocketAddr = "198.51.100.10:80".parse().unwrap();
+    let v6: SocketAddr = "[2001:db8::10]:80".parse().unwrap();
+
+    let healthy = prober
+        .probe_http(node.id, v4, url, Duration::from_secs(2), Default::default())
+        .await;
+    finish_server(server).await;
+    assert!(
+        matches!(healthy.result, HttpProbeResult::WarmSuccess(_)),
+        "{healthy:?}"
+    );
+    let healthy = healthy.observation.expect("V4 observation");
+    assert_eq!(healthy.ip_version, IpVersion::V4);
+    assert_eq!(healthy.state, HealthState::Healthy);
+
+    let refused = prober
+        .probe_http(node.id, v6, url, Duration::from_secs(2), Default::default())
+        .await;
+    assert!(
+        matches!(refused.result, HttpProbeResult::ExchangeFailure(_)),
+        "{refused:?}"
+    );
+    let refused = refused.observation.expect("V6 observation");
+    assert_eq!(refused.ip_version, IpVersion::V6);
+    assert_eq!(refused.state, HealthState::Unavailable);
+    assert_eq!(refused.latency, None);
+
+    let dials = dials.lock().unwrap();
+    assert_eq!(dials.as_slice(), [(v4, None), (v6, None)]);
+}
+
+#[tokio::test]
+async fn health_https_probe_pins_family_while_keeping_sni_domain() {
+    let node = pin_test_node();
+    let url = "https://www.gstatic.com/generate_204";
+    for addr in [
+        "198.51.100.10:443".parse::<SocketAddr>().unwrap(),
+        "[2001:db8::10]:443".parse::<SocketAddr>().unwrap(),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let serve = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 5];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[0], 22, "TLS handshake record expected");
+            let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+            let mut hello = vec![0u8; len];
+            stream.read_exact(&mut hello).await.unwrap();
+            hello
+        });
+        let dials = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prober = prober_with_tcp_outbound(
+            &node,
+            Arc::new(PinCapturingOutbound {
+                dials: Arc::clone(&dials),
+                serve,
+                refuse_v6: false,
+            }),
+            url,
+        );
+        let outcome = prober
+            .probe_http(
+                node.id,
+                addr,
+                url,
+                Duration::from_secs(2),
+                Default::default(),
+            )
+            .await;
+        let hello = finish_server(server).await;
+        assert!(
+            hello
+                .windows(b"www.gstatic.com".len())
+                .any(|window| window == b"www.gstatic.com"),
+            "the ClientHello SNI must stay the check URL host"
+        );
+        assert!(
+            matches!(outcome.result, HttpProbeResult::ExchangeFailure(_)),
+            "a peeked handshake that closes must fail: {outcome:?}"
+        );
+        let dials = dials.lock().unwrap();
+        assert_eq!(dials.as_slice(), [(addr, None)]);
+    }
+}
+
+#[tokio::test]
+async fn score_quic_probe_pins_resolved_family_without_domain_override() {
+    for pinned in [
+        "203.0.113.7:9443".parse::<SocketAddr>().unwrap(),
+        "[2001:db8::7]:9443".parse::<SocketAddr>().unwrap(),
+    ] {
+        let node = udp_test_node();
+        let group = Group {
+            name: "score".into(),
+            policy: GroupPolicy::Score,
+            nodes: vec![node.id],
+            ..Default::default()
+        };
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let handler = Arc::new(UdpTestHandler {
+            mode: UdpTestMode::UdpCaptureTarget(captured.clone()),
+        });
+        let mut registry = ProxyRegistry::new();
+        registry
+            .register(ProtocolEntry::new(node.protocol(), handler.clone()).with_packet(handler));
+        let resolver: crate::outbound::ResolveHook =
+            Arc::new(move |_, _| Box::pin(async move { Ok(vec![pinned]) }));
+        let target = Arc::new(QuicScoreProbeTarget::new(
+            "https://www.gstatic.com:9443/generate_204".into(),
+            Some(resolver),
+            Arc::default(),
+        ));
+        let prober = ProxyUdpProber::new(
+            Arc::new(RwLock::new(Arc::new(Config {
+                nodes: vec![node.clone()],
+                groups: vec![group.clone()],
+                ..Default::default()
+            }))),
+            Arc::new(registry),
+            Arc::new(parking_lot::RwLock::new(Arc::new(
+                honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
+                    .unwrap(),
+            ))),
+            Arc::new(StatsManager::new()),
+            UdpDnsProbeTarget::new(vec!["127.0.0.1:53".into()], None),
+            Some(target),
+            Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
+                std::slice::from_ref(&group),
+                std::slice::from_ref(&node),
+            )))),
+        );
+        let outcome = prober
+            .probe_udp(
+                node.id,
+                Duration::from_millis(200),
+                honk_outbound::alive::ProbeCancellation::default(),
+            )
+            .await;
+        assert!(
+            outcome.data_path.is_some(),
+            "the Score QUIC probe must run: {outcome:?}"
+        );
+        let captured = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("QUIC probe dial must be captured");
+        assert_eq!(
+            captured,
+            (pinned, None),
+            "QUIC probe must dial the pinned family address with no domain override"
+        );
+    }
+}

@@ -340,7 +340,10 @@ fn default_log_level() -> String {
     "info".into()
 }
 fn default_tcp_check_urls() -> Vec<String> {
-    vec!["https://www.gstatic.com/generate_204".into()]
+    vec![
+        "https://www.gstatic.com/generate_204".into(),
+        "https://www.qq.com/".into(),
+    ]
 }
 fn default_tcp_check_http_method() -> String {
     "HEAD".into()
@@ -2368,6 +2371,55 @@ mod node_detour_tests {
                 .detour_name(),
             Some("front-group"),
             "the group detour must reach the dial path"
+        );
+    }
+}
+
+#[cfg(test)]
+mod check_target_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn default_check_targets_cover_foreign_and_domestic_with_distinct_hosts() {
+        let urls = Config::default().global.tcp_check_url;
+        assert_eq!(
+            urls.len(),
+            2,
+            "default probes a foreign and a domestic target"
+        );
+        assert!(
+            urls.iter().any(|url| url.contains("gstatic.com")),
+            "foreign target stays configured"
+        );
+        assert!(
+            urls.iter().any(|url| url.contains("qq.com")),
+            "domestic target included by default"
+        );
+        for url in &urls {
+            assert!(crate::check::decode_health_http_target(url).is_ok());
+        }
+    }
+
+    #[test]
+    fn legacy_single_and_multi_check_url_syntaxes_both_parse() {
+        let single = crate::parser::parse_dae_config(
+            "global {\n tcp_check_url: 'https://www.gstatic.com/generate_204'\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            single.global.tcp_check_url,
+            vec!["https://www.gstatic.com/generate_204"]
+        );
+        let multi = crate::parser::parse_dae_config(
+            "global {\n tcp_check_url: 'https://www.gstatic.com/generate_204', 'https://www.qq.com/'\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            multi.global.tcp_check_url,
+            vec![
+                "https://www.gstatic.com/generate_204",
+                "https://www.qq.com/"
+            ]
         );
     }
 }

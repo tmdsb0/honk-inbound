@@ -230,7 +230,7 @@ copy pump 在读取新输入前先 flush 嗅探或协议设置阶段已缓冲的
 
 用户态复制中继从任一源首次返回 EOF 时启动 30 秒空闲计时，涵盖最后一次刷新和写端半关闭。中继每 100 毫秒采样复制进度，但用单调时钟计算空闲时长。如果任务直到期限过后才再次获得调度，这次轮询就结束排空，除非观察到新的非空读取或目的端新接受的字节。这两种进展都会续期；传输层在刷新过程中自行发送数据不会续期。到期时只统计目的端已接受的字节，清理不再等待正常关闭。原生 `splice` 与 copy 中继共用同一 30 秒单调时钟空闲窗口。
 
-客户端不发 FIN 或 RST 就消失的情况单独限制：TPROXY TCP listener 启用 TCP keepalive（空闲 3600 秒、间隔 15 秒、4 次探测），accepted socket 继承该设置。静默的客户端约一小时后结束其 relay；仍在线的空闲客户端会应答探测，因此长时间空闲的连接保持打开。该错误是客户端侧的 `TimedOut`，内核存在待处理的 ICMP/ARP 软错误时则为 `HostUnreachable`／`NetworkUnreachable`；均按取消结算 Score。
+客户端不发 FIN 或 RST 就消失的情况单独限制：所有面向客户端的 accepted socket 都套用同一套 client liveness 策略（空闲 60 秒、间隔 10 秒、3 次探测，加 120 秒 `TCP_USER_TIMEOUT`）——TPROXY 接受与 mixed 监听连接共用同一个函数，TPROXY listener 也带同样设置供继承。静默的客户端约 90 秒后结束其 relay；仍在线的空闲客户端会应答探测，因此长时间空闲的连接保持打开。该错误是客户端侧的 `TimedOut`，内核存在待处理的 ICMP/ARP 软错误时则为 `HostUnreachable`／`NetworkUnreachable`；均按取消结算 Score。
 
 Accepted TCP FD 在 tuple 路由、pin 或取得清理权限前，必须携带原始 SYN 的有效证明，该证明由 `honk_tcp_passive` 在握手完成时写入；不可变 handoff 与 incarnation 必须匹配当前 conn/handoff/redirect 所有权。证明缺失或被替代时关闭 socket，不删除当前 tuple。准入在同一 backend 读 guard 内完成校验，保留 tuple-local `TcpFlowPins` 引用与精确 `TCP_LIVE_PINS` incarnation。内核 Closing/redirect 老化检查只查询该 incarnation 的原生 pin，使存活的空闲或半关闭 owner 能恢复传输，而不靠 timer 伪造时间戳。新的 SYN 不继承旧 pin。
 

@@ -193,10 +193,76 @@ pub const MAX_CONN_STATE_NUM: u32 = 65536 * 8;
 
 /// Conn-state entry timeouts used by the eBPF datapath and userspace janitor.
 /// TCP ACTIVE expiry is a userspace-only backstop for unowned state; the
-/// datapath expires only CLOSING state. UDP remains a 120-second backstop.
+/// datapath expires only CLOSING state. UDP remains a 120-second backstop for
+/// owned entries; the pure kernel direct-offload cache below uses its own
+/// short TTL because the next packet can rebuild its decision in place.
 pub const TCP_CONN_STATE_ESTABLISHED_TIMEOUT_NS: u64 = 120_000_000_000; // 120 s
 pub const TCP_CONN_STATE_CLOSING_TIMEOUT_NS: u64 = 10_000_000_000; // 10 s
 pub const UDP_CONN_STATE_TIMEOUT_NS: u64 = 120_000_000_000; // 120 s backstop
+
+/// Idle lifetime of a pure kernel direct-offload UDP cache entry
+/// (`state=None` and `ROUTING_META_FLAG_OFFLOAD`). The entry caches only a
+/// routing decision that has no userspace owner and no reply rewrite, so it
+/// expires on the QUIC client-idle scale and the next packet rebuilds it in
+/// place instead of being dropped until the retirement worker runs.
+pub const UDP_DIRECT_CACHE_TTL_NS: u64 = 20_000_000_000; // 20 s
+
+/// Whether a UDP conn-state entry is a pure kernel direct-offload cache:
+/// `state=None` with the offload bit (no userspace owner).
+#[inline(always)]
+pub const fn is_udp_direct_cache_state(state: u8, meta_raw: u64) -> bool {
+    state == UdpDecisionState::None as u8 && (meta_raw & crate::ROUTING_META_FLAG_OFFLOAD) != 0
+}
+
+/// Idle timeout for a UDP entry from its state byte and cached routing meta.
+/// `Aborted` is immediately eligible; a pure direct-offload cache entry uses
+/// the short cache TTL; every owned or staged entry keeps the 120 s backstop.
+#[inline(always)]
+pub const fn udp_conn_state_timeout_for(state: u8, meta_raw: u64) -> u64 {
+    if state == UdpDecisionState::Aborted as u8 {
+        0
+    } else if is_udp_direct_cache_state(state, meta_raw) {
+        UDP_DIRECT_CACHE_TTL_NS
+    } else {
+        UDP_CONN_STATE_TIMEOUT_NS
+    }
+}
+
+/// Whether a UDP entry described by `state`/`meta_raw`/`last_seen_ns` is
+/// expired at `now_ns`.
+#[inline(always)]
+pub const fn udp_conn_state_expired_at(
+    state: u8,
+    meta_raw: u64,
+    last_seen_ns: u64,
+    now_ns: u64,
+) -> bool {
+    state == UdpDecisionState::Aborted as u8
+        || now_ns.saturating_sub(last_seen_ns) > udp_conn_state_timeout_for(state, meta_raw)
+}
+
+/// Whether a stored conn-state entry is a pure kernel direct-offload UDP cache.
+#[inline(always)]
+pub fn is_udp_direct_cache(state: &ConnState) -> bool {
+    is_udp_direct_cache_state(state.state, unsafe { state.meta.raw })
+}
+
+/// Idle timeout of a stored conn-state entry (same rules as the datapath).
+#[inline(always)]
+pub fn udp_conn_state_timeout_ns(state: &ConnState) -> u64 {
+    udp_conn_state_timeout_for(state.state, unsafe { state.meta.raw })
+}
+
+/// Whether a stored conn-state entry is expired at `now_ns`.
+#[inline(always)]
+pub fn udp_conn_state_expired(state: &ConnState, now_ns: u64) -> bool {
+    udp_conn_state_expired_at(
+        state.state,
+        unsafe { state.meta.raw },
+        state.last_seen_ns,
+        now_ns,
+    )
+}
 
 /// Auxiliary tuple-metadata expiry shared by the datapath, retirement and janitor.
 pub const ROUTING_HANDOFF_TIMEOUT_NS: u64 = 30_000_000_000;
@@ -495,5 +561,63 @@ mod tests {
             UdpDecisionState::Preparing as u8,
             TcpState::TcpStateClosing as u8
         );
+    }
+
+    #[test]
+    fn udp_direct_offload_cache_uses_short_ttl_while_owned_entries_keep_backstop() {
+        let cache = ConnState {
+            state: UdpDecisionState::None as u8,
+            meta: RoutingMeta {
+                raw: crate::ROUTING_META_FLAG_PUBLISHED | crate::ROUTING_META_FLAG_OFFLOAD,
+            },
+            last_seen_ns: 1_000,
+            ..Default::default()
+        };
+        assert!(is_udp_direct_cache(&cache));
+        assert_eq!(udp_conn_state_timeout_ns(&cache), UDP_DIRECT_CACHE_TTL_NS);
+        assert!(!udp_conn_state_expired(
+            &cache,
+            1_000 + UDP_DIRECT_CACHE_TTL_NS
+        ));
+        assert!(udp_conn_state_expired(
+            &cache,
+            1_000 + UDP_DIRECT_CACHE_TTL_NS + 1
+        ));
+
+        // A `state=None` entry without the offload bit (e.g. reverse
+        // learning) and a proxied entry are owned and keep the 120 s backstop.
+        let learned = ConnState {
+            state: UdpDecisionState::None as u8,
+            last_seen_ns: 1_000,
+            ..Default::default()
+        };
+        assert!(!is_udp_direct_cache(&learned));
+        assert_eq!(
+            udp_conn_state_timeout_ns(&learned),
+            UDP_CONN_STATE_TIMEOUT_NS
+        );
+        assert!(!udp_conn_state_expired(
+            &learned,
+            1_000 + UDP_DIRECT_CACHE_TTL_NS + 1
+        ));
+
+        let proxy = ConnState {
+            state: UdpDecisionState::Proxy as u8,
+            meta: RoutingMeta {
+                raw: crate::ROUTING_META_FLAG_PUBLISHED | crate::ROUTING_META_FLAG_OFFLOAD,
+            },
+            last_seen_ns: 1_000,
+            ..Default::default()
+        };
+        assert!(!is_udp_direct_cache(&proxy));
+        assert_eq!(udp_conn_state_timeout_ns(&proxy), UDP_CONN_STATE_TIMEOUT_NS);
+
+        let aborted = ConnState {
+            state: UdpDecisionState::Aborted as u8,
+            last_seen_ns: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(udp_conn_state_timeout_ns(&aborted), 0);
+        assert!(udp_conn_state_expired(&aborted, 0));
     }
 }

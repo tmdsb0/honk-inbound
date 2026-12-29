@@ -274,6 +274,7 @@ struct ScriptedPacketTransport {
     send_progress: tokio::sync::Notify,
     allows_full_cone_replies: bool,
     quic_path_stalled: AtomicBool,
+    congested: AtomicBool,
 }
 
 impl ScriptedPacketTransport {
@@ -287,6 +288,7 @@ impl ScriptedPacketTransport {
             send_progress: tokio::sync::Notify::new(),
             allows_full_cone_replies: false,
             quic_path_stalled: AtomicBool::new(false),
+            congested: AtomicBool::new(false),
         }
     }
 
@@ -304,7 +306,12 @@ impl ScriptedPacketTransport {
             send_progress: tokio::sync::Notify::new(),
             allows_full_cone_replies: false,
             quic_path_stalled: AtomicBool::new(false),
+            congested: AtomicBool::new(false),
         }
+    }
+
+    fn set_congestion(&self, congested: bool) {
+        self.congested.store(congested, Ordering::Release);
     }
 
     fn allowing_full_cone_replies(mut self) -> Self {
@@ -348,6 +355,12 @@ impl honk_outbound::proxy::PacketTransport for ScriptedPacketTransport {
     async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
         self.sent.lock().push(data.to_vec());
         self.send_progress.notify_waiters();
+        if self.congested.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "scripted UDP send congestion",
+            ));
+        }
         let action = self
             .actions
             .lock()
@@ -1673,6 +1686,59 @@ async fn udp_init_lease_commit_before_cancellation_keeps_ready_endpoint() {
 }
 
 #[tokio::test]
+async fn pool_live_client_lookup_covers_initializing_and_ready() {
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = StatsManager::new();
+    let client = make_addr("10.0.0.1", 12345);
+    let same_ip_other_port = make_addr("10.0.0.1", 12346);
+    let other_ip = make_addr("10.0.0.2", 12345);
+    let dst = make_addr("8.8.8.8", 53);
+    assert!(!pool.has_live_endpoint_for_client(client));
+
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, dst, b"first", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("cold tuple must reserve an initializer"),
+    };
+    assert!(
+        pool.has_live_endpoint_for_client(client),
+        "Initializing endpoint counts as live"
+    );
+    assert!(!pool.has_live_endpoint_for_client(same_ip_other_port));
+    assert!(!pool.has_live_endpoint_for_client(other_ip));
+
+    let relay = make_addr("192.168.1.1", 1080);
+    let endpoint = Arc::new(UdpEndpoint::new(
+        Arc::new(ScriptedPacketTransport::new(relay, []))
+            as Arc<dyn honk_outbound::proxy::PacketTransport>,
+        relay,
+        TEST_NODE_ID,
+    ));
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    drop(lease);
+    assert!(
+        pool.has_live_endpoint_for_client(client),
+        "Ready endpoint counts as live"
+    );
+
+    assert!(
+        pool.endpoint_identity(client, dst).is_some(),
+        "fixture must hold a live identity"
+    );
+    endpoint.kill(false);
+    assert!(
+        !pool.has_live_endpoint_for_client(client),
+        "an endpoint marked dead is not live"
+    );
+
+    pool.remove(client, dst);
+    assert!(
+        !pool.has_live_endpoint_for_client(client),
+        "a Retiring endpoint is not live"
+    );
+}
+
+#[tokio::test]
 async fn udp_init_lease_abort_and_panic_release_generation_for_reuse() {
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = Arc::new(StatsManager::new());
@@ -2028,7 +2094,7 @@ async fn socks5_reply_sink_wraps_reply_with_real_peer() {
         stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
     );
     driver.wait_ready().await.unwrap();
-    assert!(lease.commit_ready(endpoint));
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
     driver.start(lease.take_first().unwrap()).unwrap();
     drop(lease);
     driver.wait_first_ack().await.unwrap();
@@ -2047,7 +2113,170 @@ async fn socks5_reply_sink_wraps_reply_with_real_peer() {
             .unwrap();
     assert_eq!(&buf[..n], expected.as_slice());
     assert_eq!(source, relay_addr);
+    assert_eq!(endpoint.download.load(Ordering::Relaxed), 5);
     driver.abort();
+    assert!(pool.shutdown().await.joined);
+}
+
+/// A SOCKS5 reply header encodes the real reply peer's own address family:
+/// an IPv6 reply reaches an IPv4 client wrapped with ATYP=0x04 and counts its
+/// bytes instead of terminating the driver with ReplyFamilyMismatch.
+#[tokio::test]
+async fn socks5_reply_sink_carries_ipv6_peer_to_ipv4_client() {
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = Arc::new(StatsManager::new());
+    let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = client_socket.local_addr().unwrap();
+    let relay_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay_socket.local_addr().unwrap();
+    let peer: SocketAddr = "[2001:db8::53]:53".parse().unwrap();
+    let target = peer;
+    assert!(client.is_ipv4() && peer.is_ipv6());
+    let transport = Arc::new(
+        ScriptedPacketTransport::with_receive_actions(
+            peer,
+            [DriverSendAction::Ok],
+            [
+                DriverReceiveAction::Packet {
+                    data: b"reply".to_vec(),
+                    source: peer,
+                },
+                DriverReceiveAction::Pending,
+            ],
+        )
+        .allowing_full_cone_replies(),
+    );
+    let endpoint = Arc::new(UdpEndpoint::new_scored(
+        transport,
+        peer,
+        false,
+        TEST_NODE_ID,
+        honk_outbound::alive::IpVersion::V6,
+        None,
+    ));
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, target, b"request", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("socks5 IPv6 reply fixture must initialize"),
+    };
+    let queue_rx = lease.take_queue_receiver().unwrap();
+    let mut driver = pool.spawn_driver(
+        client,
+        target,
+        lease.generation(),
+        lease.decision_token(),
+        Arc::clone(&endpoint),
+        queue_rx,
+        super::driver::DriverReplySocket::Socks5(Arc::clone(&relay_socket)),
+        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
+        Arc::clone(&stats),
+        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
+    );
+    driver.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    driver.start(lease.take_first().unwrap()).unwrap();
+    drop(lease);
+    driver.wait_first_ack().await.unwrap();
+
+    let mut expected = vec![0u8, 0, 0, 0x04];
+    expected.extend_from_slice(&[
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
+    ]);
+    expected.extend_from_slice(&53u16.to_be_bytes());
+    expected.extend_from_slice(b"reply");
+    let mut buf = [0u8; 64];
+    let (n, source) =
+        tokio::time::timeout(Duration::from_secs(1), client_socket.recv_from(&mut buf))
+            .await
+            .expect("SOCKS5 IPv6 reply timed out")
+            .unwrap();
+    assert_eq!(&buf[..n], expected.as_slice());
+    assert_eq!(source, relay_addr);
+    assert!(endpoint.has_reply());
+    assert_eq!(endpoint.download.load(Ordering::Relaxed), 5);
+    driver.abort();
+    assert!(pool.shutdown().await.joined);
+}
+
+/// The raw transparent-proxy reply socket keeps its family guard: a reply
+/// from the other address family terminates the driver with
+/// ReplyFamilyMismatch and is never delivered or counted.
+#[tokio::test]
+async fn bounded_reply_sink_rejects_cross_family_reply() {
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = Arc::new(StatsManager::new());
+    let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = client_socket.local_addr().unwrap();
+    let peer: SocketAddr = "[2001:db8::53]:53".parse().unwrap();
+    let target = peer;
+    let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
+        peer,
+        [DriverSendAction::Ok],
+        [
+            DriverReceiveAction::Packet {
+                data: b"cross-family".to_vec(),
+                source: peer,
+            },
+            DriverReceiveAction::Pending,
+        ],
+    ));
+    let endpoint = Arc::new(UdpEndpoint::new_scored(
+        transport,
+        peer,
+        false,
+        TEST_NODE_ID,
+        honk_outbound::alive::IpVersion::V6,
+        None,
+    ));
+    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(4);
+    pool.set_remove_sink(removed_tx);
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, target, b"request", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("bounded family mismatch fixture must initialize"),
+    };
+    let queue_rx = lease.take_queue_receiver().unwrap();
+    let reply_socket = Arc::new(ReplySocket::untracked(Arc::new(
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+    )));
+    let mut driver = pool.spawn_driver(
+        client,
+        target,
+        lease.generation(),
+        lease.decision_token(),
+        Arc::clone(&endpoint),
+        queue_rx,
+        super::driver::DriverReplySocket::Bounded(reply_socket),
+        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
+        Arc::clone(&stats),
+        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
+    );
+    driver.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    driver.start(lease.take_first().unwrap()).unwrap();
+    drop(lease);
+    driver.wait_first_ack().await.unwrap();
+
+    assert_eq!(
+        recv_and_ack(&pool, &mut removed_rx).await,
+        Some(EndpointRemoval {
+            client,
+            dst: target,
+            owner: UdpFlowOwner::new(0, None).unwrap(),
+            generation: 1,
+            conn_id: None,
+            reason: RemovalReason::RawDnsEndpointRetired,
+        })
+    );
+    assert!(!endpoint.has_reply());
+    assert_eq!(endpoint.download.load(Ordering::Relaxed), 0);
+    let mut buf = [0u8; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), client_socket.recv_from(&mut buf))
+            .await
+            .is_err(),
+        "cross-family reply must not reach a raw reply socket's client"
+    );
     assert!(pool.shutdown().await.joined);
 }
 
@@ -2656,6 +2885,16 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
     driver.start(lease.take_first().unwrap()).unwrap();
     drop(lease);
     driver.wait_first_ack().await.unwrap();
+    // Five failures already sit on the node (one below the traffic-death
+    // threshold of six); a reply-idle expiry must not supply the sixth and
+    // mark DataUdp dead.
+    for _ in 0..5 {
+        alive.report_unavailable_traffic(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        );
+    }
     tokio::task::yield_now().await;
     tokio::time::advance(REPLY_IDLE_TIMEOUT).await;
     assert_eq!(
@@ -2675,8 +2914,19 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,
     );
-    assert_eq!(history.len(), 1);
-    assert!(!history[0].success);
+    assert_eq!(
+        history.len(),
+        5,
+        "a reply-idle timeout must not report the node unavailable"
+    );
+    assert!(
+        alive.is_alive_for(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        ),
+        "a pure idle timeout must not mark the node dead in DataUdp"
+    );
     assert_eq!(
         pool.global_payload_bytes.available_permits(),
         GLOBAL_PAYLOAD_CAPACITY
@@ -2691,6 +2941,7 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
 async fn udp_endpoint_no_reply_flow_retires_at_short_timeout() {
     // A flow that never receives a reply is a one-shot probe: it must retire
     // at NO_REPLY_TIMEOUT instead of lying for the full REPLY_IDLE_TIMEOUT.
+    // Its expiry is still local: it must not charge the node's DataUdp health.
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = Arc::new(StatsManager::new());
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
@@ -2725,6 +2976,13 @@ async fn udp_endpoint_no_reply_flow_retires_at_short_timeout() {
     driver.start(lease.take_first().unwrap()).unwrap();
     drop(lease);
     driver.wait_first_ack().await.unwrap();
+    for _ in 0..5 {
+        alive.report_unavailable_traffic(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        );
+    }
     tokio::task::yield_now().await;
     tokio::time::advance(NO_REPLY_TIMEOUT + Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
@@ -2740,6 +2998,25 @@ async fn udp_endpoint_no_reply_flow_retires_at_short_timeout() {
         }
     );
     assert!(pool.is_empty());
+    assert!(
+        alive.is_alive_for(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        ),
+        "the 6s no-reply timeout must not mark the node dead in DataUdp"
+    );
+    assert_eq!(
+        alive
+            .get_probe_history(
+                TEST_NODE_ID,
+                honk_outbound::alive::ProbeDomain::DataUdp,
+                honk_outbound::alive::IpVersion::V4,
+            )
+            .len(),
+        5,
+        "the no-reply timeout must not report the node unavailable"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2827,6 +3104,229 @@ async fn udp_endpoint_replied_flow_survives_short_timeout() {
         }
     );
     assert!(pool.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_endpoint_sending_flow_without_reply_survives_short_timeout() {
+    // A flow that keeps sending while nothing comes back is not a one-shot
+    // probe: sending is liveness evidence, so the second datagram escalates
+    // the idle bound to REPLY_IDLE_TIMEOUT and every further send renews it.
+    // A unidirectional media flow (LiveKit splits up/down onto separate
+    // 5-tuples) must never be retired NO_REPLY_TIMEOUT after its traffic started.
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = Arc::new(StatsManager::new());
+    let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+    let client = make_addr("10.0.0.1", 12345);
+    let dst = make_addr("8.8.8.8", 53);
+    let relay = make_addr("192.168.1.1", 1080);
+    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
+    pool.set_remove_sink(removed_tx);
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, dst, b"first", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("idle fixture must initialize"),
+    };
+    let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
+        relay,
+        [DriverSendAction::Ok],
+        [DriverReceiveAction::Pending],
+    ));
+    let endpoint = driver_test_endpoint(Arc::clone(&transport), relay);
+    let queue_rx = lease.take_queue_receiver().unwrap();
+    let mut driver = pool.spawn_driver(
+        client,
+        dst,
+        lease.generation(),
+        lease.decision_token(),
+        Arc::clone(&endpoint),
+        queue_rx,
+        test_reply_socket().await,
+        Arc::clone(&alive),
+        Arc::clone(&stats),
+        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
+    );
+    driver.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    driver.start(lease.take_first().unwrap()).unwrap();
+    drop(lease);
+    driver.wait_first_ack().await.unwrap();
+    let enqueue = |payload: &'static [u8]| {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        assert!(matches!(
+            pool.reserve_or_enqueue(client, dst, payload, permit, &stats),
+            EndpointReservation::Enqueued
+        ));
+    };
+    // One datagram went out at t=0; NO_REPLY_TIMEOUT would fire at 6s.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    enqueue(b"second");
+    transport.wait_for_send_count(2).await;
+    tokio::time::advance(NO_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        matches!(
+            removed_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "a flow that sent a second datagram must not hit NO_REPLY_TIMEOUT"
+    );
+    // Keep sending across more than REPLY_IDLE_TIMEOUT in total.
+    for expected in 3..=5 {
+        tokio::time::advance(Duration::from_secs(90)).await;
+        enqueue(b"steady");
+        transport.wait_for_send_count(expected).await;
+    }
+    tokio::task::yield_now().await;
+    assert!(
+        pool.contains(client, dst),
+        "continuous sends must keep the flow alive"
+    );
+    assert!(matches!(
+        removed_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    // Sending stops: retires one REPLY_IDLE_TIMEOUT after the last send.
+    tokio::time::advance(REPLY_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        try_recv_and_ack(&pool, &mut removed_rx).unwrap(),
+        EndpointRemoval {
+            client,
+            dst,
+            owner: UdpFlowOwner::new(0, None).unwrap(),
+            generation: 1,
+            conn_id: None,
+            reason: RemovalReason::RawDnsEndpointRetired,
+        }
+    );
+    assert!(pool.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_endpoint_congested_sends_refresh_reply_idle_timeout() {
+    // Sustained send congestion still means the flow is actively sending:
+    // every congestion drop must renew the reply-idle deadline, and it must
+    // never be treated as node health evidence.
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = Arc::new(StatsManager::new());
+    let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+    let client = make_addr("10.0.0.1", 12345);
+    let dst = make_addr("8.8.8.8", 53);
+    let relay = make_addr("192.168.1.1", 1080);
+    let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(16);
+    pool.set_remove_sink(removed_tx);
+    let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut lease = match pool.reserve_or_enqueue(client, dst, b"first", slow_permit, &stats) {
+        EndpointReservation::Initializing(lease) => lease,
+        _ => panic!("congestion fixture must initialize"),
+    };
+    let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
+        relay,
+        [DriverSendAction::Ok],
+        [DriverReceiveAction::Pending],
+    ));
+    let endpoint = driver_test_endpoint(Arc::clone(&transport), relay);
+    let queue_rx = lease.take_queue_receiver().unwrap();
+    let mut driver = pool.spawn_driver(
+        client,
+        dst,
+        lease.generation(),
+        lease.decision_token(),
+        Arc::clone(&endpoint),
+        queue_rx,
+        test_reply_socket().await,
+        Arc::clone(&alive),
+        Arc::clone(&stats),
+        stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
+    );
+    driver.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    driver.start(lease.take_first().unwrap()).unwrap();
+    drop(lease);
+    driver.wait_first_ack().await.unwrap();
+    for _ in 0..5 {
+        alive.report_unavailable_traffic(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        );
+    }
+    let enqueue = |payload: &'static [u8]| {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        assert!(matches!(
+            pool.reserve_or_enqueue(client, dst, payload, permit, &stats),
+            EndpointReservation::Enqueued
+        ));
+    };
+    // A second datagram moves the flow to the 120s deadline.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    enqueue(b"second");
+    transport.wait_for_send_count(2).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while endpoint.upload.load(Ordering::Relaxed) < 11 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second send must finish");
+    transport.set_congestion(true);
+    let mut epoch = endpoint.reply_epoch.load(Ordering::Acquire);
+    for expected in 3..=6 {
+        // Each congestion drop lands before the 120s deadline expires.
+        tokio::time::advance(Duration::from_secs(90)).await;
+        enqueue(b"congested");
+        transport.wait_for_send_count(expected).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while endpoint.reply_epoch.load(Ordering::Acquire) == epoch {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a congestion drop must refresh endpoint activity");
+        epoch = endpoint.reply_epoch.load(Ordering::Acquire);
+        // Let the receive loop observe the activity epoch and reset its
+        // deadline before the next clock jump.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !endpoint.dead.load(Ordering::Acquire) && pool.contains(client, dst),
+            "congested sends must keep the flow alive"
+        );
+    }
+    // 360s of sustained congestion: still alive and still healthy locally.
+    assert!(alive.is_alive_for(
+        TEST_NODE_ID,
+        honk_outbound::alive::ProbeDomain::DataUdp,
+        honk_outbound::alive::IpVersion::V4,
+    ));
+    assert_eq!(
+        alive
+            .get_probe_history(
+                TEST_NODE_ID,
+                honk_outbound::alive::ProbeDomain::DataUdp,
+                honk_outbound::alive::IpVersion::V4,
+            )
+            .len(),
+        5
+    );
+    // Once sending stops for a full window, the flow retires as usual.
+    tokio::time::advance(REPLY_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        try_recv_and_ack(&pool, &mut removed_rx).unwrap().client,
+        client
+    );
+    assert!(endpoint.dead.load(Ordering::Acquire));
+    assert!(pool.is_empty());
+    assert!(alive.is_alive_for(
+        TEST_NODE_ID,
+        honk_outbound::alive::ProbeDomain::DataUdp,
+        honk_outbound::alive::IpVersion::V4,
+    ));
 }
 
 #[tokio::test]
@@ -3217,11 +3717,11 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
         let (removed_tx, mut removed_rx) = tokio::sync::mpsc::channel(4);
         pool.set_remove_sink(removed_tx);
         let callback_pool = Arc::clone(&pool);
-        alive.set_death_callback(Some(Box::new(move |node_id, _name| {
+        alive.set_death_callback(Some(Box::new(move |node_id, _name, _, _| {
             callback_pool.remove_by_node(node_id);
         })));
-        // DataUdp retires on the 50th traffic failure; the driver supplies the last one.
-        for _ in 0..2 {
+        // DataUdp retires on the sixth traffic failure; the driver supplies the last one.
+        for _ in 0..5 {
             alive.report_unavailable_traffic(
                 TEST_NODE_ID,
                 honk_outbound::alive::ProbeDomain::DataUdp,
@@ -3585,7 +4085,7 @@ async fn udp_endpoint_node_death_before_dial_sends_nothing() {
         _ => panic!("death-before-dial fixture must initialize"),
     };
     let generation = lease.generation();
-    assert!(lease.bind_selected_node(DEAD_NODE_ID));
+    assert!(lease.bind_selected_node_family(DEAD_NODE_ID, honk_outbound::alive::IpVersion::V4));
     // Simulate death winning immediately after bind, before dial await.
     pool.remove_by_node(DEAD_NODE_ID);
     assert!(
@@ -3645,7 +4145,7 @@ async fn udp_endpoint_node_death_during_dial_sends_nothing() {
         EndpointReservation::Initializing(lease) => lease,
         _ => panic!("death-during-dial fixture must initialize"),
     };
-    assert!(lease.bind_selected_node(DEAD_NODE_ID));
+    assert!(lease.bind_selected_node_family(DEAD_NODE_ID, honk_outbound::alive::IpVersion::V4));
     // Death arrives while dial would be in flight.
     pool.remove_by_node(DEAD_NODE_ID);
     assert!(!lease.still_initializing());
@@ -3694,7 +4194,7 @@ async fn udp_endpoint_node_death_before_commit_sends_nothing() {
         EndpointReservation::Initializing(lease) => lease,
         _ => panic!("death-before-commit fixture must initialize"),
     };
-    assert!(lease.bind_selected_node(DEAD_NODE_ID));
+    assert!(lease.bind_selected_node_family(DEAD_NODE_ID, honk_outbound::alive::IpVersion::V4));
     let transport = Arc::new(ScriptedPacketTransport::new(relay, [DriverSendAction::Ok]));
     let endpoint = Arc::new(UdpEndpoint::new(
         transport.clone() as Arc<dyn honk_outbound::proxy::PacketTransport>,
@@ -3865,7 +4365,9 @@ fn test_remove_by_node() {
     assert!(pool.get(make_addr("10.0.0.2", 12345), dst).is_some());
     assert!(initializing.still_initializing());
 
-    assert!(initializing.bind_selected_node(DEAD_NODE_ID));
+    assert!(
+        initializing.bind_selected_node_family(DEAD_NODE_ID, honk_outbound::alive::IpVersion::V4)
+    );
     pool.remove_by_node(DEAD_NODE_ID);
     assert!(
         !initializing.still_initializing(),
@@ -3873,6 +4375,99 @@ fn test_remove_by_node() {
     );
     assert_eq!(pool.len(), 1);
     drop(initializing);
+}
+
+/// A per-family death retires only the mappings attributed to that family:
+/// Ready endpoints are attributed by their health family (the family their
+/// traffic reports charge), bound Initializing entries by the family bound
+/// with the winner. A (DataUdp, V6) death must never touch the node's live
+/// V4 endpoint, even one whose destination is a V6 address but whose health
+/// family fell back to V4.
+#[test]
+fn test_remove_by_node_family_keeps_other_family_endpoints() {
+    use honk_outbound::alive::IpVersion;
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = StatsManager::new();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let proxy = Arc::new(
+        rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0"))
+            .unwrap(),
+    );
+    let relay = make_addr("192.168.1.1", 1080);
+    let dst_v4 = make_addr("91.108.13.57", 1400);
+    let dst_v6 = make_addr("[2001:67c:4e8:f004::9]", 1400);
+    let dst_v6_fallback = make_addr("[2001:db8::9]", 443);
+
+    let commit_scored = |client: SocketAddr, dst: SocketAddr, family: IpVersion| {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let mut lease = match pool.reserve_or_enqueue(client, dst, b"test", permit, &stats) {
+            EndpointReservation::Initializing(lease) => lease,
+            _ => panic!("expected a fresh initializer lease"),
+        };
+        let endpoint = Arc::new(UdpEndpoint::new_scored(
+            transport(proxy.clone(), relay),
+            relay,
+            false,
+            DEAD_NODE_ID,
+            family,
+            None,
+        ));
+        assert!(lease.commit_ready(endpoint));
+    };
+    let (v4_client, v6_client, fallback_client) = (
+        make_addr("10.0.0.1", 12345),
+        make_addr("10.0.0.2", 12345),
+        make_addr("10.0.0.3", 12345),
+    );
+    commit_scored(v4_client, dst_v4, IpVersion::V4);
+    commit_scored(v6_client, dst_v6, IpVersion::V6);
+    commit_scored(fallback_client, dst_v6_fallback, IpVersion::V4);
+
+    let bind_initializing = |client: SocketAddr, dst: SocketAddr, family: IpVersion| {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let lease = match pool.reserve_or_enqueue(client, dst, b"init", permit, &stats) {
+            EndpointReservation::Initializing(lease) => lease,
+            _ => panic!("expected a fresh initializer lease"),
+        };
+        assert!(lease.bind_selected_node_family(DEAD_NODE_ID, family));
+        lease
+    };
+    let init_v4 = bind_initializing(
+        make_addr("10.0.0.4", 12345),
+        make_addr("8.8.8.8", 53),
+        IpVersion::V4,
+    );
+    let init_v6 = bind_initializing(make_addr("10.0.0.5", 12345), dst_v6, IpVersion::V6);
+
+    pool.remove_by_node_family(DEAD_NODE_ID, IpVersion::V6);
+    assert!(
+        pool.get(v4_client, dst_v4).is_some(),
+        "V6 death must keep the node's V4 endpoint"
+    );
+    assert!(
+        pool.get(fallback_client, dst_v6_fallback).is_some(),
+        "V6 death must keep an endpoint whose health family is V4"
+    );
+    assert!(
+        pool.get(v6_client, dst_v6).is_none(),
+        "V6 death retires the V6-attributed endpoint"
+    );
+    assert!(
+        init_v4.still_initializing(),
+        "V6 death must keep V4-bound Initializing entries"
+    );
+    assert!(
+        !init_v6.still_initializing(),
+        "V6 death retires V6-bound Initializing entries"
+    );
+
+    pool.remove_by_node_family(DEAD_NODE_ID, IpVersion::V4);
+    assert!(pool.get(v4_client, dst_v4).is_none());
+    assert!(pool.get(fallback_client, dst_v6_fallback).is_none());
+    assert!(!init_v4.still_initializing());
+    assert_eq!(pool.len(), 0);
+    drop(init_v4);
+    drop(init_v6);
 }
 
 #[tokio::test]

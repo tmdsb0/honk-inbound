@@ -1149,3 +1149,107 @@ async fn ipv6_raw_probe_dials_the_requested_family_without_ipv4_fallback() {
             .all(|sample| sample.ip_version == IpVersion::V6)
     );
 }
+
+#[tokio::test]
+async fn manual_http_probe_uses_every_check_target_pinned_to_the_family() {
+    async fn serve_status(
+        listener: tokio::net::TcpListener,
+        status: &'static str,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                receive_headers(&mut socket).await;
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+    }
+    let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_addr = bad_listener.local_addr().unwrap();
+    let good_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let good_addr = good_listener.local_addr().unwrap();
+    let v6_listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let v6_addr = v6_listener.local_addr().unwrap();
+    let bad_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let good_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let v6_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    serve_status(
+        bad_listener,
+        "500 Internal Server Error",
+        Arc::clone(&bad_hits),
+    )
+    .await;
+    serve_status(good_listener, "204 No Content", Arc::clone(&good_hits)).await;
+    serve_status(v6_listener, "204 No Content", Arc::clone(&v6_hits)).await;
+
+    let mut config = Config::default();
+    config.global.tcp_check_url = vec![
+        format!("http://{bad_addr}/fail"),
+        format!("http://{good_addr}/ok"),
+        format!("http://{v6_addr}/ok"),
+    ];
+    let state = state(config).await;
+    let direct_target = json!({
+        "type": "node",
+        "node_id": honk_config::config::DIRECT_NODE_ID.to_string()
+    });
+
+    // IPv4: both IPv4 targets are tried; the 500 fails while the 204 keeps
+    // the family healthy. The IPv6-only target is skipped (no IPv4 address)
+    // and is never dialed for an IPv4 probe.
+    let input = request(direct_target.clone(), "http", json!(["tcp"]), "ipv4");
+    let plan = capture(&state, serde_json::from_value(input).unwrap())
+        .await
+        .unwrap();
+    let mut plan = prepare(plan).await.unwrap();
+    let (_stop, receiver) = watch::channel(false);
+    execute(
+        &state,
+        &mut plan,
+        Instant::now() + Duration::from_secs(2),
+        receiver,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.result.results.len(), 1);
+    assert_eq!(plan.result.results[0].state, "healthy");
+    assert!(plan.result.results[0].latency_ms.is_some());
+    assert_eq!(bad_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(good_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(v6_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        state.alive_set.direct_family_health(IpVersion::V4),
+        Some(true)
+    );
+
+    // IPv6: only the IPv6 literal target has an address in this family and
+    // is dialed pinned to ::1; the IPv4 targets are skipped, not failed.
+    let input = request(direct_target, "http", json!(["tcp"]), "ipv6");
+    let plan = capture(&state, serde_json::from_value(input).unwrap())
+        .await
+        .unwrap();
+    let mut plan = prepare(plan).await.unwrap();
+    let (_stop, receiver) = watch::channel(false);
+    execute(
+        &state,
+        &mut plan,
+        Instant::now() + Duration::from_secs(2),
+        receiver,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.result.results[0].state, "healthy");
+    assert_eq!(good_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(bad_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(v6_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        state.alive_set.direct_family_health(IpVersion::V6),
+        Some(true)
+    );
+}

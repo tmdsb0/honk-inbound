@@ -2,7 +2,7 @@ use super::connection::handoff::{TcpFlowGuard, TcpFlowPins};
 use super::udp_endpoint::{EndpointRemoval, RemovalReason};
 use super::*;
 use crate::ebpf::{
-    FlowExpiryHint, RETIRE_BATCH_CAPACITY, RetireKind, RetireOutcome, RetireRequest,
+    FlowCreated, FlowExpiryHint, RETIRE_BATCH_CAPACITY, RetireKind, RetireOutcome, RetireRequest,
 };
 
 pub(in crate::control) type RetirementWorker =
@@ -13,6 +13,15 @@ pub(in crate::control) struct RetirementPort {
     pub(in crate::control) sink: parking_lot::Mutex<Option<mpsc::Sender<TcpRetirement>>>,
     pub(in crate::control) hints: parking_lot::Mutex<Option<mpsc::Receiver<FlowExpiryHint>>>,
     pub(in crate::control) pin_errors: crate::ebpf::TcpPinErrorSink,
+    /// Ingress for hints dispatched by the deadline-driven expiry queue.
+    /// Installed by `spawn_retirement_worker`.
+    pub(in crate::control) scheduled: parking_lot::Mutex<Option<mpsc::Sender<FlowExpiryHint>>>,
+    /// Feedback to the deadline queue: a scheduled hint that did not retire
+    /// its conn must be re-armed from the current state.
+    pub(in crate::control) deadline_retries:
+        parking_lot::Mutex<Option<mpsc::UnboundedSender<FlowExpiryHint>>>,
+    /// Retained receiver of kernel `FlowCreated` notifications across epochs.
+    pub(in crate::control) flow_created: parking_lot::Mutex<Option<mpsc::Receiver<FlowCreated>>>,
 }
 
 pub(in crate::control) struct TcpRetirement {
@@ -24,6 +33,9 @@ enum Retirement {
     Udp(EndpointRemoval),
     Tcp(TcpRetirement),
     Hint(FlowExpiryHint),
+    /// A hint dispatched by the deadline queue: unlike a packet-driven
+    /// advisory hint, a non-retiring outcome re-arms the flow's deadline.
+    ScheduledHint(FlowExpiryHint),
 }
 
 impl Retirement {
@@ -36,7 +48,7 @@ impl Retirement {
                 removal.generation
             ),
             Self::Tcp(retirement) => retirement.flow.close_transport(),
-            Self::Hint(_) => {}
+            Self::Hint(_) | Self::ScheduledHint(_) => {}
         }
         Ok(())
     }
@@ -72,7 +84,7 @@ impl Retirement {
                     incarnation: retirement.flow.incarnation,
                 },
             },
-            Self::Hint(hint) => RetireRequest {
+            Self::Hint(hint) | Self::ScheduledHint(hint) => RetireRequest {
                 key: hint.key,
                 kind: RetireKind::ExpiryHint {
                     incarnation: hint.incarnation,
@@ -90,6 +102,7 @@ impl Retirement {
         outcome: RetireOutcome,
         pool: &UdpEndpointPool,
         tracker: &ConnectionTracker,
+        retries: Option<&mpsc::UnboundedSender<FlowExpiryHint>>,
     ) {
         match self {
             Self::Udp(removal) => {
@@ -110,6 +123,26 @@ impl Retirement {
             Self::Hint(hint) => {
                 if outcome == RetireOutcome::ConnRetired {
                     pool.retire_reclaimed(&hint.key, hint.incarnation);
+                }
+            }
+            // A deadline-dispatched hint either reclaimed the conn, or the
+            // flow is still alive / pinned / the batch failed, in which case
+            // the queue re-reads the current state and re-arms or drops it.
+            // Superseded/missing/token-mismatched owners have no recoverable
+            // deadline and are dropped (a successor has its own event).
+            Self::ScheduledHint(hint) => {
+                if outcome == RetireOutcome::ConnRetired {
+                    pool.retire_reclaimed(&hint.key, hint.incarnation);
+                } else if matches!(
+                    outcome,
+                    RetireOutcome::NotRun
+                        | RetireOutcome::Done(
+                            crate::ebpf::UdpDecisionCommitResult::StateMismatch
+                                | crate::ebpf::UdpDecisionCommitResult::Applied
+                        )
+                ) && let Some(retries) = retries
+                {
+                    let _ = retries.send(hint);
                 }
             }
         }
@@ -138,6 +171,7 @@ struct Ingress {
     udp: Option<mpsc::Receiver<EndpointRemoval>>,
     tcp: Option<mpsc::Receiver<TcpRetirement>>,
     hints: Option<mpsc::Receiver<FlowExpiryHint>>,
+    scheduled: Option<mpsc::Receiver<FlowExpiryHint>>,
     fatal: mpsc::UnboundedSender<anyhow::Error>,
 }
 
@@ -167,6 +201,15 @@ impl Ingress {
             self.hints = None;
             self.hint_closed();
         }
+        // The deadline worker stops before the retirement worker during an
+        // epoch teardown, so its channel closing is not by itself fatal.
+        if self
+            .scheduled
+            .as_ref()
+            .is_some_and(|rx| rx.is_closed() && rx.is_empty())
+        {
+            self.scheduled = None;
+        }
         drained
     }
 
@@ -195,6 +238,10 @@ impl Ingress {
                     Some(hint) => Retirement::Hint(hint),
                     None => { self.hints = None; self.hint_closed(); continue; }
                 },
+                scheduled = async { self.scheduled.as_mut().unwrap().recv().await }, if self.scheduled.is_some() => match scheduled {
+                    Some(hint) => Retirement::ScheduledHint(hint),
+                    None => { self.scheduled = None; continue; }
+                },
             });
         }
     }
@@ -216,6 +263,12 @@ impl Ingress {
             {
                 slots.push(Retirement::Hint(hint).into());
             }
+            if slots.len() < RETIRE_BATCH_CAPACITY
+                && !self.drained()
+                && let Some(hint) = self.scheduled.as_mut().and_then(|rx| rx.try_recv().ok())
+            {
+                slots.push(Retirement::ScheduledHint(hint).into());
+            }
             if slots.len() == before {
                 break;
             }
@@ -235,10 +288,13 @@ pub(in crate::control) fn spawn_retirement_worker(
     const REMOVAL_QUEUE_CAPACITY: usize = 1024;
     let (remove_tx, remove_rx) = mpsc::channel(REMOVAL_QUEUE_CAPACITY);
     let (tcp_tx, tcp_rx) = mpsc::channel(REMOVAL_QUEUE_CAPACITY);
+    let (scheduled_tx, scheduled_rx) = mpsc::channel(REMOVAL_QUEUE_CAPACITY);
     udp_pool.set_remove_sink(remove_tx);
     *port.sink.lock() = Some(tcp_tx);
+    *port.scheduled.lock() = Some(scheduled_tx);
     *port.pin_errors.lock() = Some(fatal_tx.clone());
     let retained_hints = port.hints.lock().take();
+    let deadline_retries = port.deadline_retries.lock().clone();
     tokio::spawn(async move {
         let mut exit = super::runtime::CriticalTaskExit {
             name: "flow_retirement_worker",
@@ -253,6 +309,7 @@ pub(in crate::control) fn spawn_retirement_worker(
             udp: Some(remove_rx),
             tcp: Some(tcp_rx),
             hints,
+            scheduled: Some(scheduled_rx),
             fatal: fatal_tx.clone(),
         };
         let mut slots = Vec::with_capacity(RETIRE_BATCH_CAPACITY);
@@ -278,7 +335,7 @@ pub(in crate::control) fn spawn_retirement_worker(
             }
             let hint_time = if slots
                 .iter()
-                .any(|slot| matches!(slot.job, Retirement::Hint(_)))
+                .any(|slot| matches!(slot.job, Retirement::Hint(_) | Retirement::ScheduledHint(_)))
             {
                 match super::janitor::monotonic_now_ns() {
                     Ok(now) => Some(now),
@@ -317,7 +374,7 @@ pub(in crate::control) fn spawn_retirement_worker(
                 slot.ok = batch_ok && outcome.settled();
                 if batch_ok
                     && !slot.ok
-                    && (!matches!(slot.job, Retirement::Hint(_))
+                    && (!matches!(slot.job, Retirement::Hint(_) | Retirement::ScheduledHint(_))
                         || outcome == RetireOutcome::NotRun)
                 {
                     let _ = fatal_tx.send(anyhow::anyhow!(
@@ -326,7 +383,13 @@ pub(in crate::control) fn spawn_retirement_worker(
                 }
             }
             for slot in slots.drain(..) {
-                slot.job.settle(slot.ok, slot.outcome, &udp_pool, &tracker);
+                slot.job.settle(
+                    slot.ok,
+                    slot.outcome,
+                    &udp_pool,
+                    &tracker,
+                    deadline_retries.as_ref(),
+                );
             }
             requests.clear();
             udp_pool.flush_removal_dirty();
@@ -357,6 +420,7 @@ mod tests {
             udp: Some(udp_rx),
             tcp: Some(tcp_rx),
             hints: Some(hint_rx),
+            scheduled: None,
             fatal,
         };
         drop(hint_tx);

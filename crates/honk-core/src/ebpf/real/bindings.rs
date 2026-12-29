@@ -1,7 +1,8 @@
 //! Single owner of the TCX links on configured interfaces.
 //!
 //! The backend holds the eight preloaded TC program FDs, the two WAN egress
-//! jump-table targets, and one owned link per `(ifindex, direction)`. [`apply`] turns one validated [`InterfacePlan`] into
+//! jump-table targets, and one owned link per `(ifindex, direction)`. [`apply`]
+//! turns one validated [`InterfacePlan`] into
 //! a [`BindingCommit`] without any lock held: it creates links by interface
 //! index, updates a link in place when the program changes, and proves a
 //! retained link is still on the namespace-local chain with `BPF_PROG_QUERY`
@@ -12,7 +13,6 @@
 use std::collections::HashMap;
 use std::ffi::c_long;
 use std::io;
-use std::mem::size_of;
 use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 
@@ -21,10 +21,10 @@ use aya::Ebpf;
 use aya::maps::ProgramArray;
 use aya::programs::{ProgramError, SchedClassifier};
 use aya_obj::generated::{
-    BPF_F_AFTER, BPF_F_REPLACE, bpf_attach_type, bpf_attr, bpf_cmd, bpf_link_info, bpf_link_type,
+    BPF_F_AFTER, BPF_F_REPLACE, bpf_attach_type, bpf_attr, bpf_cmd, bpf_link_type,
 };
 
-use super::syscall::bpf_syscall;
+use super::syscall::{bpf_syscall, raw_link_info};
 use crate::ebpf::interface::{
     ApplyReport, Binding, BindingCommit, BindingSnapshot, Direction, InterfacePlan, TcProgram,
     Topology,
@@ -114,9 +114,7 @@ fn load_tc_program(bpf: &mut Ebpf, name: &str) -> anyhow::Result<OwnedFd> {
         .try_into()?;
     match classifier.load() {
         Ok(()) | Err(ProgramError::AlreadyLoaded) => {}
-        Err(error) => {
-            anyhow::bail!("load TC program '{name}': {error}")
-        }
+        Err(error) => anyhow::bail!("load TC program '{name}': {error}"),
     }
     classifier
         .fd()?
@@ -516,12 +514,7 @@ fn link_update(link: RawFd, new: RawFd, old: RawFd) -> io::Result<()> {
 }
 
 pub(super) fn link_info(link: RawFd) -> io::Result<LinkInfo> {
-    let mut info: bpf_link_info = unsafe { core::mem::zeroed() };
-    let mut attr: bpf_attr = unsafe { core::mem::zeroed() };
-    attr.info.bpf_fd = link as u32;
-    attr.info.info_len = size_of::<bpf_link_info>() as u32;
-    attr.info.info = (&mut info as *mut bpf_link_info) as u64;
-    unsafe { bpf_syscall(bpf_cmd::BPF_OBJ_GET_INFO_BY_FD as c_long, &mut attr) }.map_err(errno)?;
+    let info = raw_link_info(link)?;
     // The trailing union is only valid for mprog links. A future kernel may
     // return a different link type here; reading `tcx` then yields garbage
     // ifindex/attach_type instead of an error.

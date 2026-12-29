@@ -479,7 +479,21 @@ async fn receive(
     if !response.status().is_success() {
         anyhow::bail!("download external ui failed: {}", response.status());
     }
-    while let Some(chunk) = response.body_mut().chunk().await? {
+    while let Some(chunk) = response
+        .body_mut()
+        .chunk(archive.limit)
+        .await
+        .map_err(|error| {
+            if error.stage == "asset_too_large" {
+                anyhow::Error::new(error).context(format!(
+                    "external UI archive exceeds {} bytes",
+                    archive.limit
+                ))
+            } else {
+                anyhow::Error::new(error)
+            }
+        })?
+    {
         if let Some(reporter) = reporter {
             reporter.rx(chunk.len() as u64);
         }
@@ -1155,6 +1169,60 @@ mod tests {
         let metadata = file.metadata().unwrap();
         assert_eq!((metadata.nlink(), metadata.mode() & 0o777), (0, 0o600));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn gzip_ui_archive_bounds_wire_and_plaintext_independently() {
+        use std::io::Write as _;
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (plain, limit) in [(1, 16), (1024, 64), (64, 64)] {
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gzip.write_all(&vec![7; plain]).unwrap();
+            let bytes = gzip.finish().unwrap();
+            assert_eq!(bytes.len() > limit, plain == 1);
+            let (client, mut server) = tokio::io::duplex(1024);
+            let mut archive = ArchiveFile::create(dir.path()).unwrap();
+            archive.limit = limit;
+            let url = reqwest::Url::parse("http://ui.invalid/ui.zip").unwrap();
+            let http = crate::marked_http::Client::plain();
+            let response = async {
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(server.read_u8().await.unwrap());
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                    bytes.len()
+                );
+                server.write_all(head.as_bytes()).await.unwrap();
+                server.write_all(&bytes).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(
+                proxied_get(
+                    &http,
+                    Box::new(client),
+                    &url,
+                    &mut archive,
+                    &None,
+                    tokio::time::Instant::now() + DOWNLOAD_TIMEOUT
+                ),
+                response
+            );
+            if plain == 64 {
+                assert!(matches!(result.unwrap(), ProxiedFetch::Body));
+                assert_eq!(archive_bytes(archive).await, vec![7; plain]);
+            } else {
+                let error = result.err().expect("archive must be rejected");
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("exceeds {limit} bytes")),
+                    "{error:#}"
+                );
+                assert!(archive.len <= limit);
+            }
+        }
     }
 
     /// A writable output directory under an unwritable parent must be enough.

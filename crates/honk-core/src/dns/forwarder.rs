@@ -21,7 +21,48 @@ use super::policy::PolicyId;
 use super::response::ResponseError;
 use super::routing::DnsRouter;
 use super::singleflight::Singleflight;
+use crate::routing::Router;
 use honk_config::dns::{DnsConfig, DnsStrategy};
+use honk_outbound::group::GroupManager;
+
+/// In-memory IPv6 exit capability gate for AAAA answers. Both handles are
+/// immutable snapshots belonging to the DNS generation that built them.
+#[derive(Clone)]
+pub(crate) struct Ipv6RouteGate {
+    pub(crate) router: Arc<Router>,
+    pub(crate) group_manager: Arc<GroupManager>,
+    pub(crate) exempt: Arc<std::collections::HashSet<String>>,
+}
+
+/// Hostnames that must keep resolving AAAA regardless of routed-exit
+/// capability: health-check targets (and DNS probe targets). The dae config
+/// already whitelists check domains for AAAA so both families can be probed;
+/// suppressing them here would starve the probe that produces the capability
+/// record in the first place.
+pub fn ipv6_gate_exempt_domains(config: &honk_config::Config) -> std::collections::HashSet<String> {
+    let mut exempt = std::collections::HashSet::new();
+    let mut add_http = |url: &str| {
+        if let Ok(target) = honk_config::check::decode_health_http_target(url) {
+            exempt.insert(target.host().to_ascii_lowercase());
+        }
+    };
+    for url in &config.global.tcp_check_url {
+        add_http(url);
+    }
+    for group in &config.groups {
+        if let Some(url) = group.check_url.as_deref() {
+            add_http(url);
+        }
+    }
+    for raw in &config.global.udp_check_dns {
+        if let Ok(honk_config::check::DnsCheckTarget::Domain { host, .. }) =
+            honk_config::check::decode_dns_check_target(raw)
+        {
+            exempt.insert(host.to_ascii_lowercase());
+        }
+    }
+    exempt
+}
 
 /// Abstraction over a pool of DNS upstream servers.
 ///
@@ -152,6 +193,9 @@ pub struct DnsForwarder {
     /// `0` preserves the cached wire TTLs.
     pub(crate) stale_reply_ttl: u32,
     pub(crate) policy_id: Option<PolicyId>,
+    /// Optional AAAA-by-routed-exit-capability gate. `None` preserves the
+    /// historical behavior (no routing-aware AAAA filtering).
+    pub(crate) ipv6_route_gate: Arc<parking_lot::RwLock<Option<Ipv6RouteGate>>>,
     /// Precomputed node-host policy decisions for this generation, including
     /// indexed hosts declined by every `subtag()` rule; empty without one.
     pub(crate) node_host_upstreams: Arc<HashMap<String, Option<String>>>,
@@ -186,6 +230,7 @@ impl DnsForwarder {
             cache_ttl: 0,
             stale_reply_ttl: 30,
             policy_id: None,
+            ipv6_route_gate: Arc::new(parking_lot::RwLock::new(None)),
             node_host_upstreams: Arc::default(),
             query_timeout: Duration::from_secs(5),
             dial_timeout: Duration::from_secs(10),
@@ -211,6 +256,35 @@ impl DnsForwarder {
     pub fn with_strategy(mut self, strategy: DnsStrategy) -> Self {
         self.strategy = strategy;
         self
+    }
+
+    /// Install the in-memory IPv6 exit capability gate used to suppress AAAA
+    /// answers whose routed outbound has no alive IPv6 exit.
+    pub fn with_ipv6_route_gate(
+        self,
+        router: Arc<Router>,
+        group_manager: Arc<GroupManager>,
+        exempt: std::collections::HashSet<String>,
+    ) -> Self {
+        *self.ipv6_route_gate.write() = Some(Ipv6RouteGate {
+            router,
+            group_manager,
+            exempt: Arc::new(exempt),
+        });
+        self
+    }
+
+    pub fn set_ipv6_route_gate(
+        &self,
+        router: Arc<Router>,
+        group_manager: Arc<GroupManager>,
+        exempt: std::collections::HashSet<String>,
+    ) {
+        *self.ipv6_route_gate.write() = Some(Ipv6RouteGate {
+            router,
+            group_manager,
+            exempt: Arc::new(exempt),
+        });
     }
 
     /// Compile the node-host decisions of this generation's `subtag()` rules.
@@ -390,6 +464,7 @@ impl DnsForwarder {
             cache_ttl: self.cache_ttl,
             stale_reply_ttl: self.stale_reply_ttl,
             policy_id: self.policy_id.clone(),
+            ipv6_route_gate: Arc::clone(&self.ipv6_route_gate),
             node_host_upstreams: Arc::clone(&self.node_host_upstreams),
             query_timeout: self.query_timeout,
             dial_timeout: self.dial_timeout,
@@ -662,6 +737,55 @@ mod strategy {
     use honk_outbound::bootstrap::qtype_name;
 
     impl DnsForwarder {
+        /// Suppress an AAAA answer with NODATA when the domain's routed
+        /// outbound has no alive IPv6 exit. Purely in-memory: the traffic
+        /// router answers which group/node the domain would use, and the
+        /// group manager's health table answers whether that exit can carry
+        /// IPv6. Applied after cache lookup/store so cached answers keep the
+        /// full AAAA record and health changes take effect on the next query.
+        pub(crate) fn apply_ipv6_exit_gate(
+            &self,
+            raw_query: &[u8],
+            query: &QueryContext,
+            qtype: u16,
+            response: Bytes,
+            options: &ResolveOptions,
+        ) -> Bytes {
+            if options.node_host || qtype != 28 || self.strategy == DnsStrategy::Ipv4Only {
+                return response;
+            }
+            if !response_has_family_ips(&response, 28) {
+                return response;
+            }
+            let Some(domain) = query.qname().and_then(|name| name.to_domain_name()) else {
+                return response;
+            };
+            if domain == "." {
+                return response;
+            }
+            let gate = self.ipv6_route_gate.read();
+            let Some(gate) = gate.as_ref() else {
+                return response;
+            };
+            if gate.exempt.contains(&domain) {
+                return response;
+            }
+            let outbound = gate.router.route_domain(&domain);
+            if gate.group_manager.outbound_has_alive_family(
+                outbound,
+                honk_outbound::alive::ProbeDomain::Tcp,
+                honk_outbound::alive::IpVersion::V6,
+            ) {
+                return response;
+            }
+            debug!(
+                domain = %domain,
+                outbound = %outbound,
+                "DNS forwarder suppressed AAAA: routed exit has no alive IPv6 capability"
+            );
+            make_empty_response(raw_query, query).into()
+        }
+
         /// Prefer-mode strategy (sing-box / dae `ipversion_prefer` semantics):
         /// when the preferred family has answers for the same name, suppress the
         /// non-preferred family's response with NODATA; otherwise return it

@@ -29,6 +29,10 @@ async fn metadata_defaults_and_anonymous_never_grant_source_authority() {
             capabilities["resources"]["config_validate"]["max_bytes"],
             crate::configuration::MAX_SOURCE_BYTES
         );
+        assert_eq!(
+            capabilities["resources"]["config_validate"]["x-honk"]["max_body_bytes"],
+            1048576
+        );
         assert_eq!(capabilities["resources"]["groups"]["config_patch"], false);
         for resource in [
             "providers",

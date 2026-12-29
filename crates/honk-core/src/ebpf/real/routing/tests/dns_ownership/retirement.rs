@@ -450,6 +450,10 @@ fn actual_expiry_hints_preserve_kernel_entries_and_batch_revalidates_ownership()
             for index in 0..3 {
                 let key = tuple(src, dst, 45400 + index as u16, 443, IPPROTO_UDP);
                 seed(&backend, side, &key, src, dst);
+                while let Some(item) = ring.next() {
+                    let event: DaeEvent = unsafe { ptr::read_unaligned(item.as_ptr().cast()) };
+                    assert_eq!(event.type_, DaeEventType::FlowCreated as u32);
+                }
                 let mut state = backend.conn_state_lookup(&key).unwrap().unwrap();
                 owners[index] = state.incarnation;
                 state.last_seen_ns = 0;

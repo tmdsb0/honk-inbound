@@ -128,6 +128,15 @@ impl QuicScoreProbeTarget {
         self.publish(needed);
     }
 
+    /// Address family of the pinned QUIC probe target, when resolution has
+    /// already succeeded. An unresolved or failed target carries no family.
+    pub(super) fn pinned_family(&self) -> Option<IpVersion> {
+        self.resolved
+            .get()
+            .and_then(|target| target.as_ref().ok())
+            .map(|target| target_family(target.addr))
+    }
+
     fn report(&self) {
         let needed = self.needed.lock();
         self.publish(*needed);
@@ -236,6 +245,15 @@ impl UdpDnsProbeTarget {
             })
             .await
     }
+
+    /// Address family of the pinned DNS check target, when it is already
+    /// known (a literal or the default target). Domain targets only know
+    /// their family after the first resolution.
+    pub(super) fn pinned_family(&self) -> Option<IpVersion> {
+        self.resolved
+            .get()
+            .map(|(target, _)| target_family(*target))
+    }
 }
 
 /// UDP health check prober that routes a minimal DNS query through the
@@ -315,11 +333,21 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
         let quic_score_target = self.quic_score_target.clone();
 
         Box::pin(async move {
+            // A target pinned before any probe runs (literal/default DNS
+            // target, already-resolved QUIC target) already names the family
+            // a node-wide failure belongs to; an unresolved domain target
+            // leaves the family unattributed.
+            let dns_family_hint = dns_probe.pinned_family();
+            let data_family_hint = quic_score_target
+                .as_ref()
+                .and_then(|target| target.pinned_family());
             if cancel.is_cancelled() {
                 return honk_outbound::alive::UdpProbeOutcome {
                     dns: None,
                     data_path: None,
                     observations: [None, None],
+                    dns_family: None,
+                    data_family: None,
                 };
             }
             let Some(node) = node else {
@@ -327,6 +355,8 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                     dns: Some(Err(anyhow::anyhow!("node not found"))),
                     data_path: None,
                     observations: [None, None],
+                    dns_family: dns_family_hint,
+                    data_family: None,
                 };
             };
             let udp_capable =
@@ -343,12 +373,20 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                 dns: dns_allowed.then(|| Err(anyhow::Error::msg(error.clone()))),
                 data_path: (!dns_allowed && data_allowed).then_some(Err(anyhow::Error::msg(error))),
                 observations: [None, None],
+                dns_family: if dns_allowed { dns_family_hint } else { None },
+                data_family: if !dns_allowed && data_allowed {
+                    data_family_hint
+                } else {
+                    None
+                },
             };
             if !dns_allowed && !data_allowed {
                 return honk_outbound::alive::UdpProbeOutcome {
                     dns: None,
                     data_path: None,
                     observations: [None, None],
+                    dns_family: None,
+                    data_family: None,
                 };
             }
             let protocol = node.protocol();
@@ -393,10 +431,12 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                 None
             };
             let mut dns_observation = None;
+            let mut dns_family = None;
             let dns = if let Some((dns_target, dns_identity)) = dns_target.filter(|(target, _)| {
                 tokio::time::Instant::now() < dns_deadline
                     && honk_outbound::descriptor::udp_target_allowed(&node, target.port())
             }) {
+                dns_family = Some(target_family(*dns_target));
                 let reporter = start_probe_feedback(
                     &group_manager,
                     node.id,
@@ -468,6 +508,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
             };
             let mut data_attempted = false;
             let mut data_observation = None;
+            let mut data_family = None;
             let data_path = match quic_score_target.as_ref() {
                 Some(target) if data_allowed => {
                     let deadline = tokio::time::Instant::now() + timeout;
@@ -480,6 +521,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                     {
                         Some(Ok(Ok(Some(target)))) if tokio::time::Instant::now() < deadline => {
                             data_attempted = true;
+                            data_family = Some(target_family(target.addr));
                             score_quic_probe(
                                 &packet,
                                 &generation,
@@ -509,6 +551,8 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                 dns,
                 data_path,
                 observations: [dns_observation, data_observation],
+                dns_family,
+                data_family,
             }
         })
     }
@@ -550,10 +594,6 @@ async fn score_quic_probe(
         probe_interval,
     )?;
     let reporter = Some(reporter);
-    let target_domain = match &target.identity {
-        ScoreTarget::Domain { .. } => Some(target.host.as_str()),
-        ScoreTarget::Socket(_) => None,
-    };
     let start = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + timeout;
     let mut measurement = HealthMeasurement::Mixed;
@@ -564,7 +604,12 @@ async fn score_quic_probe(
                 runtime.scope_tasks(generation.scope_dials(packet.dial_udp_transport_runtime(
                     Arc::clone(&runtime),
                     target.addr,
-                    target_domain,
+                    // Pin the transport dial to the resolved `target.addr`
+                    // (V4 or V6): SNI still comes from `target.host` in
+                    // `quic_handshake_probe`, while a domain override would
+                    // let the node resolve the host itself and ignore the
+                    // family this probe records.
+                    None,
                     connect_timeout,
                 ))),
             ))

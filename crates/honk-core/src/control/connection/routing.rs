@@ -33,6 +33,19 @@ impl RoutingDecision {
     }
 }
 
+/// Whether a literal IPv6 destination must be rejected because the routed
+/// outbound has no usable IPv6 exit. Domain targets are unaffected (their
+/// AAAA answers are gated at the DNS response stage); IPv4 targets are never
+/// affected.
+pub(super) fn literal_ipv6_exit_unavailable(
+    original_dst: std::net::SocketAddr,
+    outbound: &str,
+    manager: &GroupManager,
+    domain: ProbeDomain,
+) -> bool {
+    original_dst.is_ipv6() && !manager.outbound_has_alive_family(outbound, domain, IpVersion::V6)
+}
+
 pub(super) fn build_connection_info(
     domain: Option<String>,
     original_dst: std::net::SocketAddr,

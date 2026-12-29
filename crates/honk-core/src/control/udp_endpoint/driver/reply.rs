@@ -35,24 +35,23 @@ pub(super) async fn receive_loop(
         .expect("ordinary UDP receive loop requires a PacketTransport");
     // Heap, not inline: an inline array adds 64 KiB to every endpoint task.
     let mut buf = vec![0u8; 65536];
-    let reply_idle_timeout = tokio::time::sleep(if endpoint.has_reply() {
-        REPLY_IDLE_TIMEOUT
-    } else {
-        NO_REPLY_TIMEOUT
-    });
+    let mut activity_epoch = endpoint.reply_epoch.load(Ordering::Acquire);
+    let reply_idle_timeout = tokio::time::sleep(endpoint.idle_timeout());
     tokio::pin!(reply_idle_timeout);
     loop {
-        let idle = if endpoint.has_reply() {
-            REPLY_IDLE_TIMEOUT
-        } else {
-            NO_REPLY_TIMEOUT
-        };
-        reply_idle_timeout
-            .as_mut()
-            .reset(tokio::time::Instant::now() + idle);
+        // Activity in either direction (a send through `send_followers`, a
+        // delivered reply, or a reply-like packet seen below) resets the
+        // idle deadline to the full timeout.
         let received = tokio::select! {
             biased;
             packet = transport.recv_packet(&mut buf) => Some(packet),
+            changed = endpoint.wait_for_activity_after(activity_epoch) => {
+                activity_epoch = changed;
+                reply_idle_timeout
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
+                continue;
+            }
             _ = reply_idle_timeout.as_mut() => None,
         };
         let (n, source) = match received {
@@ -66,6 +65,7 @@ pub(super) async fn receive_loop(
             && !transport.allows_full_cone_replies()
             && !endpoint.validate_reply_peer(source)
         {
+            endpoint.note_reply_activity();
             endpoint.native.dropped("unexpected_reply_peer", None);
             debug!(
                 "UDP endpoint driver rejecting unexpected reply peer {}",
@@ -84,7 +84,8 @@ pub(super) async fn receive_loop(
         } else {
             source
         };
-        if source.is_ipv4() != client_addr.is_ipv4() {
+        if reply_socket.requires_client_family_match() && source.is_ipv4() != client_addr.is_ipv4()
+        {
             endpoint
                 .native
                 .dropped("reply_family_mismatch", Some("reply_family_mismatch"));
@@ -115,6 +116,7 @@ pub(super) async fn receive_loop(
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             debug!("UDP reply socket capacity exhausted for {}", source);
+                            endpoint.note_reply_activity();
                             endpoint
                                 .native
                                 .dropped("reply_socket_capacity", Some("capacity"));
@@ -137,6 +139,7 @@ pub(super) async fn receive_loop(
             }
         };
         if delivered.is_err() {
+            endpoint.note_reply_activity();
             endpoint
                 .native
                 .dropped("client_delivery_failed", Some("client_send_failed"));

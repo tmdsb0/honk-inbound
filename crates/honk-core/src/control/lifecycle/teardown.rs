@@ -117,6 +117,18 @@ impl ControlPlane {
         }
         self.retirement.sink.lock().take();
         if let Some(epoch) = epoch {
+            // Stop the deadline worker first: it owns the created-event
+            // receiver and a clone of the scheduled-hint sender.
+            match join_retirement_owner(&mut epoch.deadlines, "flow deadline worker").await {
+                Ok(Some(created)) => *self.retirement.flow_created.lock() = Some(created),
+                // No worker started in this epoch, or the backend has no event
+                // stream: keep any receiver retained from the previous epoch.
+                Ok(None) => {}
+                Err(join_error) => {
+                    error.get_or_insert(join_error);
+                }
+            }
+            self.retirement.scheduled.lock().take();
             match join_retirement_owner(&mut epoch.removals, "flow retirement worker").await {
                 Ok(hints) => *self.retirement.hints.lock() = hints,
                 Err(join_error) => {
@@ -321,6 +333,7 @@ mod tests {
                 inbound: None,
                 janitor: None,
                 removals: None,
+                deadlines: None,
                 removal_errors: mpsc::unbounded_channel().1,
                 critical_errors: mpsc::unbounded_channel().1,
                 health_updates: None,

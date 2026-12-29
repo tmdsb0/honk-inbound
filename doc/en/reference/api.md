@@ -176,7 +176,7 @@ HEAD follows GET status and headers without a body. API responses use `Cache-Con
 | --- | --- |
 | Normalized request target | 4096 |
 | Normalized header names and values, combined | 16384 |
-| Body, including chunked requests | 65536 |
+| Body, including chunked requests | 65536 (`POST /config/validate`: 1048576) |
 
 Authenticated GET/HEAD requests with a nonempty body are invalid. Observation reads never trigger probes or selection changes; `/dns/query` is explicitly a live diagnostic.
 
@@ -595,7 +595,7 @@ Other missing or invalid dependencies are errors. A full-mode first `path` other
 
 A completed invalid candidate returns HTTP 200 with `valid:false` and safe diagnostics. This offline admission is not a promise that later runtime activation will succeed.
 
-Source/dependency admission is bounded to 32 sources and 8 MiB in total, counting each dependency materialization, including repeated references. Geodata files are runtime assets the engine loads whole anyway: they are hashed for conflict detection but never count toward this budget. The independent HTTP JSON body limit remains **64 KiB**, so it is not possible to upload an 8 MiB body.
+Source/dependency admission is bounded to 32 sources and 8 MiB in total, counting each dependency materialization, including repeated references. Geodata files are runtime assets the engine loads whole anyway: they are hashed for conflict detection but never count toward this budget. The HTTP JSON body limit is **1 MiB** for `POST /config/validate` (`config_validate.x-honk.max_body_bytes`) and **64 KiB** elsewhere, so it is not possible to upload an 8 MiB body.
 
 | Capability | Limit | Basis |
 | --- | --- | --- |

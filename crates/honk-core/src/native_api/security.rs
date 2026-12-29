@@ -27,6 +27,7 @@ use super::types::{Admitted, ApiError, ErrorCode, RequestId, WriteRefusal};
 pub(super) const MAX_TARGET_BYTES: usize = 4096;
 pub(super) const MAX_HEADER_BYTES: usize = 16384;
 pub(super) const MAX_BODY_BYTES: usize = 65536;
+pub(super) const MAX_VALIDATION_BODY_BYTES: usize = 1048576;
 const ALLOW_HEADERS: &str =
     "Authorization, Last-Event-ID, Content-Type, If-Match, Idempotency-Key, Accept";
 
@@ -309,8 +310,9 @@ pub(super) async fn boundary(
                 Err(error) if !public || carries_credential(&request) => return Err(error),
                 Err(_) => {}
             }
+            let limit = body_limit(&request);
             let (parts, body) = request.into_parts();
-            let bytes = read_body(body, header_bytes, &request_id).await?;
+            let bytes = read_body(body, header_bytes, limit, &request_id).await?;
             if matches!(method, Method::GET | Method::HEAD) && !bytes.is_empty() {
                 return Err(invalid_request(
                     &request_id,
@@ -466,6 +468,15 @@ fn header_bytes(headers: &HeaderMap) -> usize {
 
 // Hyper normalizes targets and headers before this boundary (including fragment
 // removal and equal Content-Length coalescing); these are application-view limits.
+/// The route-specific HTTP body cap: candidate validation accepts up to 1 MiB.
+fn body_limit(request: &Request) -> usize {
+    if request.method() == Method::POST && request.uri().path() == "/api/v1/config/validate" {
+        MAX_VALIDATION_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    }
+}
+
 fn check_bounds(request: &Request, request_id: &str) -> Result<usize, ApiError> {
     let uri = request.uri();
     let target_bytes = uri.path_and_query().map_or(0, |value| value.as_str().len())
@@ -493,7 +504,7 @@ fn check_bounds(request: &Request, request_id: &str) -> Result<usize, ApiError> 
         }
         if length
             .parse::<u64>()
-            .map_or(true, |length| length > MAX_BODY_BYTES as u64)
+            .map_or(true, |length| length > body_limit(request) as u64)
         {
             return Err(too_large(request_id).with_details(super::body::too_large()));
         }
@@ -510,6 +521,7 @@ fn check_bounds(request: &Request, request_id: &str) -> Result<usize, ApiError> 
 async fn read_body(
     mut body: Body,
     mut headers_size: usize,
+    limit: usize,
     request_id: &str,
 ) -> Result<BytesMut, ApiError> {
     let mut bytes = BytesMut::new();
@@ -518,7 +530,7 @@ async fn read_body(
             .map_err(|_| invalid_request(request_id, json!({"field":"body","kind":"malformed"})))?;
         match frame.into_data() {
             Ok(data) => {
-                if data.len() > MAX_BODY_BYTES - bytes.len() {
+                if data.len() > limit - bytes.len() {
                     return Err(too_large(request_id).with_details(super::body::too_large()));
                 }
                 bytes.extend_from_slice(&data);
@@ -648,4 +660,90 @@ fn too_large(request_id: &str) -> ApiError {
         "The request exceeds an HTTP size limit.",
         Some(request_id.to_owned()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(method: Method, path: &str) -> Request {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    #[test]
+    fn validation_post_has_a_one_mib_body_limit() {
+        assert_eq!(MAX_VALIDATION_BODY_BYTES, 1048576);
+        assert_eq!(
+            body_limit(&request(Method::POST, "/api/v1/config/validate")),
+            MAX_VALIDATION_BODY_BYTES
+        );
+        assert_eq!(
+            body_limit(&request(Method::GET, "/api/v1/config/validate")),
+            MAX_BODY_BYTES
+        );
+        assert_eq!(
+            body_limit(&request(Method::POST, "/api/v1/config/validate/draft")),
+            MAX_BODY_BYTES
+        );
+        assert_eq!(
+            body_limit(&request(Method::POST, "/api/v1/config")),
+            MAX_BODY_BYTES
+        );
+    }
+
+    #[test]
+    fn check_bounds_applies_the_route_body_limit_to_content_length() {
+        let check = |path: &str, length: usize| {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::CONTENT_LENGTH, length.to_string())
+                .body(Body::empty())
+                .expect("request");
+            check_bounds(&request, "test").map(|_| ())
+        };
+        assert!(check("/api/v1/config/validate", MAX_VALIDATION_BODY_BYTES).is_ok());
+        let error = check("/api/v1/config/validate", MAX_VALIDATION_BODY_BYTES + 1)
+            .expect_err("over the validation limit");
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.error.details, Some(super::super::body::too_large()));
+        assert!(check("/api/v1/config", MAX_VALIDATION_BODY_BYTES).is_err());
+        assert!(check("/api/v1/config", MAX_BODY_BYTES).is_ok());
+    }
+
+    #[tokio::test]
+    async fn read_body_enforces_the_route_limit_for_chunked_bodies() {
+        let exact = read_body(
+            Body::from(vec![b'x'; MAX_BODY_BYTES]),
+            0,
+            MAX_BODY_BYTES,
+            "test",
+        )
+        .await
+        .expect("at the limit");
+        assert_eq!(exact.len(), MAX_BODY_BYTES);
+        let error = read_body(
+            Body::from(vec![b'x'; MAX_BODY_BYTES + 1]),
+            0,
+            MAX_BODY_BYTES,
+            "test",
+        )
+        .await
+        .expect_err("over the limit");
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.error.details, Some(super::super::body::too_large()));
+        let validation = read_body(
+            Body::from(vec![b'x'; MAX_BODY_BYTES + 4096]),
+            0,
+            MAX_VALIDATION_BODY_BYTES,
+            "test",
+        )
+        .await
+        .expect("over 64 KiB within the validation limit");
+        assert_eq!(validation.len(), MAX_BODY_BYTES + 4096);
+    }
 }

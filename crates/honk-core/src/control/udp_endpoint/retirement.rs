@@ -456,7 +456,8 @@ impl UdpEndpointPool {
     /// Retire Ready and bound-Initializing mappings for a dead node.
     /// Only Initializing entries whose finalized winner is `node_id` are
     /// removed; an unbound reservation is still awaiting a winner. Removal is
-    /// generation-safe.
+    /// generation-safe. Covers both address families — use
+    /// [`Self::remove_by_node_family`] from a per-family death callback.
     pub fn remove_by_node(&self, node_id: uuid::Uuid) {
         let _binding_gate = self.node_binding_gate.lock();
         let stale: Vec<(EndpointKey, u32, u64)> = self
@@ -486,6 +487,52 @@ impl UdpEndpointPool {
             debug!(
                 "Removed {} UDP endpoints bound to dead node {}",
                 removed, node_id
+            );
+        }
+    }
+
+    /// Retire only the Ready and bound-Initializing mappings a dead node
+    /// carries in one address family. A `(DataUdp, V6)` death must never
+    /// touch the node's live V4 flows: Ready entries are attributed by the
+    /// endpoint's health family (the family its traffic reports are charged
+    /// to), and Initializing entries by the family bound with the winner.
+    /// Removal stays generation-safe, matching [`Self::remove_by_node`].
+    pub fn remove_by_node_family(
+        &self,
+        node_id: uuid::Uuid,
+        family: honk_outbound::alive::IpVersion,
+    ) {
+        let _binding_gate = self.node_binding_gate.lock();
+        let stale: Vec<(EndpointKey, u32, u64)> = self
+            .endpoints
+            .iter()
+            .filter_map(|entry| match entry.value() {
+                EndpointEntry::Ready(ready)
+                    if ready.endpoint.node_id == node_id
+                        && ready.endpoint.health_family == family =>
+                {
+                    Some((*entry.key(), ready.owner.token, ready.generation))
+                }
+                EndpointEntry::Initializing(initializing)
+                    if initializing.selected_node_is_family(node_id, family) =>
+                {
+                    Some((
+                        *entry.key(),
+                        initializing.owner.token,
+                        initializing.generation,
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        let removed = stale
+            .into_iter()
+            .filter(|(key, token, generation)| self.close_if_same(*key, *token, *generation))
+            .count();
+        if removed != 0 {
+            debug!(
+                "Removed {} UDP endpoints bound to dead node {} ({:?})",
+                removed, node_id, family
             );
         }
     }

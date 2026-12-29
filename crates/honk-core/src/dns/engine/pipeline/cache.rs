@@ -74,6 +74,13 @@ pub(super) async fn lookup(
             context.options,
         )
         .await?;
+    let response = context.forwarder.apply_ipv6_exit_gate(
+        context.raw_query,
+        context.prepared.query(),
+        context.prepared.qtype(),
+        response,
+        context.options,
+    );
     context
         .forwarder
         .outcome_from_wire(

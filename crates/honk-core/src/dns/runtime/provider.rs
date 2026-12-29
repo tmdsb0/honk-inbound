@@ -20,51 +20,65 @@ struct ProviderState {
     failure: Option<DnsPauseError>,
 }
 
-/// Owns a retired generation's outbound shutdown after its supervisor has
-/// released the runtime, so reloads do not pin old forwarders and routers.
+/// Everything a retired generation still owns. Releasing it drops the runtime
+/// and its outbound registry together, so a completed retirement pins neither
+/// the old forwarder/router nor the old node runtimes.
+struct RetiredOwnership {
+    runtime: Arc<DnsRuntime>,
+    outbound: Option<Arc<honk_outbound::runtime::OutboundRuntimeRegistry>>,
+}
+
+/// Tracks a retired generation until its supervisor hands the runtime back.
+/// Once released (`owned` is `None`) the entry owns nothing and may be pruned.
 struct RetiredRuntime {
     generation: RuntimeGeneration,
-    outbound: Option<Arc<honk_outbound::runtime::OutboundRuntimeRegistry>>,
     cleanup_failed: AtomicBool,
-    runtime: Mutex<Option<Arc<DnsRuntime>>>,
+    owned: Mutex<Option<RetiredOwnership>>,
 }
 
 impl RetiredRuntime {
     fn new(runtime: Arc<DnsRuntime>) -> Arc<Self> {
+        let outbound = runtime.parts.outbound_runtime.clone();
         Arc::new(Self {
             generation: runtime.generation(),
-            outbound: runtime.parts.outbound_runtime.clone(),
             cleanup_failed: AtomicBool::new(false),
-            runtime: Mutex::new(Some(runtime)),
+            owned: Mutex::new(Some(RetiredOwnership { runtime, outbound })),
         })
     }
 
     fn runtime(&self) -> Option<Arc<DnsRuntime>> {
-        self.runtime.lock().clone()
+        self.owned
+            .lock()
+            .as_ref()
+            .map(|owned| Arc::clone(&owned.runtime))
+    }
+
+    fn outbound(&self) -> Option<Arc<honk_outbound::runtime::OutboundRuntimeRegistry>> {
+        self.owned
+            .lock()
+            .as_ref()
+            .and_then(|owned| owned.outbound.clone())
+    }
+
+    fn is_released(&self) -> bool {
+        self.owned.lock().is_none()
     }
 
     fn release(&self, cleanup: Result<(), DnsPauseError>) {
         self.cleanup_failed
             .store(cleanup.is_err(), Ordering::Release);
-        // Run the runtime destructors outside the entry lock.
-        let released = self.runtime.lock().take();
+        // Run the runtime and outbound destructors outside the entry lock.
+        let released = self.owned.lock().take();
         drop(released);
     }
 
     async fn force_shutdown_outbound(&self) -> Result<(), DnsPauseError> {
-        if let Some(outbound) = &self.outbound {
+        if let Some(outbound) = self.outbound() {
             outbound.shutdown().await;
         }
         match self.runtime() {
             Some(runtime) => runtime.cleanup_result(),
-            None if self.cleanup_failed.load(Ordering::Acquire)
-                || self
-                    .outbound
-                    .as_ref()
-                    .is_some_and(|outbound| outbound.tasks_failed()) =>
-            {
-                Err(DnsPauseError::TaskFailed)
-            }
+            None if self.cleanup_failed.load(Ordering::Acquire) => Err(DnsPauseError::TaskFailed),
             None => Ok(()),
         }
     }
@@ -107,6 +121,10 @@ impl PreparedPublication<'_> {
         if self.state.paused {
             retired.request_cancellation();
         }
+        // Completed retirements own nothing: drop them before applying the cap
+        // so released entries neither stay listed nor take slots that protect
+        // generations which are still draining.
+        self.state.retired.retain(|entry| !entry.is_released());
         let entry = RetiredRuntime::new(Arc::clone(&retired));
         self.state.retired.push_back(Arc::clone(&entry));
         if self.state.retired.len() > MAX_RETIRED_RUNTIMES
@@ -210,6 +228,16 @@ impl DnsServiceProvider {
     }
 
     #[cfg(test)]
+    pub(crate) fn unreleased_retired_count(&self) -> usize {
+        self.state
+            .read()
+            .retired
+            .iter()
+            .filter(|entry| !entry.is_released())
+            .count()
+    }
+
+    #[cfg(test)]
     pub(crate) fn supervisor_count(&self) -> usize {
         self.supervisors.lock().len()
     }
@@ -284,7 +312,10 @@ impl DnsServiceProvider {
                 Err(_) => Some(DnsPauseError::TaskFailed),
             };
             if let Some(error) = failure {
-                self.state.write().failure = Some(error);
+                let mut state = self.state.write();
+                if !matches!(state.failure, Some(DnsPauseError::TaskFailed)) {
+                    state.failure = Some(error);
+                }
             }
         }
         let mut state = self.state.write();

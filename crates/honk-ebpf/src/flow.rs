@@ -64,6 +64,7 @@ pub struct ConnLifecycle {
     pub incarnation: u64,
     pub last_seen_ns: u64,
     pub state: u8,
+    pub meta_raw: u64,
 }
 
 pub struct AuxiliaryIdentity {
@@ -80,6 +81,7 @@ pub fn conn_lifecycle(key: &TuplesKey) -> Option<ConnLifecycle> {
             incarnation: (&raw const (*value).incarnation).read_volatile(),
             last_seen_ns: (&raw const (*value).last_seen_ns).read_volatile(),
             state: (&raw const (*value).state).read_volatile(),
+            meta_raw: (&raw const (*value).meta.raw).read_volatile(),
         })
     })
 }

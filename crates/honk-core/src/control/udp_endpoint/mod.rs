@@ -165,8 +165,16 @@ pub struct UdpEndpoint {
     expires_at: AtomicI64,
     /// Whether the endpoint has received at least one reply.
     has_reply: AtomicBool,
+    /// Bumped by every liveness event: a successfully sent datagram, a
+    /// delivered reply, or a reply-like packet seen for this endpoint.
     reply_epoch: AtomicU64,
     reply_notify: Notify,
+    /// Successful sends on this endpoint. A second datagram proves the flow
+    /// carries ongoing traffic instead of being a one-shot probe.
+    sent_packets: AtomicU64,
+    /// A reply was observed for this endpoint but could not be attributed to
+    /// its own tuple (foreign or unexpected reply source).
+    reply_activity: AtomicBool,
     /// Guard for the exactly-once first-reply metric.
     first_reply_recorded: AtomicBool,
     /// Bounds traffic-state lock acquisition to five times per second per endpoint.
@@ -275,6 +283,8 @@ impl UdpEndpoint {
             has_reply: AtomicBool::new(false),
             reply_epoch: AtomicU64::new(0),
             reply_notify: Notify::new(),
+            sent_packets: AtomicU64::new(0),
+            reply_activity: AtomicBool::new(false),
             first_reply_recorded: AtomicBool::new(false),
             next_alive_report_at: AtomicI64::new(0),
             created_at: Instant::now(),
@@ -381,6 +391,56 @@ impl UdpEndpoint {
         );
     }
 
+    /// Bump the activity epoch and wake drivers waiting on liveness.
+    fn notify_activity(&self) {
+        self.reply_epoch.fetch_add(1, Ordering::Release);
+        self.reply_notify.notify_waiters();
+    }
+
+    /// Record a successful send. Sending is liveness evidence too: a
+    /// unidirectional flow (LiveKit splits up/down links onto separate
+    /// 5-tuples) keeps sending while nothing ever comes back.
+    pub fn note_send(&self) {
+        self.sent_packets.fetch_add(1, Ordering::Relaxed);
+        self.notify_activity();
+    }
+
+    /// A send dropped as local congestion still proves the sender is active:
+    /// refresh the idle/NAT clocks and the source owner receiver without
+    /// counting a delivered datagram.
+    fn note_send_activity(&self) {
+        self.refresh();
+        self.notify_activity();
+        if let EndpointTransport::Source(source) = &self.transport {
+            source.note_send_activity();
+        }
+    }
+
+    /// Record a reply that reached this endpoint but did not match its own
+    /// flow tuple (foreign source or unexpected peer). It counts as activity
+    /// for the flow without claiming the first-delivery reply milestone.
+    pub fn note_reply_activity(&self) {
+        self.reply_activity.store(true, Ordering::Relaxed);
+        self.refresh();
+        self.notify_activity();
+    }
+
+    /// How long the endpoint may stay quiet before the driver retires it.
+    /// The short timeout is reserved for a one-shot probe: exactly one
+    /// datagram sent and nothing heard back. Once a reply was seen or a
+    /// second datagram went out, the flow is ongoing traffic and gets the
+    /// full idle timeout measured from its last activity in either direction.
+    pub fn idle_timeout(&self) -> Duration {
+        if self.has_reply()
+            || self.reply_activity.load(Ordering::Relaxed)
+            || self.sent_packets.load(Ordering::Relaxed) > 1
+        {
+            REPLY_IDLE_TIMEOUT
+        } else {
+            NO_REPLY_TIMEOUT
+        }
+    }
+
     pub fn mark_reply(&self) {
         let first = !self.has_reply.swap(true, Ordering::Relaxed);
         if first && let Some(flow) = self.native.flow() {
@@ -391,9 +451,9 @@ impl UdpEndpoint {
                 Some(true),
             );
         }
+        self.reply_activity.store(true, Ordering::Relaxed);
         self.refresh();
-        self.reply_epoch.fetch_add(1, Ordering::Release);
-        self.reply_notify.notify_waiters();
+        self.notify_activity();
     }
 
     fn take_first_reply_metric(&self) -> Option<Duration> {
@@ -534,12 +594,6 @@ impl UdpEndpoint {
         }
     }
 
-    fn source_flow_idle_expired(&self) {
-        if let EndpointTransport::Source(source) = &self.transport {
-            source.flow_idle_expired();
-        }
-    }
-
     #[cfg(all(test, feature = "native-api"))]
     fn source_owner_id(&self) -> Option<u64> {
         match &self.transport {
@@ -588,9 +642,13 @@ impl UdpEndpoint {
         source.mark_send_active_for_test();
     }
 
-    async fn wait_for_reply_after(&self, observed: u64) -> u64 {
+    async fn wait_for_activity_after(&self, observed: u64) -> u64 {
         loop {
             let notified = self.reply_notify.notified();
+            tokio::pin!(notified);
+            // Register before the epoch load so a concurrent event (a send
+            // from another task, a reply delivery) cannot be missed.
+            notified.as_mut().enable();
             let current = self.reply_epoch.load(Ordering::Acquire);
             if current != observed {
                 return current;
@@ -838,14 +896,12 @@ pub(in crate::control) use driver::DriverReplySocket;
 #[cfg(test)]
 use driver::score_driver_outcome;
 use driver::{
-    DRIVER_ABORT_TIMEOUT, DRIVER_SHUTDOWN_TIMEOUT, TRAFFIC_ALIVE_REPORT_INTERVAL, TaskRegistry,
-    join_registered_tasks, monotonic_nanos, nanos_from_dur,
+    DRIVER_ABORT_TIMEOUT, DRIVER_SHUTDOWN_TIMEOUT, NO_REPLY_TIMEOUT, REPLY_IDLE_TIMEOUT,
+    TRAFFIC_ALIVE_REPORT_INTERVAL, TaskRegistry, join_registered_tasks, monotonic_nanos,
+    nanos_from_dur,
 };
 #[cfg(test)]
-use driver::{
-    NO_REPLY_TIMEOUT, REPLY_IDLE_TIMEOUT, ReplyIdleTimeout, UdpDriverContext, UdpDriverStart,
-    run_endpoint_driver,
-};
+use driver::{ReplyIdleTimeout, UdpDriverContext, UdpDriverStart, run_endpoint_driver};
 
 #[cfg(test)]
 mod tests;

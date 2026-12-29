@@ -1,6 +1,49 @@
 use super::*;
 use honk_ebpf_common::RoutingHandoffEntry;
 
+async fn live_conn_count(backend: &Arc<RwLock<Box<dyn EbpfBackend>>>) -> anyhow::Result<usize> {
+    let backend = backend.read().await;
+    let mut cursor = crate::ebpf::FlowScanCursor::default();
+    let mut count = 0;
+    backend.conn_state_for_each_chunk(JANITOR_SCAN_CHUNK, &mut cursor, &mut |chunk| {
+        count += chunk.len();
+        true
+    })?;
+    Ok(count)
+}
+
+#[tokio::test]
+async fn incomplete_conn_scan_feeds_backlog_and_keeps_fast_cadence() -> anyhow::Result<()> {
+    let count = JANITOR_BASE_CANDIDATES + 400;
+    let now_ns = UDP_CONN_STATE_TIMEOUT_NS + 1;
+    let mut model = MockEbpfBackend::new();
+    for port in 0..count as u16 {
+        let key = test_tuple(port, 17);
+        model.udp_conn_state_store(&key, &test_state(TcpState::TcpStateActive, 0))?;
+    }
+    let backend: Arc<RwLock<Box<dyn EbpfBackend>>> = Arc::new(RwLock::new(Box::new(model)));
+    let janitor = BpfJanitor::new(Arc::clone(&backend), Arc::new(TcpFlowPins::default()));
+    let start = tokio::time::Instant::now();
+    let mut state = tick::TickState::new(start);
+
+    // Steady 60 s cadence fires one bounded sweep: 1,024 of 1,424 expire.
+    janitor
+        .tick(&mut state, start + Duration::from_secs(60), Some(now_ns))
+        .await?;
+    assert_eq!(
+        live_conn_count(&backend).await?,
+        count - JANITOR_BASE_CANDIDATES
+    );
+
+    // The incomplete conn scan must keep the fast cadence: a tick only two
+    // seconds later drains the backlog instead of waiting another 60 s.
+    janitor
+        .tick(&mut state, start + Duration::from_secs(62), Some(now_ns))
+        .await?;
+    assert_eq!(live_conn_count(&backend).await?, 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn auxiliary_occupancy_drives_real_ticks_and_drains_backlog() -> anyhow::Result<()> {
     let count = (AUX_MAP_CAPACITY as f64 * CONN_STATE_PRESSURE_WATERMARK).ceil() as u16;

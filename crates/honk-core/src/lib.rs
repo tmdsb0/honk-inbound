@@ -1341,6 +1341,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     // Wire GroupManager into DNS outbound selection (Selector/URLTest/…).
     dns_upstream_pool.set_group_manager(Some(control_plane.group_manager()));
     dns_upstream_pool.set_traffic_router(Some(control_plane.traffic_router()));
+    control_plane.wire_dns_ipv6_gate().await;
     info!("DNS upstream pool attached to SharedGroupManager + traffic Router");
     // The initial runtime owns the pool now; keeping this handle would pin the
     // startup traffic router snapshot after that runtime retires.

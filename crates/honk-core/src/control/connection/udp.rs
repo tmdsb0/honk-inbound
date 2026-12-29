@@ -373,6 +373,28 @@ impl ControlPlaneHandle {
         observation.mode_applied(&outbound_name);
         observation.udp_dial_mode(dial_mode, quic_domain.as_deref(), domain_verification, None);
         let mark = route.mark;
+        // A literal IPv6 UDP destination has no DNS answer to suppress: drop
+        // it before dialing (or eBPF offload) when the routed outbound has no
+        // usable IPv6 exit, instead of letting it wait to timeout.
+        if original_dst.is_ipv6() {
+            let group_manager = self.group_manager.read().clone();
+            if super::routing::literal_ipv6_exit_unavailable(
+                original_dst,
+                &outbound_name,
+                &group_manager,
+                ProbeDomain::DataUdp,
+            ) {
+                debug!(
+                    "Rejecting literal IPv6 UDP flow {} from {}: outbound '{}' has no IPv6 exit",
+                    original_dst, client_addr, outbound_name
+                );
+                #[cfg(feature = "ebpf")]
+                if let Some((verdicts, identity)) = &pending {
+                    verdicts.cancel(*identity).await?;
+                }
+                return Ok(());
+            }
+        }
         self.stats
             .record_udp_route_latency(route_started_at.elapsed());
         #[cfg(feature = "ebpf")]
@@ -637,7 +659,7 @@ impl ControlPlaneHandle {
         // The prepared winner is bound only after every speculative loser has
         // been aborted/drained. Close the death-before-bind race again before
         // creating endpoint state or allowing the driver to send.
-        if !lease.bind_selected_node(node.id) {
+        if !lease.bind_selected_node_family(node.id, scheduler_ipver) {
             if let Some(terminal) = &native_terminal {
                 terminal.outcome(UdpTerminal::WinnerBindCancelled);
             }

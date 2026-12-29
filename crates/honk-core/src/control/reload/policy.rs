@@ -99,10 +99,10 @@ pub(crate) fn restart_required_changes(
     }
     let old_http = http_probe_inputs(old_global);
     let new_http = http_probe_inputs(new_global);
-    if old_http.map(|input| input.0) != new_http.map(|input| input.0) {
+    if old_http.as_ref().map(|input| &input.0) != new_http.as_ref().map(|input| &input.0) {
         changed.push(field!("global.tcp_check_url"));
     }
-    if old_http.map(|input| input.1) != new_http.map(|input| input.1) {
+    if old_http.as_ref().map(|input| &input.1) != new_http.as_ref().map(|input| &input.1) {
         changed.push(field!("global.tcp_check_http_method"));
     }
     if udp_probe_input_changed(&old_global.udp_check_dns, &new_global.udp_check_dns) {
@@ -187,14 +187,22 @@ pub(crate) fn restart_required_changes(
     changed
 }
 
-fn http_probe_inputs(global: &honk_config::config::GlobalConfig) -> Option<(&str, &str)> {
-    let url = global.tcp_check_url.first().filter(|url| !url.is_empty())?;
+fn http_probe_inputs(global: &honk_config::config::GlobalConfig) -> Option<(Vec<&str>, &str)> {
+    let urls: Vec<&str> = global
+        .tcp_check_url
+        .iter()
+        .map(|url| url.trim())
+        .filter(|url| !url.is_empty())
+        .collect();
+    if urls.is_empty() {
+        return None;
+    }
     let method = if global.tcp_check_http_method.is_empty() {
         "HEAD"
     } else {
         &global.tcp_check_http_method
     };
-    Some((url, method))
+    Some((urls, method))
 }
 
 fn udp_probe_input_changed(current: &[String], candidate: &[String]) -> bool {

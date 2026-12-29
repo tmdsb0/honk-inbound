@@ -176,7 +176,7 @@ HEAD 保留 GET 的状态与响应头，不返回正文。API 响应带有 `Cach
 | --- | --- |
 | 规范化请求目标 | 4096 |
 | 规范化请求头名称与值合计 | 16384 |
-| 请求体，包括分块传输 | 65536 |
+| 请求体，包括分块传输 | 65536（`POST /config/validate`：1048576） |
 
 已认证的 GET/HEAD 请求携带非空请求体时会被拒绝。普通观测读取不触发探测或选择变化；`/dns/query` 是可联网的显式诊断请求。
 
@@ -492,7 +492,7 @@ RSS 来自 `/proc/self/status`。cgroup v2 依据实际 membership/mountinfo 定
 
 源 ID 不含路径，源 `path` 与规则 `file` 保留规范化的入口目录相对名称（例如 `config.d/routing.dae`），源 `absolute_path` 另行提供规范化绝对路径。原文 SHA-256、字节数、加载时间与逐源 `writable` 单独提供。源集合与校验最多 32 个来源、8 MiB 原始字节，依赖的每次实体化也计入数量和字节预算。
 
-geodata 文件是引擎本来就整体加载的运行时资产，只参与哈希冲突检测，不计入预算。HTTP JSON 正文的 64 KiB 上限仍独立生效，超限返回 413。因此 capabilities 中 `config.max_bytes` 为 61440，即 65536 字节正文上限扣除 4096 字节创建信封后单次请求能携带的最大替换或新建内容。
+geodata 文件是引擎本来就整体加载的运行时资产，只参与哈希冲突检测，不计入预算。HTTP JSON 正文上限对 `POST /config/validate` 为 1 MiB（`config_validate.x-honk.max_body_bytes`），其余端点仍为 64 KiB，超限返回 413。因此 capabilities 中 `config.max_bytes` 为 61440，即 65536 字节正文上限扣除 4096 字节创建信封后单次请求能携带的最大替换或新建内容。
 
 `config_validate.max_bytes` 为 8 MiB 预算，因为完整校验还计入从磁盘读取的依赖。`resources.config` 不含 `content` 字段。替换或新建正文超过 `config.max_bytes` 时返回 `413 request_too_large`。
 重载会刷新此前已捕获的依赖指纹；来源与指纹未变化时保留原配置修订。

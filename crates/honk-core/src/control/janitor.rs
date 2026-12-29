@@ -109,6 +109,13 @@ fn aux_scan_is_pressured(scanned: usize, complete: bool) -> bool {
     !complete || scanned as f64 / AUX_MAP_CAPACITY as f64 >= CONN_STATE_PRESSURE_WATERMARK
 }
 
+/// The conn-state sweep feeds its own `complete` back into the cadence just
+/// like the auxiliary scans: a bounded scan that did not finish (or visited a
+/// pressured fraction of the map) keeps the fast cadence until it catches up.
+fn conn_scan_is_pressured(scanned: usize, complete: bool) -> bool {
+    !complete || scanned as f64 / f64::from(MAX_CONN_STATE_NUM) >= CONN_STATE_PRESSURE_WATERMARK
+}
+
 fn scan_tuning(utilization: f64) -> ScanTuning {
     let (candidates, budget) = if utilization >= CONN_STATE_PRESSURE_WATERMARK {
         (JANITOR_MAX_CANDIDATES, JANITOR_PRESSURE_SCAN_BUDGET)
@@ -255,17 +262,19 @@ impl BpfJanitor {
     #[cfg(test)]
     pub(super) async fn cleanup_conn_state_for_test(&self, now_ns: u64) -> (u64, usize) {
         let mut gauge = OccupancyGauge::default();
-        self.cleanup_conn_state_at(
-            now_ns,
-            &mut gauge,
-            Some(((0, 0), 0)),
-            ScanTuning {
-                candidates: JANITOR_MAX_CANDIDATES,
-                budget: Duration::from_secs(1),
-            },
-        )
-        .await
-        .expect("conn-state retirement succeeds")
+        let result = self
+            .cleanup_conn_state_at(
+                now_ns,
+                &mut gauge,
+                Some(((0, 0), 0)),
+                ScanTuning {
+                    candidates: JANITOR_MAX_CANDIDATES,
+                    budget: Duration::from_secs(1),
+                },
+            )
+            .await
+            .expect("conn-state retirement succeeds");
+        (result.deleted, result.scanned)
     }
 
     #[cfg(test)]

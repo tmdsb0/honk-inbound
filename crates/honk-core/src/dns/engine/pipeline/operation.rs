@@ -160,6 +160,13 @@ pub(super) async fn run(context: &ExecutionContext<'_>) -> Result<DnsOutcome, Dn
             context.options,
         )
         .await?;
+    let response = context.forwarder.apply_ipv6_exit_gate(
+        context.raw_query,
+        context.prepared.query(),
+        context.prepared.qtype(),
+        response,
+        context.options,
+    );
     let outcome = context.forwarder.outcome_from_wire(
         context.engine,
         context.prepared,
@@ -214,6 +221,13 @@ async fn stale_outcome(
             context.options,
         )
         .await?;
+    let stale = context.forwarder.apply_ipv6_exit_gate(
+        context.raw_query,
+        context.prepared.query(),
+        context.prepared.qtype(),
+        stale,
+        context.options,
+    );
     let ttl = if context.forwarder.stale_reply_ttl == 0 {
         extract_min_ttl(&stale)
     } else {

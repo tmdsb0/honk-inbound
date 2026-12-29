@@ -186,10 +186,12 @@ pub(super) struct InitializingEndpoint {
     pub(super) queue_rx: Mutex<Option<mpsc::Receiver<QueuedDatagram>>>,
     pub(super) flow_slots: Arc<Semaphore>,
     pub(super) endpoint_permit: Mutex<Option<OwnedSemaphorePermit>>,
-    /// Finalized transport winner for this generation. Bound only after
-    /// speculative preparation has drained, so a death callback can
-    /// generation-safely retire the entry before `commit_ready` publishes Ready.
-    pub(super) selected_node: Mutex<Option<uuid::Uuid>>,
+    /// Finalized transport winner for this generation and the health family
+    /// it was selected under. Bound only after speculative preparation has
+    /// drained, so a death callback can generation-safely retire the entry
+    /// before `commit_ready` publishes Ready — and so a death in one address
+    /// family only retires the mappings that family carries.
+    pub(super) selected_node: Mutex<Option<(uuid::Uuid, honk_outbound::alive::IpVersion)>>,
     pub(super) cancelled: AtomicBool,
     pub(super) cancel_notify: Notify,
     #[cfg(feature = "native-api")]
@@ -205,8 +207,12 @@ impl InitializingEndpoint {
         self.endpoint_permit.lock().take()
     }
 
-    pub(super) fn bind_selected_node(&self, node_id: uuid::Uuid) {
-        *self.selected_node.lock() = Some(node_id);
+    pub(super) fn bind_selected_node(
+        &self,
+        node_id: uuid::Uuid,
+        family: honk_outbound::alive::IpVersion,
+    ) {
+        *self.selected_node.lock() = Some((node_id, family));
     }
 
     pub(super) fn clear_selected_node(&self) {
@@ -214,7 +220,19 @@ impl InitializingEndpoint {
     }
 
     pub(super) fn selected_node_is(&self, node_id: uuid::Uuid) -> bool {
-        *self.selected_node.lock() == Some(node_id)
+        self.selected_node
+            .lock()
+            .is_some_and(|(node, _)| node == node_id)
+    }
+
+    /// Whether the finalized winner is `node_id` and was selected under
+    /// address family `family`.
+    pub(super) fn selected_node_is_family(
+        &self,
+        node_id: uuid::Uuid,
+        family: honk_outbound::alive::IpVersion,
+    ) -> bool {
+        *self.selected_node.lock() == Some((node_id, family))
     }
 
     pub(super) fn cancel(&self) {
@@ -492,7 +510,14 @@ impl UdpInitLease {
     /// generation after speculative preparation drains and before endpoint
     /// setup. Returns false when a newer generation or death/cancel path
     /// retired this entry.
-    pub(in crate::control) fn bind_selected_node(&self, node_id: uuid::Uuid) -> bool {
+    /// Bind the finalized transport winner together with the health family
+    /// it was selected under (`plan.ipver`). A death in the other family
+    /// must not retire this mapping.
+    pub(in crate::control) fn bind_selected_node_family(
+        &self,
+        node_id: uuid::Uuid,
+        family: honk_outbound::alive::IpVersion,
+    ) -> bool {
         let _binding_gate = self.pool.node_binding_gate.lock();
         let Some(entry) = self.pool.endpoints.get(&self.key) else {
             return false;
@@ -502,7 +527,7 @@ impl UdpInitLease {
                 if initializing.generation == self.generation
                     && initializing.owner == self.owner =>
             {
-                initializing.bind_selected_node(node_id);
+                initializing.bind_selected_node(node_id, family);
                 true
             }
             _ => false,
@@ -1353,6 +1378,49 @@ impl UdpEndpointPool {
             self.retire_if_same(key, identity.0, identity.1);
         }
         Some(result)
+    }
+
+    /// (decision_token, generation) of the live pooled endpoint for this
+    /// tuple, if any. A SOCKS5 association that enqueues onto an endpoint it
+    /// did not create records this identity to own its retirement.
+    pub(in crate::control) fn endpoint_identity(
+        &self,
+        client: SocketAddr,
+        dst: SocketAddr,
+    ) -> Option<(u32, u64)> {
+        let entry = self.endpoints.get(&EndpointKey::new(client, dst))?;
+        match entry.value() {
+            EndpointEntry::Initializing(initializing) => {
+                Some((initializing.owner.token, initializing.generation))
+            }
+            EndpointEntry::Ready(ready)
+                if ready.alive.load(Ordering::Acquire)
+                    && !ready.endpoint.dead.load(Ordering::Acquire) =>
+            {
+                Some((ready.owner.token, ready.generation))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether any live pooled endpoint (Initializing, or Ready and not
+    /// dead) uses `client` as its client socket. A SOCKS5 UDP ASSOCIATE
+    /// renews its session deadline from live flows; a flow whose window
+    /// record was evicted or swept can still be alive in the pool.
+    pub(in crate::control) fn has_live_endpoint_for_client(&self, client: SocketAddr) -> bool {
+        self.endpoints.iter().any(|entry| {
+            let key = entry.key();
+            key.client_ip() == client.ip()
+                && key.client_port == client.port()
+                && match entry.value() {
+                    EndpointEntry::Initializing(_) => true,
+                    EndpointEntry::Ready(ready) => {
+                        ready.alive.load(Ordering::Acquire)
+                            && !ready.endpoint.dead.load(Ordering::Acquire)
+                    }
+                    EndpointEntry::Retiring { .. } => false,
+                }
+        })
     }
 
     #[cfg(test)]

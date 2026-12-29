@@ -24,6 +24,29 @@ pub struct FlowExpiryHint {
     pub incarnation: u64,
 }
 
+/// One newly installed conn-state incarnation reported by the datapath.
+///
+/// Emitted once per flow state change (entry creation and the TCP closing
+/// transition), never per packet. Userspace arms its deadline-sorted expiry
+/// queue from it so one-shot flows are reclaimed when they expire instead of
+/// waiting for a later packet or a janitor sweep.
+#[derive(Debug, Clone, Copy)]
+pub struct FlowCreated {
+    pub key: TuplesKey,
+    pub incarnation: u64,
+}
+
+/// The 40-byte `repr(C)` map key for `key`, usable in `HashMap`/`BTreeMap`.
+pub(crate) fn tuples_key_bytes(key: &TuplesKey) -> [u8; 40] {
+    let mut buf = [0u8; 40];
+    buf[0..16].copy_from_slice(unsafe { &key.src_ip.u6_addr8 });
+    buf[16..32].copy_from_slice(unsafe { &key.dst_ip.u6_addr8 });
+    buf[32..34].copy_from_slice(&key.src_port.to_ne_bytes());
+    buf[34..36].copy_from_slice(&key.dst_port.to_ne_bytes());
+    buf[36] = key.l4proto;
+    buf
+}
+
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub enum TcpSocketOwnership {
@@ -229,14 +252,12 @@ fn handoff_matches(a: &RoutingHandoffEntry, b: &RoutingHandoffEntry, cutoff: u64
 pub(crate) fn conn_state_timeout_ns(proto: u8, state: &ConnState) -> u64 {
     use honk_ebpf_common::conn::{
         TCP_CONN_STATE_CLOSING_TIMEOUT_NS, TCP_CONN_STATE_ESTABLISHED_TIMEOUT_NS, TcpState,
-        UDP_CONN_STATE_TIMEOUT_NS,
+        udp_conn_state_timeout_ns,
     };
     if proto == libc::IPPROTO_UDP as u8 {
-        if state.state == honk_ebpf_common::UdpDecisionState::Aborted as u8 {
-            0
-        } else {
-            UDP_CONN_STATE_TIMEOUT_NS
-        }
+        // Aborted is immediately eligible (0); pure kernel direct-offload
+        // cache entries use their short TTL; owned/staged entries keep 120 s.
+        udp_conn_state_timeout_ns(state)
     } else if state.state == TcpState::TcpStateClosing as u8 {
         TCP_CONN_STATE_CLOSING_TIMEOUT_NS
     } else {

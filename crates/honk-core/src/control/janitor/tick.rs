@@ -30,6 +30,7 @@ pub(super) fn telemetry_sample<T>(signal: &'static str, result: anyhow::Result<T
 pub(super) struct TickState {
     pub(super) pressure: PressureState,
     pub(super) gauge: OccupancyGauge,
+    conn_scan_result: AuxScanResult,
     aux_scan_results: [AuxScanResult; AuxMap::COUNT],
     health: HealthLatches,
     last_cleanup: Instant,
@@ -44,6 +45,10 @@ impl TickState {
         Self {
             pressure: PressureState::default(),
             gauge: OccupancyGauge::default(),
+            conn_scan_result: AuxScanResult {
+                complete: true,
+                ..AuxScanResult::default()
+            },
             aux_scan_results: [AuxScanResult {
                 complete: true,
                 ..AuxScanResult::default()
@@ -130,7 +135,11 @@ impl BpfJanitor {
         let backlog = state
             .aux_scan_results
             .iter()
-            .any(|result| aux_scan_is_pressured(result.scanned, result.complete));
+            .any(|result| aux_scan_is_pressured(result.scanned, result.complete))
+            || conn_scan_is_pressured(
+                state.conn_scan_result.scanned,
+                state.conn_scan_result.complete,
+            );
         let utilization = if state.pressure.active || backlog {
             utilization.max(CONN_STATE_PRESSURE_WATERMARK)
         } else {
@@ -147,14 +156,18 @@ impl BpfJanitor {
             && let Some(now_ns) = now_ns
         {
             let tuning = scan_tuning(utilization);
-            let (deleted, total) = self
+            let conn_scan = self
                 .cleanup_conn_state_at(now_ns, &mut state.gauge, occ_counters, tuning)
                 .await
                 .context("conn-state retirement")?;
-            if utilization >= CONN_STATE_ELEVATED_WATERMARK || deleted > 0 {
+            let deleted = conn_scan.deleted;
+            let total = conn_scan.scanned;
+            state.conn_scan_result = conn_scan;
+            if utilization >= CONN_STATE_ELEVATED_WATERMARK || deleted > 0 || !conn_scan.complete {
                 debug!(
                     deleted,
                     total,
+                    complete = conn_scan.complete,
                     conn_utilization_pct = conn_utilization * 100.0,
                     redirect_utilization_pct = redirect_utilization * 100.0,
                     handoff_utilization_pct = handoff_utilization * 100.0,

@@ -136,7 +136,7 @@ TC 入口点是接受 `*mut __sk_buff` 的原始 `#[unsafe(no_mangle)] #[unsafe(
 | `NEW_FLOW_RATE` | 16,384 项 per-CPU LRU hash，以 LAN 源地址为键。每个 CPU 为单源新流限制保存一个一秒 `(second, count)` 窗口。 |
 | `FRAG_VERDICT` | 4,096 项 LRU，以源、目的与 IP identification 为键（IPv4 另含协议）；见[分片处置记录](#重定向数据报的分片)。 |
 | `BPF_STATS_MAP` | 由 [`honk-tool bpf stats`](../reference/cli.md#bpf) 公开的计数器；标签与布局不匹配说明见该参考页。 |
-| `EVENT_RINGBUF` | 262,144 字节 ring，记录为 80 字节，包含功能性的 tuple/incarnation 过期提示。Producer 直接预留并初始化 ring 存储，不再经有界 TC 栈复制事件。 |
+| `EVENT_RINGBUF` | 262,144 字节 ring，记录为 80 字节，包含功能性的 tuple/incarnation 过期提示与一次性 `FlowCreated` 通知（条目建立与 TCP closing）。Producer 直接预留并初始化 ring 存储，不再经有界 TC 栈复制事件。 |
 | `FLOW_EXPIRY_HINT` | 私有的 4,096 项 per-CPU LRU hash，以 tuple 为键，保存最近一次提示的 incarnation 与时间戳。仅尽力抑制重复 `FlowExpired` 提示，从不持有流或提供回收授权。 |
 | `UDP_DECISION_SEQUENCE` | NFQUEUE 决策身份的单槽 pinned allocator 状态；协议细节见 [NFQUEUE](./nfqueue.md)。 |
 | `FLOW_INCARNATION_SEQUENCE` | 按代持有、spin-lock 保护、不可回绕的 56 位身份域，以 `u64` 表示；独立于持久化 UDP decision token。 |
@@ -233,7 +233,7 @@ UDP53 不创建普通 UDP conn-state 或 decision token。LAN 查询分片需要
 
 ### UDP 生存期续期
 
-UDP conn state 的空闲超时为 120 秒，由正向流量、拓扑具备的 `wan_ingress`/`lan_egress` 反向 hook，以及经 `dae0_ingress`、精确匹配非 DNS `REDIRECT_TRACK` 的回复每秒至多续期一次。精确回复只在加锁检查身份/状态/fence 后续期匹配的存活 owner（含绑定 token 的代理流），不创建状态。无状态端口 53 UDP、`Preparing`、`Aborted`、已过期、`Pending`、`DirectArmed` 及 `CLIENT_REPLY_TRACK` 回退均不续期。代理回复在单网卡与双网卡网关上均有效；单网卡原生 direct 流量不增加反向 hook。用户态计时器见[长连接](../operations/long-connections.md)。
+UDP conn state 对有拥有者或暂存的条目空闲超时为 120 秒，由正向流量、拓扑具备的 `wan_ingress`/`lan_egress` 反向 hook，以及经 `dae0_ingress`、精确匹配非 DNS `REDIRECT_TRACK` 的回复每秒至多续期一次。纯内核直连 offload 缓存条目（`state=None` 且带 `ROUTING_META_FLAG_OFFLOAD`，无用户态拥有者）改用 20 秒缓存 TTL：正向路径命中已过期缓存时，会在原地以新 incarnation 重建并发出新的 `FlowCreated`，而不是先丢包等回收；非缓存的已过期条目仍然拒绝。精确回复只在加锁检查身份/状态/fence 后续期匹配的存活 owner（含绑定 token 的代理流），不创建状态。无状态端口 53 UDP、`Preparing`、`Aborted`、已过期、`Pending`、`DirectArmed` 及 `CLIENT_REPLY_TRACK` 回退均不续期。代理回复在单网卡与双网卡网关上均有效；单网卡原生 direct 流量不增加反向 hook。用户态计时器见[长连接](../operations/long-connections.md)。
 
 ### 特殊与内部流量
 
@@ -275,13 +275,13 @@ TCP 健康检查只作用于新 SYN 发布；已建立及缓存命中的重传 T
 
 ## 用户空间维护与计数
 
-`BpfJanitor` 每两秒唤醒。已接受 TCP relay 在其生命周期内 pin conn 与 redirect 项；未 pin 的 closing TCP 在 10 秒后过期，未 pin 的 active TCP 使用 120 秒 backstop，UDP 遵循[空闲续期](#udp-生存期续期)。未 pin 的 TCP 及无状态 token/incarnation `0/0` UDP53 redirect 在 30 秒后回收，不删除 conn state；其他 redirect 保留内核的 120 秒过期。
+`BpfJanitor` 每两秒唤醒。回收由到期时间驱动：每个新的 conn-state incarnation 只发一次 `FlowCreated` 事件（TCP 进入 CLOSING 时再发一次），用户态按到期时间排序保存这些流。一个轻量任务在到期时把流作为 `ExpiryHint` 交给 removal worker：worker 经 fence 复验后，仍过期则删除，已被续期或仍被 pin 则按当前状态重排，已被取代或已消失则丢弃。因此一次性流在超时后约一秒内就离开，而不用等下一个封包。已接受 TCP relay 在其生命周期内 pin conn 与 redirect 项；未 pin 的 closing TCP 在 10 秒后过期，未 pin 的 active TCP 使用 120 秒 backstop，UDP 遵循[空闲续期](#udp-生存期续期)。未 pin 的 TCP 及无状态 token/incarnation `0/0` UDP53 redirect 在 30 秒后回收，不删除 conn state；其他 redirect 保留内核的 120 秒过期。
 
-conn/redirect/handoff 的最高占用率决定每张 map 的清理节奏与候选预算：通常为 60 秒/1,024 项，70% 时为 15 秒/2,048 项，85% 时为两秒 tick/4,096 项。Overflow 计数增长、辅助扫描未完成或覆盖率 ≥85% 也会触发压力节奏。各 map 游标继续有界扫描，只有完整遍历才用新鲜插入/删除计数及用户态删除记录校准占用。独立的 `ADMISSION_PRESSURE` 锁存只取 conn-state 占用率（70% 置位、低于 60% 清除）。socket 身份不清扫。
+conn/redirect/handoff 的最高占用率决定每张 map 的清理节奏与候选预算：通常为 60 秒/1,024 项，70% 时为 15 秒/2,048 项，85% 时为两秒 tick/4,096 项。Overflow 计数增长、conn 或辅助扫描未完成或覆盖率 ≥85% 也会触发压力节奏（conn 扫描的 `complete` 会回馈为 backlog）。供队列启动前或事件 ring 满时遗漏的条目，janitor 清扫退居低频 backstop。各 map 游标继续有界扫描，只有完整遍历才用新鲜插入/删除计数及用户态删除记录校准占用。独立的 `ADMISSION_PRESSURE` 锁存只取 conn-state 占用率（70% 置位、低于 60% 清除）。socket 身份不清扫。
 
 Overflow、conn/辅助占用或健康统计读取失败时，保留上次样本（初始为零），至多每 10 秒记录一次 WARN 并指明失败信号，不停止清扫。漏读 overflow 不计为退出压力所需的安静轮次；校准要求新鲜计数。日志区分 conn/redirect/handoff 占用，overflow WARN 要求计数确实增长。退役或准入压力发布失败仍为 fatal，并记录完整原因链。
 
-内核过期会拒绝报文并发出 advisory hint，不删除状态。UDP handoff 若仍匹配存活 conn 的 token/incarnation，则即使超过其名义的 30 秒，也在加锁检查身份后原地续期，每秒至多一次；不匹配仍拒绝。`FLOW_EXPIRY_HINT` 将缓存中的 tuple/incarnation 合并为每 CPU 每秒一个提示，仅在 ring 接受该提示后才记录；新 incarnation 重置抑制，淘汰/插入失败可丢失记录。因此 ring 满不会让某个 tuple 静默一秒，代价是 ring 保持满时每个符合条件的包都会多一次失败的预留。Hint 独立于诊断日志限速，不授予回收权；ring/queue 丢失由 janitor 清扫兜底，过载下不保证及时恢复。
+内核过期会拒绝报文并发出 advisory hint，不删除状态。同一条封包路径还会在条目建立时（以及 TCP closing 时）发一次 `FlowCreated` 事件，与之无关的后续封包不会再发；用户态按当前状态为到期队列排期。UDP handoff 若仍匹配存活 conn 的 token/incarnation，则即使超过其名义的 30 秒，也在加锁检查身份后原地续期，每秒至多一次；不匹配仍拒绝。`FLOW_EXPIRY_HINT` 将缓存中的 tuple/incarnation 合并为每 CPU 每秒一个提示，仅在 ring 接受该提示后才记录；新 incarnation 重置抑制，淘汰/插入失败可丢失记录。因此 ring 满不会让某个 tuple 静默一秒，代价是 ring 保持满时每个符合条件的包都会多一次失败的预留。Hint 独立于诊断日志限速，不授予回收权；丢失的 `FlowCreated` 只让该流退回 janitor 清扫兜底。
 
 Removal worker 每批最多处理 1,024 项 TCP/UDP/过期请求，使用 [NFQUEUE fence/grace 协议](./nfqueue.md#精确-tuple-退役)，对规范 tuple 去重并保留首个 token 及获取/释放顺序。TCP pin 在后端写锁内复验，已准入的清理在关闭告警后继续 join。实际 UDP conn 删除触发[精确 endpoint 退役](./control-plane.md#tcp-中继与-conn-state-所有权)。
 

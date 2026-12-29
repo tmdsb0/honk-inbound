@@ -26,7 +26,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 pub use urltest::{IdleActivitySlot, IdleGroupKind, IdleGroupRegistration};
 use uuid::Uuid;
 
@@ -163,6 +163,16 @@ pub trait HttpProber: Send + Sync {
 /// Type-erased HTTP prober stored in `AliveDialerSet`.
 pub type HttpProberRef = Arc<dyn HttpProber>;
 
+/// One configured global HTTP check target (a `tcp_check_url` entry) and the
+/// addresses its hostname resolved to (literal fallbacks merged in). Each
+/// target keeps its own addresses because every resolved IP must be paired
+/// with the URL that produced it (the HTTP `Host`/SNI comes from that URL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalCheckTarget {
+    pub url: String,
+    pub addrs: Vec<SocketAddr>,
+}
+
 /// Outcome of one node UDP health probe: two independent signals.
 ///
 /// The DNS exchange against `udp_check_dns` and the Score data-path
@@ -179,8 +189,16 @@ pub struct UdpProbeOutcome {
     /// Independent data-path handshake result; `None` when not run (no HTTPS
     /// check URL, no Score group, or target policy skips it).
     pub data_path: Option<anyhow::Result<Duration>>,
-    /// Qualified DNS and data measurements, captured before legacy family fanout.
+    /// Qualified DNS and data measurements.
     pub observations: [Option<HealthObservation>; 2],
+    /// Address family the DNS exchange actually probed (the check target's
+    /// family). `None` when no DNS exchange ran, or when the attempt failed
+    /// before any target family was resolved — such a local/protocol failure
+    /// carries no family attribution and applies to both families.
+    pub dns_family: Option<IpVersion>,
+    /// Address family the data-path handshake actually probed. `None` under
+    /// the same rules as `dns_family`.
+    pub data_family: Option<IpVersion>,
 }
 
 /// Trait for UDP-based health check probing through proxy nodes.
@@ -225,14 +243,15 @@ const fn probe_failure_threshold(domain: ProbeDomain) -> u32 {
 
 /// Returns the failure threshold for traffic-based health checks.
 ///
-/// Three consecutive real-traffic failures with no success in between
-/// isolate the node (alive = false) in every domain: one or two failures
-/// can be a transient glitch or a target-side reset, and any success
-/// resets the streak, so a healthy node never accumulates to three.
-/// Recovery is left to the health-check probe, whose first success
-/// revives the node.
+/// Six consecutive real-traffic failures with no success in between
+/// isolate the node (alive = false) in that domain/family: a few failures
+/// in a row are common on lossy paths, target-side resets, or a burst of
+/// flows racing a node's outage/recovery, and each one used to kill live
+/// calls on the same node. Any success resets the streak, so a healthy node
+/// never accumulates to six. Recovery is left to the health-check probe,
+/// whose first success revives the node.
 const fn traffic_failure_threshold(_domain: ProbeDomain) -> u32 {
-    3
+    6
 }
 
 #[derive(Debug, Clone)]
@@ -304,11 +323,12 @@ type EbpfAliveCallback = dyn Fn(Uuid, u8, u32, u32, bool) + Send + Sync;
 
 /// Callback fired when a node's (domain, ip-version) state flips
 /// alive→dead on the probe path (same trigger as the eBPF connectivity
-/// push). Carries the NodeId plus the registered display name for logs.
-/// honk-core purges pooled connections and UDP endpoints bound to the
-/// node from it. Fires once per domain/ip-version flip — handlers
-/// must be idempotent.
-type DeathCallback = dyn Fn(Uuid, &str) + Send + Sync;
+/// push). Carries the NodeId, the registered display name for logs, the
+/// domain that died, and the address family that died: TCP/UDP liveness and
+/// the V4/V6 families are tracked separately, so honk-core only purges what
+/// belongs to that (domain, ip-version) pair. Fires once per
+/// domain/ip-version flip — handlers must be idempotent.
+type DeathCallback = dyn Fn(Uuid, &str, ProbeDomain, IpVersion) + Send + Sync;
 
 /// Resolves custom-check members with concrete leaf IDs and optional captured
 /// native group/member identities; display tags are not node lookup keys.
@@ -418,18 +438,21 @@ pub struct AliveDialerSet {
     /// Last emergency probe timestamps per node for cooldown (Go: lastNotifyUdp/lastNotifyTcp).
     last_emergency_tcp: Mutex<HashMap<Uuid, Instant>>,
     last_emergency_udp: Mutex<HashMap<Uuid, Instant>>,
-    /// HTTP health prober and URL from config (Go: TcpCheckOption).
-    /// When set, probes use HTTP(S) through the proxy instead of raw TCP.
+    /// HTTP health prober and the configured global check targets (Go:
+    /// TcpCheckOption). When set, probes use HTTP(S) through the proxy
+    /// instead of raw TCP. All configured `tcp_check_url` entries are kept:
+    /// each family probes every target that has an address of that family and
+    /// any success keeps the family alive at the lowest successful latency.
     http_prober: RwLock<Option<HttpProberRef>>,
-    check_url: RwLock<String>,
-    /// Probe target for the `direct` node (`host:port`): the proxy check URL
-    /// is meaningless for direct egress, so direct is measured with a raw
-    /// TCP connect against the bootstrap resolver instead. Defaults to
-    /// [`DEFAULT_DIRECT_CHECK_ADDR`].
+    check_targets: RwLock<Vec<GlobalCheckTarget>>,
+    /// Fallback probe target for the `direct` node (`host:port`) when no HTTP
+    /// check target is configured. Defaults to [`DEFAULT_DIRECT_CHECK_ADDR`].
     direct_check_addr: RwLock<String>,
-    /// Cached resolved IPs from the check URL hostname (Go: TcpCheckOption.Ip46).
-    /// Resolved once at startup; refreshed on `refresh_check_ips()`.
-    check_url_ips: RwLock<Vec<SocketAddr>>,
+    /// Latest completed data-path observation per address family for the
+    /// built-in `direct` node. `None` = never measured. Kept outside the
+    /// optional native health history so IPv6 routing decisions work even
+    /// when history retention is disabled.
+    direct_support: RwLock<[Option<(bool, SystemTime)>; 2]>,
     /// UDP health check prober (Go: UdpCheckOption) installed by honk-core.
     /// When set, each periodic probe cycle runs a DNS-over-UDP exchange
     /// through the node's UDP data path after the TCP probe.
@@ -553,9 +576,9 @@ impl AliveDialerSet {
             last_emergency_tcp: Mutex::new(HashMap::new()),
             last_emergency_udp: Mutex::new(HashMap::new()),
             http_prober: RwLock::new(None),
-            check_url: RwLock::new(String::new()),
+            check_targets: RwLock::new(Vec::new()),
             direct_check_addr: RwLock::new(DEFAULT_DIRECT_CHECK_ADDR.to_string()),
-            check_url_ips: RwLock::new(Vec::new()),
+            direct_support: RwLock::new([None, None]),
             udp_prober: RwLock::new(None),
             score_feedback: RwLock::new(None),
             node_registered_at: RwLock::new(HashMap::new()),
@@ -595,72 +618,102 @@ impl AliveDialerSet {
     }
 
     /// Configure HTTP-based health checks from config (Go: TcpCheckOption).
-    ///
-    /// Resolves the check URL's hostname once at startup and caches the IPs.
-    /// Probes reuse the cached IPs without repeated DNS lookups, matching
-    /// Go's `TcpCheckOptionRaw.Option()` pattern.
+    /// Single-URL convenience wrapper around [`Self::set_http_probes`].
     pub async fn set_http_probe(
         &self,
         prober: HttpProberRef,
         check_url: String,
         check_method: String,
     ) {
+        self.set_http_probes(prober, vec![check_url], check_method)
+            .await;
+    }
+
+    /// Configure HTTP-based health checks with every configured `tcp_check_url`
+    /// entry. Each target's hostname is resolved once at startup and its IPs
+    /// cached; probes reuse the cached IPs without repeated DNS lookups,
+    /// matching Go's `TcpCheckOptionRaw.Option()` pattern.
+    pub async fn set_http_probes(
+        &self,
+        prober: HttpProberRef,
+        check_urls: Vec<String>,
+        check_method: String,
+    ) {
         *self.http_prober.write() = Some(prober);
 
-        let Ok(target) = honk_config::check::decode_health_http_target(&check_url) else {
-            // An empty URL is a deliberate "no global check URL" choice, not
-            // a misconfiguration; only a non-empty value that fails to parse
-            // deserves a warning.
-            if !check_url.is_empty() {
-                tracing::warn!("Invalid health check URL; falling back to TCP probe");
+        let mut parsed = Vec::new();
+        for check_url in check_urls {
+            let trimmed = check_url.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            *self.check_url.write() = String::new();
-            self.check_url_ips.write().clear();
+            match honk_config::check::decode_health_http_target(trimmed) {
+                Ok(target) => parsed.push((trimmed.to_owned(), target)),
+                Err(_) => {
+                    // An empty URL is a deliberate "no global check URL" choice,
+                    // not a misconfiguration; only a non-empty value that fails
+                    // to parse deserves a warning.
+                    tracing::warn!("Invalid health check URL; skipping '{trimmed}'");
+                }
+            }
+        }
+        if parsed.is_empty() {
+            self.check_targets.write().clear();
             return;
-        };
-        let (hostname, port) = (target.host(), target.port());
-        *self.check_url.write() = check_url.clone();
+        }
 
-        // Resolve the check URL hostname once at startup; dae-format literal
+        // Resolve every target hostname once at startup; dae-format literal
         // fallback IPs (comma-separated) are merged in so probes still have
         // targets even when DNS resolution fails.
         //
-        // The resolve is bounded: the resolver can stall while the engine
-        // is still starting (its upstream may route through the proxy
-        // itself), and startup must not wait on it forever. On timeout
-        // the check URL keeps only its literal fallback IPs and the
-        // health loop still starts.
-        let addrs = match tokio::time::timeout(
-            Duration::from_secs(5),
-            self.resolve_host(hostname, port),
-        )
-        .await
-        {
-            Ok(Ok(addrs)) => addrs,
-            Ok(Err(_)) => Vec::new(),
-            Err(_) => {
-                tracing::warn!(
-                    "Health check URL '{}' DNS resolution timed out; continuing with literal fallback IPs",
-                    hostname
-                );
-                Vec::new()
+        // The resolve is bounded as a whole (5s): the resolver can stall while
+        // the engine is still starting (its upstream may route through the
+        // proxy itself), and startup must not wait on it forever. On timeout
+        // a target keeps only its literal fallback IPs.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut targets = Vec::with_capacity(parsed.len());
+        let mut urls = Vec::with_capacity(parsed.len());
+        for (check_url, target) in parsed {
+            let (hostname, port) = (target.host(), target.port());
+            let addrs = match tokio::time::timeout_at(deadline, self.resolve_host(hostname, port))
+                .await
+            {
+                Ok(Ok(addrs)) => addrs,
+                Ok(Err(_)) => Vec::new(),
+                Err(_) => {
+                    tracing::warn!(
+                        "Health check URL '{}' DNS resolution timed out; continuing with literal fallback IPs",
+                        hostname
+                    );
+                    Vec::new()
+                }
+            };
+            if addrs.is_empty() {
+                tracing::warn!("Failed to resolve health check URL '{}'", hostname);
             }
-        };
-        if addrs.is_empty() {
-            tracing::warn!("Failed to resolve health check URL '{}'", hostname);
+            let ips = Self::merge_check_addrs(addrs, &check_url, port);
+            tracing::debug!(
+                "Health check DNS resolved '{}' → {} IPs",
+                hostname,
+                ips.len()
+            );
+            urls.push(check_url.clone());
+            targets.push(GlobalCheckTarget {
+                url: check_url,
+                addrs: ips,
+            });
         }
-        let ips = Self::merge_check_addrs(addrs, &check_url, port);
-        tracing::debug!(
-            "Health check DNS resolved '{}' → {} IPs",
-            hostname,
-            ips.len()
-        );
-        *self.check_url_ips.write() = ips;
+        *self.check_targets.write() = targets;
         tracing::info!(
-            "HTTP health check enabled (url={}, method={})",
-            check_url,
+            "HTTP health check enabled (urls=[{}], method={})",
+            urls.join(", "),
             check_method
         );
+    }
+
+    /// Resolved cached targets, used by tests and diagnostics.
+    pub fn check_targets(&self) -> Vec<GlobalCheckTarget> {
+        self.check_targets.read().clone()
     }
 
     /// Install the UDP health check prober (Go: UdpCheckOption).
@@ -723,23 +776,29 @@ impl AliveDialerSet {
             .collect())
     }
 
-    /// Refresh the cached check URL IPs.  Called at the start of each full
+    /// Refresh the cached check target IPs.  Called at the start of each full
     /// health check cycle so DNS record changes are eventually picked up.
     /// Matches Go's `TcpCheckOptionRaw.Reset()`.
     pub async fn refresh_check_ips(&self) {
-        let check_url = self.check_url.read().clone();
-        if let Ok(target) = honk_config::check::decode_health_http_target(&check_url) {
+        let mut targets = self.check_targets.read().clone();
+        if targets.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for entry in &mut targets {
+            let Ok(target) = honk_config::check::decode_health_http_target(&entry.url) else {
+                continue;
+            };
             let port = target.port();
             let ips = match self.resolve_host(target.host(), port).await {
-                Ok(addrs) => Self::merge_check_addrs(addrs, &check_url, port),
+                Ok(addrs) => Self::merge_check_addrs(addrs, &entry.url, port),
                 Err(_) => {
-                    // A local refusal is not evidence the addresses went
-                    // bad: keep the last-known addresses unless the URL
-                    // carries literal fallbacks (trusted anchors), which
-                    // still take over.
-                    let literals = Self::merge_check_addrs(Vec::new(), &check_url, port);
+                    // A local refusal is not evidence the addresses went bad:
+                    // keep the last-known addresses unless the URL carries
+                    // literal fallbacks (trusted anchors), which still take over.
+                    let literals = Self::merge_check_addrs(Vec::new(), &entry.url, port);
                     if literals.is_empty() {
-                        if self.check_url_ips.read().is_empty() {
+                        if entry.addrs.is_empty() {
                             tracing::warn!(
                                 "Health check URL resolution failed for '{}'; no addresses available, health probes will skip this cycle",
                                 target.host()
@@ -750,19 +809,60 @@ impl AliveDialerSet {
                                 target.host()
                             );
                         }
-                        return;
+                        continue;
                     }
                     tracing::warn!(
                         "Health check URL resolution failed for '{}'; falling back to literal addresses",
                         target.host()
                     );
-                    *self.check_url_ips.write() = literals;
-                    return;
+                    if entry.addrs != literals {
+                        entry.addrs = literals;
+                        changed = true;
+                    }
+                    continue;
                 }
             };
-            if !ips.is_empty() {
-                *self.check_url_ips.write() = ips;
+            if !ips.is_empty() && entry.addrs != ips {
+                entry.addrs = ips;
+                changed = true;
             }
+        }
+        if changed {
+            *self.check_targets.write() = targets;
+        }
+    }
+
+    /// Latest completed data-path observation for the built-in `direct`
+    /// node and address family. `None` when direct has never been measured
+    /// for that family. Healthy/unavailable observations arrive from real
+    /// (bypass-marked) direct probes; they never make direct "dead".
+    pub fn direct_family_health(&self, ipver: IpVersion) -> Option<bool> {
+        let idx = match ipver {
+            IpVersion::V4 => 0,
+            IpVersion::V6 => 1,
+        };
+        self.direct_support.read()[idx].map(|(healthy, _)| healthy)
+    }
+
+    pub(super) fn note_direct_data_observation(&self, observation: &HealthObservation) {
+        if observation.purpose != HealthPurpose::Data {
+            return;
+        }
+        let idx = match observation.ip_version {
+            IpVersion::V4 => 0,
+            IpVersion::V6 => 1,
+        };
+        let healthy = observation.state == HealthState::Healthy;
+        let mut support = self.direct_support.write();
+        let replace = match support[idx] {
+            None => true,
+            Some((old_healthy, old_at)) => {
+                observation.observed_at > old_at
+                    || (observation.observed_at == old_at && healthy && !old_healthy)
+            }
+        };
+        if replace {
+            support[idx] = Some((healthy, observation.observed_at));
         }
     }
 

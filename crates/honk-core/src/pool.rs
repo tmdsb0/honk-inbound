@@ -35,8 +35,10 @@
 //! unlocking, so socket teardown cannot extend the critical section.
 //! Retiring a generation removes its ready namespace, target budget, warm
 //! claims and hotness under that same lock; the successor starts empty and
-//! late writes for the retired generation are refused. The retired-generation
-//! set grows by one entry per retired generation and is never reclaimed.
+//! late writes for the retired generation are refused. Runtime generation ids
+//! are process-monotonic (`NEXT_RUNTIME_GENERATION`), so retired generations
+//! are tracked by one `retired_through` high-water mark instead of a growing
+//! set: every generation at or below the mark is retired.
 //! Hotness is bounded to 4,096 keys; saturation within one live generation is
 //! unchanged, and warm claims remain one per in-flight dial without a separate
 //! cardinality cap.
@@ -131,10 +133,18 @@ struct PoolState {
     ready_targets: HashMap<String, u32>,
     warm_dials: HashSet<String>,
     hot: HashMap<String, (u32, Instant)>,
-    retired: HashSet<u64>,
+    /// Highest runtime generation id retired so far. Generation ids come from
+    /// the process-monotonic `NEXT_RUNTIME_GENERATION`, so any generation at or
+    /// below this mark is retired. `None` until the first retirement.
+    retired_through: Option<u64>,
 }
 
 impl PoolState {
+    fn is_retired(&self, generation: u64) -> bool {
+        self.retired_through
+            .is_some_and(|through| generation <= through)
+    }
+
     fn decrement_ready_target(targets: &mut HashMap<String, u32>, key: &str) {
         if key.starts_with("ready|") {
             let node = ConnectionPool::ready_node(key);
@@ -261,7 +271,7 @@ impl ConnectionPool {
     pub(crate) fn note_target(&self, generation: u64, key: &str) -> bool {
         const MAX_HOT_TARGETS: u64 = 4096;
         let mut state = self.state.lock();
-        if state.retired.contains(&generation) {
+        if state.is_retired(generation) {
             return false;
         }
         if let Some(value) = state.hot.get_mut(key) {
@@ -282,7 +292,7 @@ impl ConnectionPool {
     /// guard clears the claim on drop, including cancellation and failures.
     pub(crate) fn try_begin_warm(&self, generation: u64, key: &str) -> Option<WarmDialGuard<'_>> {
         let mut state = self.state.lock();
-        if state.retired.contains(&generation) || state.warm_dials.contains(key) {
+        if state.is_retired(generation) || state.warm_dials.contains(key) {
             return None;
         }
         state.warm_dials.insert(key.to_owned());
@@ -436,7 +446,7 @@ impl ConnectionPool {
         self.pause_at("deposit_before_lock");
         let mut state = self.state.lock();
         if let Some(generation) = generation
-            && state.retired.contains(&generation)
+            && state.is_retired(generation)
         {
             debug!(
                 "Pool generation {} retired; dropping ready deposit for {}",
@@ -522,7 +532,9 @@ impl ConnectionPool {
 
     /// Drop ready entries tied to a proxy node identity in one generation,
     /// plus its bare preconnect when the current config supplies the address.
-    /// Called when the node flips alive→dead.
+    /// The pools are TCP-only, so this is called only when the node flips
+    /// alive→dead in the TCP probe domain; a UDP-domain death leaves the
+    /// TCP ready pool and bare preconnect untouched.
     pub(crate) fn purge_node(&self, node_addr: Option<&str>, generation: u64, node_id: Uuid) {
         let ready_prefix = format!("ready|{generation}|{node_id}|");
         let mut removed = Vec::new();
@@ -546,7 +558,13 @@ impl ConnectionPool {
         let ready_prefix = format!("ready|{generation}|");
         let mut removed = Vec::new();
         let mut state = self.state.lock();
-        state.retired.insert(generation);
+        // Generations retire in id order (each successor is built before the
+        // previous registry is retired), so the high-water mark is exact.
+        state.retired_through = Some(
+            state
+                .retired_through
+                .map_or(generation, |through| through.max(generation)),
+        );
         state.remove_matching(|key| key.starts_with(&ready_prefix), &mut removed);
         state
             .warm_dials
@@ -672,7 +690,7 @@ impl ConnectionPool {
                 let generation =
                     Self::ready_generation(key).expect("ready entry key has a generation");
                 assert!(
-                    !state.retired.contains(&generation),
+                    !state.is_retired(generation),
                     "retired generation has ready entry: {key}"
                 );
                 *targets
@@ -691,7 +709,7 @@ impl ConnectionPool {
         for key in state.warm_dials.iter().chain(state.hot.keys()) {
             if let Some(generation) = Self::ready_generation(key) {
                 assert!(
-                    !state.retired.contains(&generation),
+                    !state.is_retired(generation),
                     "retired generation has auxiliary state: {key}"
                 );
             }
@@ -1869,8 +1887,8 @@ mod tests {
         pool.check_invariants();
         {
             let state = pool.state.lock();
-            assert!(state.retired.contains(&1));
-            assert!(!state.retired.contains(&2));
+            assert!(state.is_retired(1));
+            assert!(!state.is_retired(2));
             assert!(!state.hot.contains_key(&old));
             assert!(!state.warm_dials.contains(&old));
             assert!(
@@ -1934,6 +1952,38 @@ mod tests {
         pool.retire_generation(generation);
         pool.check_invariants();
         assert!(pool.try_begin_warm(generation, &key).is_none());
+        pool.check_invariants();
+    }
+
+    #[test]
+    fn retired_generations_are_tracked_by_a_monotonic_high_water_mark() {
+        let pool = ConnectionPool::new();
+        let node_id = Uuid::from_u128(1);
+        let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
+
+        pool.retire_generation(5);
+        pool.check_invariants();
+        for generation in 1..=5 {
+            let key = ConnectionPool::ready_key(generation, node_id, target, None);
+            assert!(!pool.note_target(generation, &key));
+            assert!(pool.try_begin_warm(generation, &key).is_none());
+        }
+
+        // A newer generation is live until the mark reaches it.
+        let live = ConnectionPool::ready_key(6, node_id, target, None);
+        assert!(!pool.note_target(6, &live));
+        assert!(pool.note_target(6, &live));
+        let guard = pool.try_begin_warm(6, &live).unwrap();
+        drop(guard);
+
+        // Retiring an older generation again never moves the mark back.
+        pool.retire_generation(3);
+        assert_eq!(pool.state.lock().retired_through, Some(5));
+        assert!(pool.try_begin_warm(6, &live).is_some());
+        assert!(
+            pool.try_begin_warm(5, &ConnectionPool::ready_key(5, node_id, target, None))
+                .is_none()
+        );
         pool.check_invariants();
     }
     #[test]

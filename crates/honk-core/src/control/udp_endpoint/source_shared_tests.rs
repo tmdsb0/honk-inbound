@@ -33,8 +33,10 @@ struct Sent {
 struct MemoryTransport {
     live: Arc<AtomicUsize>,
     sent: Mutex<Vec<Sent>>,
+    send_attempts: AtomicUsize,
     fixed_target_sends: AtomicUsize,
     fail_send: AtomicBool,
+    congested: AtomicBool,
     stall_before_admission: AtomicBool,
     cancelled_sends: AtomicUsize,
     stall_mid_frame: AtomicBool,
@@ -50,8 +52,10 @@ impl MemoryTransport {
         Arc::new(Self {
             live: Arc::clone(live),
             sent: Mutex::new(Vec::new()),
+            send_attempts: AtomicUsize::new(0),
             fixed_target_sends: AtomicUsize::new(0),
             fail_send: AtomicBool::new(false),
+            congested: AtomicBool::new(false),
             stall_before_admission: AtomicBool::new(false),
             cancelled_sends: AtomicUsize::new(0),
             stall_mid_frame: AtomicBool::new(false),
@@ -59,6 +63,24 @@ impl MemoryTransport {
             inject,
             replies: tokio::sync::Mutex::new(replies),
         })
+    }
+
+    fn set_congestion(&self, congested: bool) {
+        self.congested.store(congested, Ordering::SeqCst);
+    }
+
+    fn send_attempts(&self) -> usize {
+        self.send_attempts.load(Ordering::SeqCst)
+    }
+
+    async fn wait_send_attempts(&self, count: usize) {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while self.send_attempts() < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("transport did not receive the datagram attempt");
     }
 
     fn reply(&self, peer: SocketAddr, data: &[u8]) {
@@ -134,6 +156,7 @@ impl MultiTargetTransport for MemoryTransport {
         confirmed: bool,
         admitted: Option<&AtomicBool>,
     ) -> io::Result<()> {
+        self.send_attempts.fetch_add(1, Ordering::SeqCst);
         if self.torn.load(Ordering::SeqCst) {
             return Err(honk_outbound::proxy::FrameInterrupted.into());
         }
@@ -145,6 +168,12 @@ impl MultiTargetTransport for MemoryTransport {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionReset,
                 "memory transport closed",
+            ));
+        }
+        if self.congested.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "memory transport congested",
             ));
         }
         if self.stall_before_admission.load(Ordering::SeqCst) {
@@ -324,7 +353,7 @@ impl Fixture {
         else {
             panic!("expected vacant endpoint");
         };
-        assert!(lease.bind_selected_node(self.node.id));
+        assert!(lease.bind_selected_node_family(self.node.id, self.family));
         lease
     }
 
@@ -339,11 +368,25 @@ impl Fixture {
 
     async fn install(
         &self,
+        lease: UdpInitLease,
+        attachment: SourceAttachment,
+        client: SocketAddr,
+        target: SocketAddr,
+        original: SocketAddr,
+    ) -> (Arc<UdpEndpoint>, UdpDriverHandle) {
+        let reply_socket = Arc::new(self.pool.create_reply_socket(original).unwrap());
+        self.install_with_reply_socket(lease, attachment, client, target, original, reply_socket)
+            .await
+    }
+
+    async fn install_with_reply_socket(
+        &self,
         mut lease: UdpInitLease,
         attachment: SourceAttachment,
         client: SocketAddr,
         target: SocketAddr,
         original: SocketAddr,
+        reply_socket: impl Into<DriverReplySocket>,
     ) -> (Arc<UdpEndpoint>, UdpDriverHandle) {
         let reporter = self
             .score
@@ -365,7 +408,7 @@ impl Fixture {
             attachment,
             target,
             None,
-            Arc::new(self.pool.create_reply_socket(original).unwrap()),
+            reply_socket,
             self.stats
                 .outbound_tracker(&self.node.name, crate::stats::OutboundKind::Node),
             self.node.id,
@@ -744,7 +787,7 @@ async fn shared_source_uplink_stalled_past_the_limit_fails_the_node() {
         f.alive
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
     };
-    for _ in 0..2 {
+    for _ in 0..5 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -786,7 +829,7 @@ async fn shared_source_uplink_stall_restarts_after_progress() {
         f.alive
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
     };
-    for _ in 0..2 {
+    for _ in 0..5 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -825,7 +868,7 @@ async fn shared_source_admitted_progress_clears_the_stall_run() {
         .map(|entry| Arc::clone(entry.value()))
         .unwrap();
     owner.set_send_timeout_for_test(Duration::from_millis(20));
-    for _ in 0..2 {
+    for _ in 0..5 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -870,7 +913,7 @@ async fn shared_source_view_cancelled_mid_frame_does_not_blame_the_node() {
         f.alive
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
     };
-    for _ in 0..2 {
+    for _ in 0..5 {
         f.alive
             .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
     }
@@ -992,5 +1035,366 @@ async fn shared_source_keeps_endpoint_slot_while_an_attachment_outlives_the_last
     })
     .await;
     assert_eq!(f.live.load(Ordering::SeqCst), 0);
+    f.shutdown().await;
+}
+
+/// A shared-source flow that keeps sending while nothing comes back stays
+/// alive: the second datagram moves the driver to REPLY_IDLE_TIMEOUT and
+/// every send renews both the flow driver and the owner receiver.
+#[tokio::test(start_paused = true)]
+async fn shared_source_flow_sending_without_reply_survives_no_reply_timeout() {
+    let f = Fixture::new(false, 8).await;
+    let (client, target) = (f.client(), f.target(0));
+    let endpoint = f.flow(0, b"first").await;
+    let transport = f.transport();
+    // One datagram at t=0: NO_REPLY_TIMEOUT would retire the probe at 6s.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    f.enqueue(client, target, b"second");
+    transport.wait_sent(2).await;
+    tokio::time::advance(NO_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !endpoint.dead.load(Ordering::Acquire),
+        "a source flow that kept sending must not hit NO_REPLY_TIMEOUT"
+    );
+    assert!(f.pool.contains(client, target));
+    // Keep sending across more than REPLY_IDLE_TIMEOUT in total.
+    for expected in 3..=5 {
+        tokio::time::advance(Duration::from_secs(90)).await;
+        f.enqueue(client, target, b"steady");
+        transport.wait_sent(expected).await;
+    }
+    tokio::task::yield_now().await;
+    assert!(
+        !endpoint.dead.load(Ordering::Acquire),
+        "continuous sends must keep the source flow alive"
+    );
+    assert!(f.pool.contains(client, target));
+    assert!(!f.pool.sources.is_empty());
+    tokio::time::resume();
+    drop((endpoint, transport));
+    f.shutdown().await;
+}
+
+/// A one-shot source flow's idle expiry retires only that flow: it must
+/// neither charge the node's DataUdp health nor tear down an active sibling
+/// view under the same SourceOwner.
+#[tokio::test(start_paused = true)]
+async fn shared_source_idle_flow_timeout_keeps_active_sibling_and_node_health() {
+    let f = Fixture::new(false, 8).await;
+    let (client, a, b) = (f.client(), f.target(0), f.target(1));
+    let ea = f.flow(0, b"a-first").await;
+    let eb = f.flow(1, b"b-first").await;
+    let transport = f.transport();
+    for _ in 0..5 {
+        f.alive
+            .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
+    }
+    assert!(
+        f.alive
+            .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
+    );
+    // B keeps sending, so it is long-lived and still active when A's
+    // one-shot probe reaches NO_REPLY_TIMEOUT.
+    f.enqueue(client, b, b"b-second");
+    transport.wait_sent(3).await;
+    f.wait_until("sibling send to finish", || {
+        eb.upload.load(Ordering::Relaxed) == 15
+    })
+    .await;
+    tokio::time::advance(NO_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+    f.wait_until("idle flow to retire", || ea.dead.load(Ordering::Acquire))
+        .await;
+    tokio::task::yield_now().await;
+    assert!(
+        !f.pool.endpoints.contains_key(&EndpointKey::new(client, a)),
+        "the timed-out flow must leave the pool"
+    );
+    assert!(
+        !eb.dead.load(Ordering::Acquire)
+            && f.pool.endpoints.contains_key(&EndpointKey::new(client, b)),
+        "the idle timeout must not retire the active sibling"
+    );
+    assert!(
+        !f.pool.sources.is_empty(),
+        "the shared owner must stay alive for its active sibling"
+    );
+    assert!(
+        f.alive
+            .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family),
+        "an idle flow timeout must not supply the third DataUdp failure"
+    );
+    assert_eq!(
+        f.alive
+            .get_probe_history(f.node.id, ProbeDomain::DataUdp, f.family)
+            .len(),
+        5,
+        "only the five injected failures are recorded"
+    );
+    // The sibling still carries traffic and its replies are delivered.
+    f.enqueue(client, b, b"b-after-a");
+    transport.wait_sent(4).await;
+    transport.reply(b, b"b-reply");
+    assert_eq!(received(&f.client).await, (b"b-reply".to_vec(), b));
+    assert!(eb.has_reply());
+    drop((ea, eb, transport));
+    f.shutdown().await;
+}
+
+/// Congestion drops still prove the source is sending: they must refresh the
+/// flow sender, the owner receiver, and the endpoint clocks instead of idling
+/// out a busy flow under sustained back-pressure.
+#[tokio::test(start_paused = true)]
+async fn shared_source_congested_sends_refresh_idle_deadlines() {
+    let f = Fixture::new(false, 8).await;
+    let (client, target) = (f.client(), f.target(0));
+    let endpoint = f.flow(0, b"first").await;
+    let transport = f.transport();
+    for _ in 0..5 {
+        f.alive
+            .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
+    }
+    // A second delivered datagram moves the flow to the 120s deadline.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    f.enqueue(client, target, b"second");
+    transport.wait_sent(2).await;
+    f.wait_until("second send to finish", || {
+        endpoint.upload.load(Ordering::Relaxed) == 11
+    })
+    .await;
+    transport.set_congestion(true);
+    let mut attempts = transport.send_attempts();
+    let mut epoch = endpoint.reply_epoch.load(Ordering::Acquire);
+    for _ in 0..4 {
+        tokio::time::advance(Duration::from_secs(90)).await;
+        f.enqueue(client, target, b"congested");
+        attempts += 1;
+        transport.wait_send_attempts(attempts).await;
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while endpoint.reply_epoch.load(Ordering::Acquire) == epoch {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a congestion drop must refresh endpoint activity");
+        epoch = endpoint.reply_epoch.load(Ordering::Acquire);
+        // Let the sender and receiver tasks observe the activity epoch and
+        // reset their deadlines before the next clock jump.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !endpoint.dead.load(Ordering::Acquire) && f.pool.contains(client, target),
+            "congested sends must keep the source flow alive"
+        );
+        assert!(
+            !f.pool.sources.is_empty(),
+            "congested sends must keep the owner receiver alive"
+        );
+    }
+    assert!(
+        f.alive
+            .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family),
+        "congestion is local, not node health evidence"
+    );
+    assert_eq!(
+        f.alive
+            .get_probe_history(f.node.id, ProbeDomain::DataUdp, f.family)
+            .len(),
+        5
+    );
+    // Clearing congestion delivers on the same flow again.
+    transport.set_congestion(false);
+    f.enqueue(client, target, b"delivered");
+    transport.wait_sent(3).await;
+    f.wait_until("delivered send to finish", || {
+        endpoint.upload.load(Ordering::Relaxed) == 20
+    })
+    .await;
+    tokio::time::resume();
+    drop((endpoint, transport));
+    f.shutdown().await;
+}
+
+/// A reply that matches a live endpoint but is dropped (its peer family does
+/// not match the client's) still proves traffic is flowing: it must renew the
+/// endpoint and owner idle clocks without counting as a delivered reply.
+#[tokio::test(start_paused = true)]
+async fn shared_source_dropped_live_reply_keeps_flow_alive() {
+    let f = Fixture::new(false, 8).await;
+    let (client, target) = (f.client(), f.target(0));
+    let endpoint = f.flow(0, b"first").await;
+    let transport = f.transport();
+    let mapped_peer = SocketAddr::new(
+        std::net::IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        target.port(),
+    );
+    assert!(mapped_peer.is_ipv6() && client.is_ipv4());
+    for step in 0..6 {
+        // First dropped reply lands before NO_REPLY_TIMEOUT (6s); later ones
+        // are spaced well under REPLY_IDLE_TIMEOUT so only a refreshed clock
+        // can keep the flow alive past the original 120s deadline.
+        let step_wait = if step == 0 { 1 } else { 100 };
+        tokio::time::advance(Duration::from_secs(step_wait)).await;
+        let before = endpoint.reply_epoch.load(Ordering::Acquire);
+        transport.reply(mapped_peer, b"dropped-live");
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while endpoint.reply_epoch.load(Ordering::Acquire) == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a dropped live reply must refresh endpoint activity");
+        // Let the sender driver observe the activity epoch and reset its own
+        // deadline before the next clock jump.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !endpoint.dead.load(Ordering::Acquire) && f.pool.contains(client, target),
+            "step {step}: dropped live replies must keep the flow alive"
+        );
+        assert!(
+            !f.pool.sources.is_empty(),
+            "step {step}: dropped live replies must keep the owner receiver alive"
+        );
+    }
+    assert!(
+        !endpoint.has_reply(),
+        "a dropped reply must not count as a delivered reply"
+    );
+    assert!(
+        f.alive
+            .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family),
+        "dropped replies are not node health evidence"
+    );
+    assert!(
+        f.alive
+            .get_probe_history(f.node.id, ProbeDomain::DataUdp, f.family)
+            .is_empty()
+    );
+    no_reply(&f.client).await;
+    tokio::time::resume();
+    drop((endpoint, transport));
+    f.shutdown().await;
+}
+
+/// A SOCKS5 client receives replies on the ASSOCIATE relay socket with a
+/// SOCKS5 UDP reply header whose ATYP carries the real peer's own address
+/// family. An IPv6 target's reply to an IPv4 client is therefore deliverable
+/// and must count its bytes; the transparent-proxy family guard does not
+/// apply to this sink.
+#[tokio::test]
+async fn shared_source_socks5_delivers_ipv6_target_reply_to_ipv4_client() {
+    let f = Fixture::new(false, 8).await;
+    let client = f.client();
+    let target: SocketAddr = "[2001:db8::53]:53".parse().unwrap();
+    assert!(client.is_ipv4() && target.is_ipv6());
+    let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay.local_addr().unwrap();
+    let lease = f.reserve(client, target, b"to-v6");
+    let attachment = f.attach(client, target, None).await;
+    let (endpoint, mut driver) = f
+        .install_with_reply_socket(
+            lease,
+            attachment,
+            client,
+            target,
+            target,
+            DriverReplySocket::Socks5(Arc::clone(&relay)),
+        )
+        .await;
+    driver.wait_first_ack().await.unwrap();
+    let transport = f.transport();
+    let payload = b"v6-reply";
+    transport.reply(target, payload);
+
+    let mut expected = vec![0u8, 0, 0, 0x04];
+    expected.extend_from_slice(&[
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53,
+    ]);
+    expected.extend_from_slice(&53u16.to_be_bytes());
+    expected.extend_from_slice(payload);
+    let mut buf = [0u8; 64];
+    let (n, source) = tokio::time::timeout(TEST_TIMEOUT, f.client.recv_from(&mut buf))
+        .await
+        .expect("SOCKS5 IPv6 target reply timed out")
+        .unwrap();
+    assert_eq!(&buf[..n], expected.as_slice());
+    assert_eq!(source, relay_addr);
+    assert!(endpoint.has_reply());
+    assert_eq!(
+        endpoint.download.load(Ordering::Relaxed),
+        payload.len() as u64
+    );
+
+    drop((endpoint, driver, transport, relay));
+    f.shutdown().await;
+}
+
+/// A foreign reply through the same SOCKS5 relay sink carries its own IPv6
+/// peer in the reply header even when the client is IPv4.
+#[tokio::test]
+async fn shared_source_socks5_delivers_ipv6_foreign_reply_to_ipv4_client() {
+    let f = Fixture::new(false, 8).await;
+    let (client, target) = (f.client(), f.target(0));
+    let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay.local_addr().unwrap();
+    let lease = f.reserve(client, target, b"to-v4");
+    let attachment = f.attach(client, target, None).await;
+    let (endpoint, mut driver) = f
+        .install_with_reply_socket(
+            lease,
+            attachment,
+            client,
+            target,
+            target,
+            DriverReplySocket::Socks5(Arc::clone(&relay)),
+        )
+        .await;
+    driver.wait_first_ack().await.unwrap();
+    let transport = f.transport();
+    let foreign: SocketAddr = "[2001:db8::99]:443".parse().unwrap();
+    let payload = b"foreign-v6";
+    transport.reply(foreign, payload);
+
+    let mut expected = vec![0u8, 0, 0, 0x04];
+    expected.extend_from_slice(&[
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
+    ]);
+    expected.extend_from_slice(&443u16.to_be_bytes());
+    expected.extend_from_slice(payload);
+    let mut buf = [0u8; 64];
+    let (n, source) = tokio::time::timeout(TEST_TIMEOUT, f.client.recv_from(&mut buf))
+        .await
+        .expect("SOCKS5 IPv6 foreign reply timed out")
+        .unwrap();
+    assert_eq!(&buf[..n], expected.as_slice());
+    assert_eq!(source, relay_addr);
+    assert!(!endpoint.has_reply());
+
+    drop((endpoint, driver, transport, relay));
+    f.shutdown().await;
+}
+
+/// The transparent-proxy raw reply socket keeps the family guard: a reply
+/// whose peer family differs from the client's is still dropped and never
+/// counted as delivered.
+#[tokio::test]
+async fn shared_source_raw_reply_sink_still_drops_cross_family_reply() {
+    let f = Fixture::new(false, 8).await;
+    let (client, target) = (f.client(), f.target(0));
+    let endpoint = f.flow(0, b"first").await;
+    let transport = f.transport();
+    let mapped_peer = SocketAddr::new(
+        std::net::IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        target.port(),
+    );
+    assert!(mapped_peer.is_ipv6() && client.is_ipv4());
+    transport.reply(mapped_peer, b"cross-family");
+    no_reply(&f.client).await;
+    assert!(!endpoint.has_reply());
+    assert_eq!(endpoint.download.load(Ordering::Relaxed), 0);
+    drop((endpoint, transport));
     f.shutdown().await;
 }

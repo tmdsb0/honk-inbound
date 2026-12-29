@@ -50,12 +50,12 @@ impl AliveDialerSet {
         {
             cb(node_id, outbound, domain as u32, ipver as u32, alive);
         }
-        if !alive && should_notify() && !self.udp_sibling_explicitly_alive(node_id, domain) {
+        if !alive && should_notify() && !self.udp_sibling_explicitly_alive(node_id, domain, ipver) {
             let cb = self.death_callback.read().clone();
             if let Some(cb) = cb
                 && should_notify()
             {
-                cb(node_id, &name);
+                cb(node_id, &name, domain, ipver);
             }
         }
     }
@@ -82,21 +82,26 @@ impl AliveDialerSet {
     }
 
     /// Whether the sibling UDP domain (the one that did not just die) has
-    /// recorded, currently-alive state — the node is still carrying UDP
-    /// traffic despite this domain's death.
-    fn udp_sibling_explicitly_alive(&self, node_id: Uuid, dead: ProbeDomain) -> bool {
+    /// recorded, currently-alive state in the same address family — the node
+    /// is still carrying UDP traffic of that family despite this domain's
+    /// death. The other family never shields this family from its own death:
+    /// an alive (DnsUdp, V4) must not suppress a dead (DataUdp, V6).
+    fn udp_sibling_explicitly_alive(
+        &self,
+        node_id: Uuid,
+        dead: ProbeDomain,
+        ipver: IpVersion,
+    ) -> bool {
         let sibling = match dead {
             ProbeDomain::DataUdp => ProbeDomain::DnsUdp,
             ProbeDomain::DnsUdp => ProbeDomain::DataUdp,
             ProbeDomain::Tcp => return false,
         };
         let history = self.probe_history.read();
-        [IpVersion::V4, IpVersion::V6].into_iter().any(|v| {
-            self.is_alive_for(node_id, sibling, v)
-                && history
-                    .get(&(node_id, alive_index(sibling, v)))
-                    .is_some_and(|records| !records.is_empty())
-        })
+        self.is_alive_for(node_id, sibling, ipver)
+            && history
+                .get(&(node_id, alive_index(sibling, ipver)))
+                .is_some_and(|records| !records.is_empty())
     }
 
     #[cfg(test)]
@@ -267,9 +272,10 @@ impl AliveDialerSet {
 
     /// Report a node as unavailable due to real traffic failure.
     ///
-    /// Three consecutive traffic failures isolate the node in every domain
-    /// so transient glitches don't immediately tear down the node's alive state.
-    /// Matches Go's `Dialer.ReportUnavailable`.
+    /// Six consecutive traffic failures isolate the node in that domain and
+    /// family so transient glitches or a short burst of failed flows don't
+    /// immediately tear down live calls through the node. Matches Go's
+    /// `Dialer.ReportUnavailable` (threshold raised per deployment tuning).
     pub fn report_unavailable_traffic(&self, node_id: Uuid, domain: ProbeDomain, ipver: IpVersion) {
         // A blocked flow is policy working, not a health signal.
         if node_id == BLOCK_NODE_ID {

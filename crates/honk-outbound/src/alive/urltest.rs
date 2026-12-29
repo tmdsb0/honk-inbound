@@ -714,6 +714,12 @@ impl AliveDialerSet {
     /// group holds fixed (see [`Self::replace_selected_nodes`]) are never
     /// suspended.
     pub fn is_probe_suspended(&self, node_id: Uuid) -> bool {
+        // The built-in direct node's IPv4/IPv6 support record feeds DNS AAAA
+        // and literal-IPv6 admission decisions, so its probing never pauses
+        // with an idle group.
+        if node_id == honk_config::config::DIRECT_NODE_ID {
+            return false;
+        }
         if self.selected_nodes.read().contains(&node_id) {
             return false;
         }

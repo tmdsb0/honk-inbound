@@ -7,6 +7,7 @@ mod connection;
 pub mod dns_control;
 mod dns_listener;
 pub mod drain;
+mod flow_deadline;
 mod inbound;
 pub mod janitor;
 #[cfg(feature = "ebpf")]
@@ -164,6 +165,9 @@ pub struct ControlPlane {
     connection_tracker: Arc<ConnectionTracker>,
     tcp_flow_pins: Arc<TcpFlowPins>,
     retirement: Arc<retirement_worker::RetirementPort>,
+    /// Deadline-sorted conn-state expiry queue, fed by kernel `FlowCreated`
+    /// events; shared across runtime epochs so a reload keeps tracked flows.
+    flow_deadlines: Arc<flow_deadline::FlowDeadlineQueue>,
     /// Persistent cache (selector choices, delay samples); opened by `run()`
     /// via `init_cache_db` unless `experimental.cache_file.enabled` is false.
     cache_db: Option<Arc<crate::state::cache::CacheDb>>,
@@ -390,6 +394,22 @@ impl ControlPlane {
 
     pub fn dns_service(&self) -> crate::dns::DnsService {
         self.dns_controller.dns_service()
+    }
+
+    /// Attach the initial DNS forwarder's AAAA-capability gate to the
+    /// startup router and group-manager snapshots. Reloads build their own
+    /// forwarder with the new generation's pinned snapshots already wired.
+    pub(crate) async fn wire_dns_ipv6_gate(&self) {
+        let exempt = {
+            let guard = self.config.read().await;
+            let config: &honk_config::Config = &guard;
+            crate::dns::forwarder::ipv6_gate_exempt_domains(config)
+        };
+        let router = Arc::new(self.router.read().await.clone());
+        let group_manager = self.group_manager.read().clone();
+        self.dns_controller
+            .forwarder()
+            .set_ipv6_route_gate(router, group_manager, exempt);
     }
 
     pub(crate) fn command_sender(&self) -> mpsc::Sender<ControlCommand> {

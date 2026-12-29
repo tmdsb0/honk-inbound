@@ -552,7 +552,13 @@ async fn test_merge_subscription_nodes_full_pipeline() {
         assert_eq!(config.groups[0].nodes.len(), 4);
     }
     let registered = cp.alive_set().registered_nodes();
-    assert_eq!(registered.len(), 4);
+    assert_eq!(
+        registered.len(),
+        5,
+        "four subscription nodes plus the always-registered direct node"
+    );
+    assert!(registered.contains_key(&honk_config::config::DIRECT_NODE_ID));
+    assert!(!registered.contains_key(&honk_config::config::BLOCK_NODE_ID));
 }
 
 #[test]

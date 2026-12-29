@@ -124,6 +124,10 @@ pub(super) struct SourceOwner {
     sent: AtomicBool,
     receive_started: AtomicBool,
     has_reply: AtomicBool,
+    /// Bumped by successful sends so the receiver's idle deadline follows
+    /// last activity in either direction, not replies alone.
+    activity_epoch: AtomicU64,
+    activity_notify: Notify,
     send_gate: tokio::sync::Mutex<()>,
     next_view: AtomicU64,
     receive_notify: Notify,
@@ -183,6 +187,8 @@ impl SourceOwner {
             sent: AtomicBool::new(false),
             receive_started: AtomicBool::new(false),
             has_reply: AtomicBool::new(false),
+            activity_epoch: AtomicU64::new(0),
+            activity_notify: Notify::new(),
             receive_notify: Notify::new(),
             next_alive_report_at: AtomicI64::new(0),
             uplink_stall: UplinkStall::default(),
@@ -304,25 +310,6 @@ impl SourceOwner {
         changed
     }
 
-    fn start_retiring_without_reply(&self) -> bool {
-        let changed = {
-            let mut state = self.state.lock();
-            if state.retirement.is_some()
-                || !self.sent.load(Ordering::Acquire)
-                || self.has_reply.load(Ordering::Acquire)
-            {
-                false
-            } else {
-                state.retirement = Some(SourceRetirement::Failure(ScoreOutcome::Timeout));
-                true
-            }
-        };
-        if changed {
-            self.signal_retiring();
-        }
-        changed
-    }
-
     fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
@@ -333,9 +320,28 @@ impl SourceOwner {
         }
     }
 
+    fn note_activity(&self) {
+        self.activity_epoch.fetch_add(1, Ordering::Release);
+        self.activity_notify.notify_waiters();
+    }
+
     fn note_sent(&self) {
         self.sent.store(true, Ordering::Release);
         self.uplink_stall.admitted();
+        self.note_activity();
+    }
+
+    async fn wait_for_activity_after(&self, observed: u64) -> u64 {
+        loop {
+            let notified = self.activity_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let current = self.activity_epoch.load(Ordering::Acquire);
+            if current != observed {
+                return current;
+            }
+            notified.await;
+        }
     }
 
     pub(super) fn fail(&self, outcome: ScoreOutcome) {
@@ -401,22 +407,15 @@ impl SourceOwner {
         );
     }
 
-    fn flow_idle_expired(&self) {
-        if let Some(pool) = self.pool.upgrade()
-            && self.start_retiring_without_reply()
-        {
-            pool.finish_source_failure(self, ScoreOutcome::Timeout);
-        }
-    }
-
     fn idle_expired(&self) {
         if let Some(pool) = self.pool.upgrade() {
+            // The whole owner has been quiet for a full idle window: retire
+            // its remaining views neutrally. Idleness is not transport
+            // evidence, so this must never report the node unavailable.
             if !self.sent.load(Ordering::Acquire) {
                 pool.retire_source_neutral(self, ScoreOutcome::Cancelled);
-            } else if self.has_reply.load(Ordering::Acquire) {
-                pool.retire_replied_source(self);
             } else {
-                pool.fail_source(self, ScoreOutcome::Timeout);
+                pool.retire_source_neutral(self, ScoreOutcome::Timeout);
             }
         }
     }
@@ -661,12 +660,12 @@ impl SourceEndpoint {
         self.owner.fail(outcome);
     }
 
-    pub(super) fn uplink_stall(&self) -> &UplinkStall {
-        &self.owner.uplink_stall
+    pub(super) fn note_send_activity(&self) {
+        self.owner.note_activity();
     }
 
-    pub(super) fn flow_idle_expired(&self) {
-        self.owner.flow_idle_expired();
+    pub(super) fn uplink_stall(&self) -> &UplinkStall {
+        &self.owner.uplink_stall
     }
 }
 
@@ -744,6 +743,7 @@ async fn run_source_receiver(pool: Arc<UdpEndpointPool>, owner: Arc<SourceOwner>
 
     let reply_idle_timeout = tokio::time::sleep(REPLY_IDLE_TIMEOUT);
     tokio::pin!(reply_idle_timeout);
+    let mut activity_epoch = owner.activity_epoch.load(Ordering::Acquire);
     // Created before the first readiness check and kept across packets: a retirement
     // that publishes `ready = false` and then notifies is seen by the flag or the
     // future, without re-registering a waiter for every reply.
@@ -779,9 +779,25 @@ async fn run_source_receiver(pool: Arc<UdpEndpointPool>, owner: Arc<SourceOwner>
                             .as_mut()
                             .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
                     }
-                    SourceReplyDisposition::Delivered | SourceReplyDisposition::Observed => {}
+                    SourceReplyDisposition::DroppedLive if owner.is_ready() => {
+                        // The reply was not delivered, but it matched a live
+                        // owner (and endpoint); it still proves traffic is
+                        // flowing, so the quiet-flow deadline must not fire.
+                        reply_idle_timeout
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
+                    }
+                    SourceReplyDisposition::Delivered
+                    | SourceReplyDisposition::Observed
+                    | SourceReplyDisposition::DroppedLive => {}
                     SourceReplyDisposition::Drop => {}
                 }
+            }
+            changed = owner.wait_for_activity_after(activity_epoch) => {
+                activity_epoch = changed;
+                reply_idle_timeout
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
             }
             _ = reply_idle_timeout.as_mut() => {
                 owner.idle_expired();
@@ -901,10 +917,6 @@ impl UdpEndpointPool {
         }
     }
 
-    fn retire_replied_source(&self, owner: &SourceOwner) {
-        self.retire_source_neutral(owner, ScoreOutcome::Timeout);
-    }
-
     fn retire_interrupted_source(&self, owner: &SourceOwner) {
         self.retire_source_neutral(owner, ScoreOutcome::Cancelled);
     }
@@ -976,6 +988,9 @@ impl UdpEndpointPool {
             self.retire_if_same(key, token, generation);
         }
         if !terminal {
+            // Only a transport failure reaches here (through `fail_source`):
+            // idle expiry retires neutrally, so a quiet flow never charges
+            // the node's DataUdp health.
             owner.alive_set.report_unavailable_traffic(
                 owner.node_id,
                 honk_outbound::alive::ProbeDomain::DataUdp,

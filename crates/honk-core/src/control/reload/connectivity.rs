@@ -48,40 +48,49 @@ pub(in crate::control) fn groups_by_name(
     config.groups.iter().map(|g| (g.name.as_str(), g)).collect()
 }
 
-/// Nodes reachable through group membership or explicit finals, excluding
-/// the built-in direct/block nodes: the input to
-/// [`AliveDialerSet::sync_grouped_nodes`]. The health check only probes
-/// these; the latency sweep covers every registered node.
+/// Nodes reachable through group membership or explicit finals: the input to
+/// [`AliveDialerSet::sync_grouped_nodes`]. The health check probes these; the
+/// latency sweep covers every registered node. The built-in `direct` node is
+/// always included so its IPv4/IPv6 support record stays fresh for DNS and
+/// dial capability decisions; `block` is never probed.
 pub(in crate::control) fn grouped_node_ids(config: &Config) -> Vec<uuid::Uuid> {
     let by_name = groups_by_name(config);
     let mut ids = std::collections::BTreeSet::new();
     for group in &config.groups {
         collect_group_leaf_ids(group, config, &by_name, 0, &mut Vec::new(), &mut ids);
     }
-    ids.into_iter()
-        .filter(|id| {
-            *id != honk_config::config::DIRECT_NODE_ID && *id != honk_config::config::BLOCK_NODE_ID
-        })
-        .collect()
+    ids.insert(honk_config::config::DIRECT_NODE_ID);
+    ids.remove(&honk_config::config::BLOCK_NODE_ID);
+    ids.into_iter().collect()
 }
 
-/// Every configured node except the built-in direct/block nodes registers
-/// for health checks: the latency sweep is what keeps every panel node
-/// covered, so registration must not depend on group membership. The
-/// health-check cycle skips ungrouped nodes separately.
+/// Every configured node except the built-in `block` node registers for
+/// health checks, plus the built-in `direct` node even if a config omitted
+/// it: the latency sweep is what keeps every panel node covered, so
+/// registration must not depend on group membership. `direct` is probed
+/// through the configured check targets with its real bypass-marked egress
+/// and its results only record IPv4/IPv6 support (it is never judged dead).
 /// Returns `(NodeId, node name, address)` triples.
 pub(in crate::control) fn health_check_targets(
     config: &Config,
 ) -> Vec<(uuid::Uuid, String, String)> {
-    config
+    let mut targets: Vec<(uuid::Uuid, String, String)> = config
         .nodes
         .iter()
-        .filter(|n| {
-            n.id != honk_config::config::DIRECT_NODE_ID
-                && n.id != honk_config::config::BLOCK_NODE_ID
-        })
+        .filter(|n| n.id != honk_config::config::BLOCK_NODE_ID)
         .map(|n| (n.id, n.name.clone(), n.address.clone()))
-        .collect()
+        .collect();
+    if !targets
+        .iter()
+        .any(|(id, _, _)| *id == honk_config::config::DIRECT_NODE_ID)
+    {
+        targets.push((
+            honk_config::config::DIRECT_NODE_ID,
+            Config::BUILTIN_DIRECT_NODE.to_string(),
+            String::new(),
+        ));
+    }
+    targets
 }
 
 /// Synchronize alive-set health-check registrations with the config:

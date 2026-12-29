@@ -391,6 +391,18 @@ impl AliveDialerSet {
         {
             return false;
         }
+        // Direct's family support must survive even when native health-history
+        // retention is disabled: routing decisions read it.
+        if node == honk_config::config::DIRECT_NODE_ID
+            && required_epoch.is_none_or(|epoch| {
+                self.health_observations
+                    .read()
+                    .as_ref()
+                    .is_some_and(|retained| retained.epoch == Some(epoch))
+            })
+        {
+            self.note_direct_data_observation(&observation);
+        }
         let mut retained = self.health_observations.write();
         let Some(retained) = retained.as_mut() else {
             return false;

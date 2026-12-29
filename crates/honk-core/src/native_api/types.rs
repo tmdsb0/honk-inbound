@@ -501,7 +501,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
                 "config_revisions": config.revisions_capability(),
                 "runtime_mode": {"available":false},
             },
-            "config_validate": {"available":config.running(),"modes":["syntax","full"],"max_bytes":crate::configuration::MAX_SOURCE_BYTES,"max_sources":crate::configuration::MAX_SOURCES},
+            "config_validate": {"available":config.running(),"modes":["syntax","full"],"max_bytes":crate::configuration::MAX_SOURCE_BYTES,"max_sources":crate::configuration::MAX_SOURCES,"x-honk":{"max_body_bytes":super::security::MAX_VALIDATION_BODY_BYTES}},
             "runtime": {"available": true},
             "runtime_memory": {"available":true,"metrics":telemetry.metrics()},
             "runtime_outbounds": {"available":true},

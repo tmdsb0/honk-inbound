@@ -112,23 +112,86 @@ fn build_tproxy_tcp(addr: SocketAddr, transparent: bool) -> anyhow::Result<std::
     Ok(socket.into())
 }
 
-// A dead client is reaped after IDLE + INTERVAL * RETRIES = about an hour of silence.
-const CLIENT_KEEPALIVE_IDLE: Duration = Duration::from_secs(3600);
-#[cfg(target_os = "linux")]
-const CLIENT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
-#[cfg(target_os = "linux")]
-const CLIENT_KEEPALIVE_RETRIES: u32 = 4;
+// Client-facing sockets (TPROXY accepted sockets and mixed-listener
+// connections) share one liveness policy: keepalive detects a peer that
+// vanished without FIN/RST (radio drop, sleep, cellular handover) while
+// TCP_USER_TIMEOUT bounds how long unacknowledged data may pin a relay.
+//
+// A dead client is reaped after IDLE + INTERVAL * RETRIES = 90 s of silence.
+// A live idle client answers the probes, so long connections are untouched.
+// A SOCKS5 UDP association's control connection is the one exception: it is
+// idle by protocol, so its keepalive is cleared at the UDP ASSOCIATE handshake
+// and the association lives on its UDP traffic instead (clear_client_keepalive).
+const CLIENT_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const CLIENT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const CLIENT_KEEPALIVE_RETRIES: u32 = 3;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const CLIENT_USER_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Accepted sockets inherit these. A client that vanishes without FIN/RST
-/// otherwise pins its relay and both sockets until the upstream closes; a
-/// live idle client answers the probes, so long connections are untouched.
-fn set_client_keepalive(socket: &Socket) -> io::Result<()> {
+fn client_keepalive() -> socket2::TcpKeepalive {
     let keepalive = socket2::TcpKeepalive::new().with_time(CLIENT_KEEPALIVE_IDLE);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let keepalive = keepalive
         .with_interval(CLIENT_KEEPALIVE_INTERVAL)
         .with_retries(CLIENT_KEEPALIVE_RETRIES);
-    socket.set_tcp_keepalive(&keepalive)
+    keepalive
+}
+
+/// Accepted sockets inherit these. A client that vanishes without FIN/RST
+/// otherwise pins its relay and both sockets until the upstream closes.
+fn set_client_keepalive(socket: &Socket) -> io::Result<()> {
+    socket.set_tcp_keepalive(&client_keepalive())?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(error) = socket.set_tcp_user_timeout(Some(CLIENT_USER_TIMEOUT)) {
+        debug!(%error, "listener user timeout set failed");
+    }
+    Ok(())
+}
+
+/// Arm the client-facing liveness policy on an accepted socket.
+///
+/// Both client entrances (TPROXY accepts and mixed-listener connections) call
+/// this one function so they cannot drift apart. Listener inheritance is not
+/// enough: the policy must also reach sockets whose listener settings were
+/// created before a reload or by another path.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(in crate::control) fn arm_client_liveness(stream: &TcpStream) {
+    let sock = socket2::SockRef::from(stream);
+    if let Err(error) = sock.set_keepalive(true) {
+        debug!(%error, "client keepalive enable failed");
+        return;
+    }
+    if let Err(error) = sock.set_tcp_keepalive(&client_keepalive()) {
+        debug!(%error, "client keepalive parameters failed");
+    }
+    if let Err(error) = sock.set_tcp_user_timeout(Some(CLIENT_USER_TIMEOUT)) {
+        debug!(%error, "client user timeout set failed");
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(in crate::control) fn arm_client_liveness(_stream: &TcpStream) {}
+
+/// Switch the client liveness policy off on one socket.
+///
+/// The policy above suits a socket that carries data: any traffic refreshes
+/// the kernel's idle timer. A SOCKS5 UDP association's control connection
+/// carries none by design (RFC 1928: data on the control channel is ignored
+/// and only EOF ends the association), so a client that is perfectly alive and
+/// whose traffic all runs over UDP would be reaped after IDLE + INTERVAL *
+/// RETRIES of keepalive silence, taking the whole association and its live
+/// flows with it. Once the handshake identifies a UDP association, its own UDP
+/// traffic is the liveness evidence, so the socket's keepalive is cleared
+/// here. What still ends a vanished client: EOF/RST on the control channel
+/// terminates at once, the pool retires that client's flows on their own idle
+/// timeout, and the association's hard ceiling closes the window.
+pub(in crate::control) fn clear_client_keepalive(stream: &TcpStream) {
+    let sock = socket2::SockRef::from(stream);
+    if let Err(error) = sock.set_keepalive(false) {
+        debug!(%error, "client keepalive disable failed");
+    }
 }
 
 /// Clear the inherited bypass mark on an accepted transparent socket.

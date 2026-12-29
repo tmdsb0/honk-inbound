@@ -6,7 +6,7 @@
 
 use super::param::{ClientParam, InboundTarget, ProtoError, ReadBuffer};
 use honk_config::ListenerAuth;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 
@@ -26,9 +26,13 @@ pub(super) enum SocksRequest {
     },
     /// RFC 1928 UDP ASSOCIATE: the TCP connection becomes the control channel
     /// and stays open while datagrams flow through the UDP relay socket. The
-    /// request address is only a client hint (usually `0.0.0.0:0`), so it is
-    /// parsed and discarded; sessions are keyed by the observed peer IP.
-    UdpAssociate { user: Option<String> },
+    /// request address is a client hint of the UDP source it will send from
+    /// (usually `0.0.0.0:0`); a literal IP and nonzero port are kept as that
+    /// hint, and the caller matches it against the control peer.
+    UdpAssociate {
+        user: Option<String>,
+        hint: Option<SocketAddr>,
+    },
 }
 
 /// Fill in the target/user part of [`ClientParam`]. Returns the negotiated
@@ -95,10 +99,14 @@ pub(super) async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(SocksRequest::Connect { target, port, user })
         }
         CMD_UDP_ASSOCIATE => {
-            // `target`/`port` were consumed above solely to advance the
-            // request cursor. They are a hint, not an admission constraint.
-            let _ = (target, port);
-            Ok(SocksRequest::UdpAssociate { user })
+            // RFC 1928: request DST.ADDR/DST.PORT is the source the client
+            // expects to send datagrams from. Zero or a domain gives no
+            // usable hint; the session claims its port from data instead.
+            let hint = match target {
+                InboundTarget::Ip(ip) if port != 0 => Some(SocketAddr::new(ip, port)),
+                _ => None,
+            };
+            Ok(SocksRequest::UdpAssociate { user, hint })
         }
         _ => Err(ProtoError::Unsupported("BIND is not supported")),
     }
@@ -237,8 +245,29 @@ mod tests {
             .unwrap();
         assert!(matches!(
             negotiate(&mut rb, None, deadline()).await,
-            Ok(SocksRequest::UdpAssociate { user: None })
+            Ok(SocksRequest::UdpAssociate {
+                user: None,
+                hint: None
+            })
         ));
+    }
+
+    #[tokio::test]
+    async fn udp_associate_keeps_source_hint() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let mut rb = ReadBuffer::new(server, 16 * 1024);
+        client
+            .write_all(&[
+                0x05, 0x01, 0x00, 0x05, 0x03, 0x00, 0x01, 10, 0, 0, 7, 0x9c, 0x40,
+            ])
+            .await
+            .unwrap();
+        let Ok(SocksRequest::UdpAssociate { user: None, hint }) =
+            negotiate(&mut rb, None, deadline()).await
+        else {
+            panic!("expected UDP ASSOCIATE");
+        };
+        assert_eq!(hint, Some("10.0.0.7:40000".parse().unwrap()));
     }
 
     #[tokio::test]

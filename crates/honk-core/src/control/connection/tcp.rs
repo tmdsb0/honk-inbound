@@ -379,6 +379,21 @@ impl ControlPlaneHandle {
                 } else {
                     mode_constraint
                 };
+                // A literal IPv6 destination has no DNS answer to suppress;
+                // when the routed outbound has no usable IPv6 exit, close the
+                // connection now instead of letting the dial hang to timeout.
+                if super::routing::literal_ipv6_exit_unavailable(
+                    original_dst,
+                    &outbound_name,
+                    &generation_group_manager,
+                    ProbeDomain::Tcp,
+                ) {
+                    debug!(
+                        "Rejecting literal IPv6 TCP flow {} from {}: outbound '{}' has no IPv6 exit",
+                        original_dst, client_addr, outbound_name
+                    );
+                    return Ok(());
+                }
                 let outbound_kind =
                     crate::stats::OutboundKind::routed(&generation_group_manager, &outbound_name);
                 let outbound_guard = self.stats.track_connection(&outbound_name, outbound_kind);

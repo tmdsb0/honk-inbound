@@ -107,16 +107,18 @@ impl ControlPlane {
             )
             // Same SharedGroupManager + traffic Router cells as the data path
             // (dae: Route DNS server IP; explicit `-> tag` still forces a group).
-            .with_group_manager_snapshot(group_manager)
-            .with_traffic_router_snapshot(router),
+            .with_group_manager_snapshot(Arc::clone(&group_manager))
+            .with_traffic_router_snapshot(Arc::clone(&router)),
         );
         dns_upstream_pool.set_runtime_generation(runtime_generation)?;
+        let exempt = crate::dns::forwarder::ipv6_gate_exempt_domains(config);
         let forwarder = Arc::new(
             crate::dns::forwarder::DnsForwarder::new(
                 Arc::clone(&dns_upstream_pool) as Arc<dyn crate::dns::forwarder::DnsUpstreamPool>,
                 self.dns_controller.cache().await,
                 dns_router,
             )
+            .with_ipv6_route_gate(router, group_manager, exempt)
             .with_socket_budget(self.dns_socket_budget.clone())
             .with_configured_upstreams(&config.dns)
             .with_timeouts(

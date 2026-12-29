@@ -85,12 +85,15 @@ async fn c28_health_reload_retains_old_period_after_rejection() {
         Duration::from_secs(1),
         honk_outbound::alive::HEALTH_CYCLE_DEADLINE,
     );
-    // Drain the startup sweep's observations (both leaves at t=0) so the
-    // period below is measured between regular-cycle ticks.
+    // Drain the startup sweep's observations (both leaves plus the always
+    // probed built-in direct node at t=0) so the period below is measured
+    // between regular-cycle ticks.
+    observations.recv().await.unwrap();
     observations.recv().await.unwrap();
     observations.recv().await.unwrap();
     let first = observations.recv().await.unwrap();
-    // Both registered leaves are probed in each cycle.
+    // All registered nodes are probed in each cycle.
+    observations.recv().await.unwrap();
     observations.recv().await.unwrap();
     let mut candidate = old.clone();
     candidate.global.check_interval_secs = 60;
@@ -215,12 +218,6 @@ async fn c28_tls_rejection_retains_consumer_mode() {
 async fn c28_effectively_equal_health_inputs_remain_admissible() {
     for change in [
         |config: &mut Config| config.global.tcp_check_http_method.clear(),
-        |config: &mut Config| {
-            config
-                .global
-                .tcp_check_url
-                .push("http://127.0.0.1:1/later".into())
-        },
         |config: &mut Config| config.global.tls_implementation = "TLS".into(),
         |config: &mut Config| config.global.utls_imitate = "firefox".into(),
     ] {
@@ -239,6 +236,24 @@ async fn c28_effectively_equal_health_inputs_remain_admissible() {
     old.global.tcp_check_url.clear();
     old.global.tcp_check_http_method = "POST".into();
     assert!(cp.reload_runtime_config(old, Default::default()).await);
+}
+
+#[tokio::test]
+async fn c28_adding_a_check_target_now_requires_restart() {
+    // Every tcp_check_url entry is an active probe target, so appending one
+    // changes the probe plan and must be rejected until restart.
+    let old = health_config("http://127.0.0.1:18080/".into());
+    let cp = control_plane(old.clone());
+    let mut candidate = old.clone();
+    candidate
+        .global
+        .tcp_check_url
+        .push("http://127.0.0.1:1/later".into());
+    assert!(
+        !cp.reload_runtime_config(candidate, Default::default())
+            .await
+    );
+    assert_eq!(cp.config_handle().read().await.as_ref(), &old);
 }
 
 #[tokio::test]

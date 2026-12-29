@@ -61,10 +61,12 @@ impl AliveDialerSet {
 
     /// Probe a single node's TCP reachability.
     ///
-    /// When an HTTP prober is configured (Go: `TcpCheckOption`), this resolves
-    /// the check URL's hostname to IPs and sends an HTTP request through the
-    /// proxy node, validating the status code.
-    /// Falls back to raw TCP connect when no prober is set.
+    /// When an HTTP prober and at least one `tcp_check_url` target are
+    /// configured (Go: `TcpCheckOption`), this resolves every configured
+    /// target's hostname per address family and sends a pinned HTTP request
+    /// through the proxy node, validating the status code. A family stays
+    /// alive when any target succeeds there, recording the lowest successful
+    /// latency. Falls back to raw TCP connect when no HTTP target is set.
     pub async fn probe_node(&self, node_id: Uuid, timeout: Duration) -> bool {
         let Ok(permit) = self.acquire_health_probe() else {
             return false;
@@ -74,14 +76,23 @@ impl AliveDialerSet {
         if node_id == honk_config::config::BLOCK_NODE_ID {
             return true;
         }
-        // direct is measured against the bootstrap resolver (default
-        // 223.5.5.5:53) with a raw connect: the proxy check URL is chosen
-        // for proxied egress and is commonly unreachable over a direct
-        // connection (e.g. google-analytics from CN). The result feeds
-        // latency ranking but never the liveness verdict (see
-        // mark_unavailable_internal).
+        let registered = self.registered.read().get(&node_id).cloned();
+        let Some(registered) = registered else {
+            return false;
+        };
+        // Clone the Arc out of the lock before awaiting (parking_lot guard is !Send).
+        let prober = self.http_prober.read().clone();
+        let has_check_targets = !self.check_targets.read().is_empty();
+        if let Some(prober) = &prober
+            && has_check_targets
+        {
+            return self
+                .probe_node_http(node_id, &registered, timeout, prober, &cancel)
+                .await;
+        }
+        // direct has no server address of its own; when no HTTP check target
+        // is configured, fall back to the bootstrap resolver target via raw TCP.
         if node_id == honk_config::config::DIRECT_NODE_ID {
-            let registration = self.registered.read().get(&node_id).cloned();
             let target = self.direct_check_addr.read().clone();
             return self
                 .probe_node_tcp(
@@ -89,36 +100,28 @@ impl AliveDialerSet {
                     "direct",
                     &target,
                     timeout,
-                    registration.as_ref(),
+                    Some(&registered),
                     &cancel,
                 )
                 .await;
         }
-        let registered = self.registered.read().get(&node_id).cloned();
-        let Some(registered) = registered else {
-            return false;
-        };
-
-        // Clone the Arc out of the lock before awaiting (parking_lot guard is !Send).
-        let prober = self.http_prober.read().clone();
-        if let Some(prober) = &prober {
-            self.probe_node_http(node_id, &registered, timeout, prober, &cancel)
-                .await
-        } else {
-            self.probe_node_tcp(
-                node_id,
-                &registered.name,
-                &registered.address,
-                timeout,
-                Some(&registered),
-                &cancel,
-            )
-            .await
-        }
+        self.probe_node_tcp(
+            node_id,
+            &registered.name,
+            &registered.address,
+            timeout,
+            Some(&registered),
+            &cancel,
+        )
+        .await
     }
 
-    /// HTTP-based health check: resolves the check URL hostname, dials through
-    /// the proxy node, and validates the HTTP response status code.
+    /// HTTP-based health check: probes every configured check target per
+    /// address family with the family-pinned address resolved for that target.
+    /// Any target success marks the family usable at the minimum successful
+    /// latency; a target without an address in this family is skipped and is
+    /// not counted as a failure. Within one target, up to 3 addresses of the
+    /// family are tried and the first success ends that target's turn.
     async fn probe_node_http(
         &self,
         node_id: Uuid,
@@ -128,8 +131,8 @@ impl AliveDialerSet {
         cancel: &ProbeCancellation,
     ) -> bool {
         let node_name = registered.name.as_str();
-        let check_url = self.check_url.read().clone();
-        if check_url.is_empty() {
+        let targets = self.check_targets.read().clone();
+        if targets.is_empty() {
             return self
                 .probe_node_tcp(
                     node_id,
@@ -142,150 +145,151 @@ impl AliveDialerSet {
                 .await;
         }
 
-        let Ok(target) = honk_config::check::decode_health_http_target(&check_url) else {
-            return self
-                .probe_node_tcp(
-                    node_id,
-                    node_name,
-                    &registered.address,
-                    timeout,
-                    Some(registered),
-                    cancel,
-                )
-                .await;
-        };
-        let hostname = target.host();
-
-        // Use cached IPs from startup (Go: TcpCheckOption.Ip46).
-        // Avoids repeated DNS resolution which can fail transiently and
-        // cascade into all nodes being marked dead simultaneously.
-        // Configured dae-format literal fallbacks remain usable when DNS
-        // resolution fails or is locally refused.
-        let port = target.port();
-        let cached = self.check_url_ips.read().clone();
-        let addrs: Vec<SocketAddr> = if cached.is_empty() {
-            // Cache miss — one-time resolution via the installed resolver.
-            let resolved = self.resolve_host(hostname, port).await.unwrap_or_default();
-            let ips = Self::merge_check_addrs(resolved, &check_url, port);
-            *self.check_url_ips.write() = ips.clone();
-            ips
-        } else {
-            cached
-        };
-
-        if addrs.is_empty() {
-            tracing::debug!(
-                "Health check found no addresses for '{}' (node '{}')",
-                hostname,
-                node_name
-            );
-            return false;
-        }
-
-        // Try up to 3 addresses per family, stopping at the first success.
-        // This prevents one stale cached address from consuming a failure on
-        // every probe cycle when another address in the family still works.
-        let mut by_family: [Vec<SocketAddr>; 2] = [Vec::new(), Vec::new()];
-        for a in &addrs {
-            let idx = if a.is_ipv4() { 0 } else { 1 };
-            if by_family[idx].len() < 3 {
-                by_family[idx].push(*a);
+        // Build per-family per-target pinned candidates from the cached
+        // startup resolution. Each target contributes at most 3 addresses of
+        // the family; an absent family is skipped rather than treated as a
+        // failed target. The address is always pinned to its own URL's
+        // Host/SNI, so an IPv4 probe can never fall back to an IPv6 address.
+        let mut by_family: [Vec<Vec<(String, SocketAddr)>>; 2] = [Vec::new(), Vec::new()];
+        for target in &targets {
+            let mut per_family: [Vec<(String, SocketAddr)>; 2] = [Vec::new(), Vec::new()];
+            for a in &target.addrs {
+                let idx = if a.is_ipv4() { 0 } else { 1 };
+                if per_family[idx].len() < 3 {
+                    per_family[idx].push((target.url.clone(), *a));
+                }
+            }
+            for (idx, addrs) in per_family.into_iter().enumerate() {
+                if !addrs.is_empty() {
+                    by_family[idx].push(addrs);
+                }
             }
         }
 
         let mut any_ok = false;
-        for (idx, family_addrs) in by_family.iter().enumerate() {
+        for (idx, family_targets) in by_family.iter().enumerate() {
             let ipver = if idx == 0 {
                 IpVersion::V4
             } else {
                 IpVersion::V6
             };
-            if family_addrs.is_empty() {
-                // A check URL with no address in this family yields no
-                // evidence either way. Marking the family dead here killed
-                // (Tcp, V6) on every cycle for v4-only check URLs, wedging
-                // the group's v6 connectivity slot shut (#46).
+            if family_targets.is_empty() {
+                // No configured target has an address in this family: no
+                // evidence either way (see #46).
                 continue;
             }
 
-            let mut family_ok = false;
+            let mut best_success: Option<(Duration, Option<HealthObservation>)> = None;
             let mut family_failed = false;
             // A family whose addresses were all locally refused carries no
-            // node evidence either way; without this marker the end-of-family
-            // failure below would charge the node for a local refusal.
+            // node evidence either way.
             let mut family_refused_only = true;
-            for a in family_addrs {
-                let outcome = prober
-                    .probe_http(node_id, *a, &check_url, timeout, cancel.clone())
-                    .await;
-                if let Some(observation) = outcome.observation {
-                    self.record_health_observation(node_id, Some(registered), observation);
-                }
-                match outcome.result {
-                    HttpProbeResult::Cancelled => {
-                        if family_failed {
-                            self.apply_probe_result(
-                                node_id,
-                                Some(registered),
-                                ProbeDomain::Tcp,
-                                ipver,
-                                None,
+            let mut last_failure_observation: Option<HealthObservation> = None;
+            let mut cancelled = false;
+            'targets: for target_addrs in family_targets {
+                for (check_url, a) in target_addrs {
+                    let outcome = prober
+                        .probe_http(node_id, *a, check_url, timeout, cancel.clone())
+                        .await;
+                    match outcome.result {
+                        HttpProbeResult::Cancelled => {
+                            if let Some(observation) = outcome.observation {
+                                last_failure_observation = Some(observation);
+                            }
+                            cancelled = true;
+                            break 'targets;
+                        }
+                        HttpProbeResult::WarmSuccess(elapsed) => {
+                            tracing::debug!(
+                                "HTTP health check succeeded for node '{}' via {} ({}, {}ms)",
+                                node_name,
+                                a,
+                                check_url,
+                                elapsed.as_millis()
+                            );
+                            family_refused_only = false;
+                            let replace = best_success
+                                .as_ref()
+                                .is_none_or(|(best, _)| elapsed < *best);
+                            if replace {
+                                best_success = Some((elapsed, outcome.observation));
+                            }
+                            // First success for this target; continue with the
+                            // next target to compare latencies.
+                            continue 'targets;
+                        }
+                        HttpProbeResult::LocalRefusal(error) => {
+                            // Cancellation still aborts the probe outright; any
+                            // other local refusal only skips this address.
+                            if error == crate::proxy::PacketRejection::Cancelled {
+                                cancelled = true;
+                                break 'targets;
+                            }
+                            tracing::debug!(%error, "HTTP health probe locally refused");
+                            continue;
+                        }
+                        HttpProbeResult::SetupFailure(error) => {
+                            family_failed = true;
+                            family_refused_only = false;
+                            if let Some(observation) = outcome.observation {
+                                last_failure_observation = Some(observation);
+                            }
+                            tracing::debug!(
+                                "HTTP health check establishment failed for node '{}' via {} ({}): {}",
+                                node_name,
+                                a,
+                                check_url,
+                                error
                             );
                         }
-                        return any_ok;
-                    }
-                    HttpProbeResult::WarmSuccess(elapsed) => {
-                        tracing::debug!(
-                            "HTTP health check succeeded for node '{}' via {} ({}ms)",
-                            node_name,
-                            a,
-                            elapsed.as_millis()
-                        );
-                        self.apply_probe_result(
-                            node_id,
-                            Some(registered),
-                            ProbeDomain::Tcp,
-                            ipver,
-                            Some(elapsed),
-                        );
-                        any_ok = true;
-                        family_ok = true;
-                        family_refused_only = false;
-                        break;
-                    }
-                    HttpProbeResult::LocalRefusal(error) => {
-                        // Cancellation still aborts the probe outright; any
-                        // other local refusal only skips this address so the
-                        // remaining addresses and the other family still run.
-                        if error == crate::proxy::PacketRejection::Cancelled {
-                            return any_ok;
+                        HttpProbeResult::ExchangeFailure(error) => {
+                            family_failed = true;
+                            family_refused_only = false;
+                            if let Some(observation) = outcome.observation {
+                                last_failure_observation = Some(observation);
+                            }
+                            tracing::debug!(
+                                "HTTP health check warm exchange failed for node '{}' via {} ({}): {}",
+                                node_name,
+                                a,
+                                check_url,
+                                error
+                            );
                         }
-                        tracing::debug!(%error, "HTTP health probe locally refused");
-                        continue;
-                    }
-                    HttpProbeResult::SetupFailure(error) => {
-                        family_failed = true;
-                        family_refused_only = false;
-                        tracing::debug!(
-                            "HTTP health check establishment failed for node '{}' via {}: {}",
-                            node_name,
-                            a,
-                            error
-                        );
-                    }
-                    HttpProbeResult::ExchangeFailure(error) => {
-                        family_failed = true;
-                        family_refused_only = false;
-                        tracing::debug!(
-                            "HTTP health check warm exchange failed for node '{}' via {}: {}",
-                            node_name,
-                            a,
-                            error
-                        );
                     }
                 }
             }
-            if !family_ok && !family_refused_only {
+            if cancelled {
+                if family_failed {
+                    if let Some(observation) = last_failure_observation.take() {
+                        self.record_health_observation(node_id, Some(registered), observation);
+                    }
+                    self.apply_probe_result(
+                        node_id,
+                        Some(registered),
+                        ProbeDomain::Tcp,
+                        ipver,
+                        None,
+                    );
+                }
+                return any_ok;
+            }
+            if let Some((elapsed, observation)) = best_success {
+                if let Some(observation) = observation {
+                    self.record_health_observation(node_id, Some(registered), observation);
+                }
+                self.apply_probe_result(
+                    node_id,
+                    Some(registered),
+                    ProbeDomain::Tcp,
+                    ipver,
+                    Some(elapsed),
+                );
+                any_ok = true;
+            } else if !family_refused_only {
+                if let Some(observation) = last_failure_observation.take() {
+                    self.record_health_observation(node_id, Some(registered), observation);
+                }
                 self.apply_probe_result(node_id, Some(registered), ProbeDomain::Tcp, ipver, None);
             }
         }
@@ -294,9 +298,8 @@ impl AliveDialerSet {
             tracing::debug!("Node '{}' is alive after HTTP health check", node_name);
         } else {
             tracing::debug!(
-                "Node '{}' failed HTTP health check for '{}' through proxy endpoint {}",
+                "Node '{}' failed HTTP health check through proxy endpoint {}",
                 node_name,
-                check_url,
                 registered.address
             );
         }
@@ -630,17 +633,22 @@ impl AliveDialerSet {
     /// for Score group members with an HTTPS check URL — independently runs a
     /// real TLS-in-QUIC handshake against the check target.
     ///
-    /// DNS success marks BOTH UDP domains (DataUdp + DnsUdp, v4+v6) alive and
-    /// records the round-trip latency for URLTest ranking. When the DNS
-    /// target is unreachable but the data-path handshake succeeded, only
-    /// DnsUdp records a probe failure and DataUdp is marked alive from the
-    /// handshake — a blocked `:53` check target must not condemn a working
-    /// UDP path, because excluded nodes receive no traffic that could revive
-    /// them. Total failure records one probe failure against each domain
-    /// (probe threshold 3, exponential backoff via `mark_unavailable_internal`).
-    /// TCP state is never touched. Without an installed prober this is a
-    /// no-op returning `false`, and no state is recorded — nodes keep the
-    /// legacy TCP-fallback selection semantics (see
+    /// DNS success marks BOTH UDP domains (DataUdp + DnsUdp) alive for the
+    /// address family the DNS target actually probed, and records the
+    /// round-trip latency for URLTest ranking. A probe that ran over one
+    /// family never marks the other family alive: a V4-only check target
+    /// cannot prove V6 works, and pretending otherwise flipped V6 alive every
+    /// few seconds on nodes without IPv6 until the next V6 packet killed it.
+    /// When the DNS target is unreachable but the data-path handshake
+    /// succeeded, only DnsUdp records a probe failure (on the DNS family) and
+    /// DataUdp is marked alive from the handshake (on the data family) — a
+    /// blocked `:53` check target must not condemn a working UDP path, because
+    /// excluded nodes receive no traffic that could revive them. Total failure
+    /// records one probe failure against each domain on the family that was
+    /// actually probed (probe threshold 3, exponential backoff via
+    /// `mark_unavailable_internal`). TCP state is never touched. Without an
+    /// installed prober this is a no-op returning `false`, and no state is
+    /// recorded — nodes keep the legacy TCP-fallback selection semantics (see
     /// [`AliveDialerSet::has_udp_state`]).
     pub async fn probe_node_udp(&self, node_id: Uuid, timeout: Duration) -> bool {
         let registration = self.registered.read().get(&node_id).cloned();
@@ -694,6 +702,14 @@ impl AliveDialerSet {
                     .is_err_and(crate::proxy::is_packet_rejection)
             })
         };
+        // Only the family a signal actually probed receives its result. A
+        // `None` family means the attempt failed before a family was resolved
+        // (no probe ran against either family), which stays a node-wide
+        // verdict and covers both families.
+        let families = |family: Option<IpVersion>| match family {
+            Some(family) => vec![family],
+            None => IPVERS.to_vec(),
+        };
         match (measured(outcome.dns), measured(outcome.data_path)) {
             (Some(Ok(elapsed)), _) => {
                 tracing::debug!(
@@ -702,7 +718,7 @@ impl AliveDialerSet {
                     elapsed.as_millis()
                 );
                 for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-                    for ipver in IPVERS {
+                    for ipver in families(outcome.dns_family) {
                         self.apply_probe_result(
                             node_id,
                             registration.as_ref(),
@@ -721,7 +737,7 @@ impl AliveDialerSet {
                     data_elapsed.as_millis(),
                     dns_err
                 );
-                for ipver in IPVERS {
+                for ipver in families(outcome.dns_family) {
                     self.apply_probe_result(
                         node_id,
                         registration.as_ref(),
@@ -729,6 +745,8 @@ impl AliveDialerSet {
                         ipver,
                         None,
                     );
+                }
+                for ipver in families(outcome.data_family) {
                     self.apply_probe_result(
                         node_id,
                         registration.as_ref(),
@@ -753,21 +771,25 @@ impl AliveDialerSet {
                         err_msg
                     ),
                 }
-                for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-                    for ipver in IPVERS {
-                        self.apply_probe_result(
-                            node_id,
-                            registration.as_ref(),
-                            domain,
-                            ipver,
-                            None,
-                        );
+                let mut failed = Vec::new();
+                for ipver in families(outcome.dns_family) {
+                    failed.push((ProbeDomain::DataUdp, ipver));
+                    failed.push((ProbeDomain::DnsUdp, ipver));
+                }
+                if matches!(data_path, Some(Err(_))) {
+                    for ipver in families(outcome.data_family) {
+                        if !failed.contains(&(ProbeDomain::DataUdp, ipver)) {
+                            failed.push((ProbeDomain::DataUdp, ipver));
+                        }
                     }
+                }
+                for (domain, ipver) in failed {
+                    self.apply_probe_result(node_id, registration.as_ref(), domain, ipver, None);
                 }
                 false
             }
             (None, Some(Ok(data_elapsed))) => {
-                for ipver in IPVERS {
+                for ipver in families(outcome.data_family) {
                     self.apply_probe_result(
                         node_id,
                         registration.as_ref(),
@@ -779,7 +801,7 @@ impl AliveDialerSet {
                 true
             }
             (None, Some(Err(_))) => {
-                for ipver in IPVERS {
+                for ipver in families(outcome.data_family) {
                     self.apply_probe_result(
                         node_id,
                         registration.as_ref(),

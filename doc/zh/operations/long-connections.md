@@ -16,7 +16,7 @@ Endpoint 在 **120 s 没有回复**后退役；成功发送与 carrier keepalive
 
 已建立中继没有通用的用户态空闲超时；`global.relay_idle_timeout_secs` 无效。已接受中继在存活期间保留其内核记录。首次 EOF 后，剩余方向只在 **30 s 没有字节进展**后结束；连接/嗅探/握手期限只作用于建立阶段。
 
-Linux TCP keepalive 在面向客户端的透明 socket 上为 **空闲 3600 s / 间隔 15 s / 4 次探测**，在出站 dial 与 TCP carrier 上为 **15 s / 10 s / 3 次探测**。在线空闲对端可持续应答；探测只证明传输可达，不证明应用进展。见 [TCP 中继所有权](../design/control-plane.md#tcp-中继与-conn-state-所有权)。
+Linux TCP keepalive 在所有面向客户端的 accepted socket 上为 **空闲 60 s / 间隔 10 s / 3 次探测** 加 **120 s `TCP_USER_TIMEOUT`**（TPROXY 接受与 mixed HTTP/SOCKS 监听共用同一个 liveness arming 函数），在出站 dial 与 TCP carrier 上为 **15 s / 10 s / 3 次探测**。死掉的对端约 90 s 静默内即被发现；在线空闲对端可持续应答；探测只证明传输可达，不证明应用进展。见 [TCP 中继所有权](../design/control-plane.md#tcp-中继与-conn-state-所有权)。
 
 ## Carrier keepalive
 

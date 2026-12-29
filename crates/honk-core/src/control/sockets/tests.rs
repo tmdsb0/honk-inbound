@@ -820,8 +820,8 @@ fn reply_send_errors_about_the_destination_keep_the_socket() {
     )));
 }
 
-/// A client that vanishes without FIN/RST must not pin its relay forever:
-/// accepted sockets are probed and a silent peer is cut within hours.
+/// A client that vanishes without FIN/RST must not pin its relay for an hour:
+/// accepted sockets are probed and a silent peer is cut within minutes.
 #[cfg(target_os = "linux")]
 #[test]
 fn accepted_client_sockets_detect_a_vanished_peer() {
@@ -831,10 +831,53 @@ fn accepted_client_sockets_detect_a_vanished_peer() {
 
     let socket = socket2::SockRef::from(&accepted);
     assert!(socket.keepalive().unwrap(), "probes must be enabled");
+    assert_eq!(socket.tcp_keepalive_time().unwrap(), CLIENT_KEEPALIVE_IDLE);
+    assert_eq!(
+        socket.tcp_keepalive_interval().unwrap(),
+        CLIENT_KEEPALIVE_INTERVAL
+    );
+    assert_eq!(
+        socket.tcp_keepalive_retries().unwrap(),
+        CLIENT_KEEPALIVE_RETRIES
+    );
     let silence = socket.tcp_keepalive_time().unwrap()
         + socket.tcp_keepalive_interval().unwrap() * socket.tcp_keepalive_retries().unwrap();
     assert!(
-        silence <= std::time::Duration::from_secs(2 * 3600),
-        "a dead peer must be detected within 2 hours, got {silence:?}"
+        silence <= Duration::from_secs(120),
+        "a dead peer must be detected within two minutes, got {silence:?}"
+    );
+    assert_eq!(
+        socket.tcp_user_timeout().unwrap(),
+        Some(CLIENT_USER_TIMEOUT),
+        "unacknowledged data must be bounded too"
+    );
+}
+
+/// TPROXY accepts and mixed-listener connections share one liveness arming
+/// function: the accepted stream carries keepalive probes and a user timeout.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn arm_client_liveness_installs_the_shared_policy_on_an_accepted_stream() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (accepted, _client) = tokio::join!(
+        listener.accept(),
+        tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+    );
+    let (accepted, _) = accepted.unwrap();
+    arm_client_liveness(&accepted);
+    let socket = socket2::SockRef::from(&accepted);
+    assert!(socket.keepalive().unwrap(), "probes must be enabled");
+    assert_eq!(socket.tcp_keepalive_time().unwrap(), CLIENT_KEEPALIVE_IDLE);
+    assert_eq!(
+        socket.tcp_keepalive_interval().unwrap(),
+        CLIENT_KEEPALIVE_INTERVAL
+    );
+    assert_eq!(
+        socket.tcp_keepalive_retries().unwrap(),
+        CLIENT_KEEPALIVE_RETRIES
+    );
+    assert_eq!(
+        socket.tcp_user_timeout().unwrap(),
+        Some(CLIENT_USER_TIMEOUT)
     );
 }

@@ -7,11 +7,16 @@ pub enum DaeEventType {
     TcpConnOverflow = 2, // DAE_EVENT_TCP_CONN_OVERFLOW
     UdpDecisionTokenExhausted = 3,
     FlowExpired = 4,
+    /// A new conn-state entry incarnation was installed (or its lifetime
+    /// shortened to closing). One event per flow state change, never per
+    /// packet: userspace arms the deadline-driven expiry queue from it.
+    FlowCreated = 5,
 }
 
 const _DAE_EVENT_TYPE_SIZE: () = assert!(core::mem::size_of::<DaeEventType>() == 4);
 const _UDP_DECISION_TOKEN_EXHAUSTED_EVENT_VALUE: () =
     assert!(DaeEventType::UdpDecisionTokenExhausted as u32 == 3);
+const _FLOW_CREATED_EVENT_VALUE: () = assert!(DaeEventType::FlowCreated as u32 == 5);
 
 // Matches the C struct dae_event.
 // Total size 80 bytes, alignment 8 bytes.

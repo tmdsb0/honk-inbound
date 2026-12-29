@@ -1,6 +1,37 @@
 use super::*;
 
 #[tokio::test]
+async fn validation_accepts_a_body_above_the_default_http_limit_up_to_one_mib() {
+    let fixture = Fixture::new(Access::Admin, false).await;
+    let content = format!("routing {{ fallback: direct }}\n# {}\n", "x".repeat(70000));
+    let body = serde_json::json!({
+        "mode":"syntax",
+        "sources":[{"id":"candidate","content":content}]
+    })
+    .to_string();
+    assert!(body.len() > 65536);
+    let result = ok(fixture.validate("syntax", &content).send().await.unwrap()).await;
+    assert_eq!(result["valid"], true, "{result}");
+    let too_large = format!(
+        "{{\"mode\":\"syntax\",\"sources\":[{{\"id\":\"candidate\",\"content\":\"{}\"}}]}}",
+        "x".repeat(1048576)
+    );
+    error(
+        fixture
+            .request(Method::POST, VALIDATE)
+            .header("content-type", "application/json")
+            .body(too_large)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "request_too_large",
+    )
+    .await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn validation_is_offline_readonly_and_distinguishes_syntax_from_full_admission() {
     let fixture = Fixture::new(Access::Admin, false).await;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -16,6 +16,15 @@ pub(super) async fn execute(
         }
     }
     let context = &plan.context;
+    struct Aggregate {
+        success: Option<ProbeMeasurement>,
+        completed: bool,
+        completed_error: Option<&'static str>,
+        first_error: Option<&'static str>,
+        observed_at: SystemTime,
+        detour_source: DetourSource,
+    }
+    let mut aggregates: HashMap<usize, Aggregate> = HashMap::new();
     let mut pending = plan.attempts.iter();
     let mut running = futures::stream::FuturesUnordered::new();
     loop {
@@ -23,6 +32,7 @@ pub(super) async fn execute(
             && let Some(attempt) = pending.next()
         {
             let stop = stop.clone();
+            let candidate = &plan.candidates[attempt.candidate];
             running.push(async move {
                 if *stop.borrow() {
                     return (attempt, Err("cancelled"));
@@ -30,29 +40,88 @@ pub(super) async fn execute(
                 if Instant::now() >= deadline {
                     return (attempt, Err("deadline"));
                 }
-                let outcome = attempt_wire(state, context, attempt, deadline, stop).await;
+                let outcome =
+                    attempt_wire(state, context, candidate, attempt, deadline, stop).await;
                 (attempt, Ok(outcome))
             });
         }
         let Some((attempt, outcome)) = running.next().await else {
             break;
         };
-        let candidate = &attempt.candidate;
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(reason) => {
-                for &row in &candidate.rows {
-                    plan.result.results[row].error = Some(reason);
-                    plan.result.results[row].observed_at = timestamp(SystemTime::now());
+        let candidate_index = attempt.candidate;
+        match outcome {
+            Ok(outcome) => {
+                cleanup = cleanup.and(outcome.cleanup);
+                let entry = aggregates.entry(candidate_index).or_insert(Aggregate {
+                    success: None,
+                    completed: false,
+                    completed_error: None,
+                    first_error: None,
+                    observed_at: SystemTime::now(),
+                    detour_source: DetourSource::None,
+                });
+                if entry.first_error.is_none() {
+                    entry.first_error = outcome.error;
                 }
-                continue;
+                if let Some(sample) = outcome.sample {
+                    if entry
+                        .success
+                        .is_none_or(|best| sample.latency < best.latency)
+                    {
+                        entry.success = Some(sample);
+                    }
+                    entry.completed = true;
+                    entry.detour_source = outcome.detour_source;
+                    entry.observed_at = sample.observed_at;
+                } else if outcome.completed {
+                    entry.completed = true;
+                    if entry.completed_error.is_none() {
+                        entry.completed_error = outcome.error;
+                    }
+                    entry.detour_source = outcome.detour_source;
+                    entry.observed_at = outcome.observed_at;
+                } else if entry.success.is_none() && !entry.completed {
+                    entry.detour_source = outcome.detour_source;
+                    entry.observed_at = outcome.observed_at;
+                }
             }
+            Err(reason) => {
+                let entry = aggregates.entry(candidate_index).or_insert(Aggregate {
+                    success: None,
+                    completed: false,
+                    completed_error: None,
+                    first_error: None,
+                    observed_at: SystemTime::now(),
+                    detour_source: DetourSource::None,
+                });
+                if entry.first_error.is_none() {
+                    entry.first_error = Some(reason);
+                }
+                entry.observed_at = SystemTime::now();
+            }
+        }
+    }
+    // A candidate can have several attempts (one per global check target);
+    // publish one aggregated result per candidate/family: any success wins
+    // with the lowest successful latency, otherwise a completed failure marks
+    // the family unavailable.
+    for (candidate_index, candidate) in plan.candidates.iter().enumerate() {
+        let Some(aggregate) = aggregates.get(&candidate_index) else {
+            continue;
         };
-        cleanup = cleanup.and(outcome.cleanup);
-        let sample = outcome.sample;
-        let completed = outcome.completed;
-        let error = outcome.error;
-        let detour_source = outcome.detour_source;
+        let ticket = candidate.ticket.clone();
+        let rows = candidate.rows.clone();
+        let family = candidate.family;
+        let transport = candidate.transport;
+        let sample = aggregate.success;
+        let completed = aggregate.completed || sample.is_some();
+        let error = if sample.is_some() {
+            None
+        } else if completed {
+            aggregate.completed_error.or(aggregate.first_error)
+        } else {
+            aggregate.first_error
+        };
         let warmth = if sample.is_some() {
             if plan.context.spec.kind == Kind::Http && plan.context.spec.warmth == Warmth::Warm {
                 "warm"
@@ -62,9 +131,11 @@ pub(super) async fn execute(
         } else {
             "unknown"
         };
-        let observed_at = outcome.observed_at;
+        let observed_at = sample
+            .map(|sample| sample.observed_at)
+            .unwrap_or(aggregate.observed_at);
         let observation = HealthObservation {
-            transport: if candidate.transport == Transport::Tcp {
+            transport: if transport == Transport::Tcp {
                 HealthTransport::Tcp
             } else {
                 HealthTransport::Udp
@@ -79,7 +150,7 @@ pub(super) async fn execute(
                 Kind::Http => HealthMeasurement::HttpHeaders,
                 Kind::Dns => HealthMeasurement::DnsRoundTrip,
             },
-            ip_version: candidate.family.ip(),
+            ip_version: family.ip(),
             warmth: match warmth {
                 "cold" => HealthWarmth::Cold,
                 "warm" => HealthWarmth::Warm,
@@ -97,15 +168,15 @@ pub(super) async fn execute(
         if completed {
             record_manual_probe(
                 &state.alive_set,
-                &candidate.ticket,
+                &ticket,
                 matches!(plan.context.spec.target, Target::Group { .. }),
                 plan.context.spec.kind,
                 observation,
                 sample,
-                detour_source,
+                aggregate.detour_source,
             );
         }
-        for &index in &candidate.rows {
+        for &index in &rows {
             let row = &mut plan.result.results[index];
             let context = match &plan.context.spec.target {
                 Target::Group { group_id } => Some(GroupProbeContext {
@@ -117,7 +188,7 @@ pub(super) async fn execute(
             row.health_updated = completed
                 && state
                     .alive_set
-                    .complete_probe(&candidate.ticket, context, observation);
+                    .complete_probe(&ticket, context, observation);
             row.state = if sample.is_some() {
                 "healthy"
             } else if completed {
@@ -292,12 +363,12 @@ impl AttemptOutcome {
 async fn attempt_wire(
     state: &NativeState,
     plan: &Context,
+    candidate: &super::planning::Candidate,
     attempt: &Attempt,
     deadline: Instant,
     cancel: watch::Receiver<bool>,
 ) -> AttemptOutcome {
     let addr = attempt.addr;
-    let candidate = &attempt.candidate;
     if plan.spec.kind == Kind::TcpConnect {
         let result = bounded(deadline, cancel.clone(), async {
             let _permit = plan.registry.acquire_dial_permit().await;
@@ -371,7 +442,10 @@ async fn attempt_wire(
                 honk_outbound::urltest::measure_pinned_http_probe(
                     &runtime,
                     entry.tcp.as_ref(),
-                    plan.http.as_ref().expect("HTTP plan"),
+                    plan.destinations[attempt.target]
+                        .http
+                        .as_ref()
+                        .expect("HTTP plan"),
                     addr,
                     plan.spec.warmth == Warmth::Cold,
                     timeout,

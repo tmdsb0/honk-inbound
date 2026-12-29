@@ -270,10 +270,11 @@ pub static PKT_SCRATCH_KEY: PerCpuArray<ParsedPacket, 1> = PerCpuArray::new();
 /// `bpf_tail_call`. Slot 0 is TCP, slot 1 is UDP; the loader fills both before
 /// any interface is bound.
 ///
-/// The split exists for the 6.6 verifier only: instruction and state budgets
-/// are per loaded program, so parsing plus conntrack plus handoff in one
-/// classifier exceeded the shared 1M-insn cap, while the same work split over
-/// three loads stays far below it. No packet decision depends on the boundary.
+/// Instruction and state budgets are per loaded program, so parsing plus
+/// conntrack plus handoff in one classifier exceeds the shared 1M-insn cap on
+/// every supported kernel (measured first on 6.6 at 50777 states and now on
+/// 6.12 at 1000001 insns), while the same work split over three loads stays far
+/// below it. No packet decision depends on the boundary.
 #[btf_map]
 pub static WAN_EGRESS_TAIL: ProgramArray<2> = ProgramArray::new();
 

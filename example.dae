@@ -24,7 +24,7 @@ global {
     nfqueue_enable: true
 
     # 健康检查：TCP 用 HTTPS 探测，UDP 用 DNS 探测（经节点自身隧道）
-    tcp_check_url: 'https://www.gstatic.com/generate_204'
+    tcp_check_url: 'https://www.gstatic.com/generate_204', 'https://www.qq.com/'
     tcp_check_http_method: HEAD
     udp_check_dns: 'dns.google.com:53,8.8.8.8,2001:4860:4860::8888'
     check_interval: 30s

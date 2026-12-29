@@ -16,7 +16,7 @@ New mappings drop at the process-wide **32,768-endpoint hard cap** (both familie
 
 Established relays have no general userspace idle timeout; `global.relay_idle_timeout_secs` has no effect. Accepted relays retain their kernel records while alive. After the first EOF, the remaining direction ends only after **30 s without byte progress**; connect/sniff/handshake deadlines apply only during setup.
 
-Linux TCP keepalive uses **3600 s idle / 15 s interval / 4 probes** on client-facing transparent sockets, and **15 s / 10 s / 3 probes** on outbound dials and TCP carriers. A live idle peer can answer indefinitely; probes prove transport reachability, not application progress. See [TCP relay ownership](../design/control-plane.md#tcp-relay-and-conn-state-ownership).
+Linux TCP keepalive uses **60 s idle / 10 s interval / 3 probes** plus a **120 s `TCP_USER_TIMEOUT`** on all client-facing accepted sockets (TPROXY accepts and mixed HTTP/SOCKS listeners share one liveness arming function), and **15 s / 10 s / 3 probes** on outbound dials and TCP carriers. A dead client is detected within about 90 s of silence; a live idle peer can answer indefinitely; probes prove transport reachability, not application progress. See [TCP relay ownership](../design/control-plane.md#tcp-relay-and-conn-state-ownership).
 
 ## Carrier keepalives
 

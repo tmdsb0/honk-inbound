@@ -814,12 +814,12 @@ fn datapath_observation_crosschecks_program_hook_root_and_admission() {
         )
         .unwrap();
         let before = backend.observe_datapath();
-        // The routing fixture preloads the two WAN egress tail programs so
-        // a generated policy can freplace into them before any hook exists.
-        // `observe_datapath` marks `programs` Verified as soon as a single
-        // program is loaded, so that coarse flag cannot distinguish this state
-        // from a fully loaded backend. Assert the exact preloaded set instead:
-        // the two tail programs and no interface classifier.
+        // The routing fixture preloads the two WAN egress tail programs so a
+        // generated policy can freplace into their entry classifiers before any
+        // hook exists. `observe_datapath` marks `programs` Verified as soon as a
+        // single program is loaded, so that coarse flag cannot distinguish this
+        // state from a fully loaded backend. Assert the exact preloaded set
+        // instead: the two tail programs and no interface classifier.
         assert_eq!(before.programs, DatapathCheck::Verified);
         assert_eq!(before.loaded_programs.len(), 2);
         for name in ["wan_egress_tcp_tail", "wan_egress_udp_tail"] {
