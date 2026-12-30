@@ -144,7 +144,7 @@ pub(crate) enum CacheAccess {
     Bypass,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResolveOptions {
     pub(crate) cache: CacheAccess,
     pub(crate) forced_upstream: Option<super::planner::UpstreamTag>,
@@ -152,6 +152,21 @@ pub(crate) struct ResolveOptions {
     /// which may requery through a proxy whose own dial would need this very
     /// lookup, and family preference, which its caller applies itself.
     pub(crate) node_host: bool,
+    /// Whether transparent Fake-IP synthesis/rewrite may apply. The sibling
+    /// probes (`sibling()`) always clear it so internal family checks see the
+    /// real upstream answer, never a synthetic address.
+    pub(crate) enable_fake_ip: bool,
+}
+
+impl Default for ResolveOptions {
+    fn default() -> Self {
+        Self {
+            cache: CacheAccess::Normal,
+            forced_upstream: None,
+            node_host: false,
+            enable_fake_ip: true,
+        }
+    }
 }
 
 impl ResolveOptions {
@@ -164,6 +179,8 @@ impl ResolveOptions {
             },
             forced_upstream: self.forced_upstream.clone(),
             node_host: self.node_host,
+            // Sibling family probes must observe the real upstream answer.
+            enable_fake_ip: false,
         }
     }
 }
@@ -196,6 +213,8 @@ pub struct DnsForwarder {
     /// Optional AAAA-by-routed-exit-capability gate. `None` preserves the
     /// historical behavior (no routing-aware AAAA filtering).
     pub(crate) ipv6_route_gate: Arc<parking_lot::RwLock<Option<Ipv6RouteGate>>>,
+    /// Shared three-state Fake-IP synthetic table (reload-stable).
+    fake_ip_table: Arc<super::fake_ip::SyntheticIpTable>,
     /// Precomputed node-host policy decisions for this generation, including
     /// indexed hosts declined by every `subtag()` rule; empty without one.
     pub(crate) node_host_upstreams: Arc<HashMap<String, Option<String>>>,
@@ -231,6 +250,7 @@ impl DnsForwarder {
             stale_reply_ttl: 30,
             policy_id: None,
             ipv6_route_gate: Arc::new(parking_lot::RwLock::new(None)),
+            fake_ip_table: Arc::new(super::fake_ip::SyntheticIpTable::disabled()),
             node_host_upstreams: Arc::default(),
             query_timeout: Duration::from_secs(5),
             dial_timeout: Duration::from_secs(10),
@@ -250,6 +270,20 @@ impl DnsForwarder {
 
     pub(crate) fn socket_budget(&self) -> &super::transport::DnsSocketBudget {
         &self.socket_budget
+    }
+
+    /// Install the shared Fake-IP synthetic table used by transparent client
+    /// queries. The table owns the effective mode/range/TTL, so a reload that
+    /// calls `SyntheticIpTable::reconfigure` takes effect immediately.
+    pub fn with_fake_ip_table(mut self, table: Arc<super::fake_ip::SyntheticIpTable>) -> Self {
+        self.fake_ip_table = table;
+        self
+    }
+
+    /// The shared Fake-IP table (the control plane restores transparent
+    /// destinations from the same instance).
+    pub fn synthetic_ip_table(&self) -> Arc<super::fake_ip::SyntheticIpTable> {
+        Arc::clone(&self.fake_ip_table)
     }
 
     /// Set the IP-version strategy used for DNS responses.
@@ -465,6 +499,7 @@ impl DnsForwarder {
             stale_reply_ttl: self.stale_reply_ttl,
             policy_id: self.policy_id.clone(),
             ipv6_route_gate: Arc::clone(&self.ipv6_route_gate),
+            fake_ip_table: Arc::clone(&self.fake_ip_table),
             node_host_upstreams: Arc::clone(&self.node_host_upstreams),
             query_timeout: self.query_timeout,
             dial_timeout: self.dial_timeout,
@@ -592,6 +627,207 @@ mod message {
                 _ => unreachable!(),
             }),
             _ => true,
+        }
+    }
+}
+mod fake_ip_gate {
+    use std::net::IpAddr;
+
+    use bytes::Bytes;
+    use honk_config::dns::FakeIpMode;
+    use honk_outbound::alive::{IpVersion, ProbeDomain};
+
+    use super::response::{make_address_response, response_has_family_ips};
+    use super::{
+        DnsForwardError, DnsForwarder, ResolveMode, ResolveOptions, answer_has_family_address,
+        extract_answer_ips,
+    };
+    use crate::dns::engine::PreparedQuery;
+    use crate::dns::query::DnsRequestMeta;
+    use crate::dns::wire::rewrite_a_records;
+
+    impl DnsForwarder {
+        /// Effective Fake-IP settings for this query, or `None` when the hook
+        /// must leave the response untouched: disabled table, non-transparent
+        /// query (no `original_dst`), node-host lookup, or a sibling probe.
+        fn fake_ip_hook(
+            &self,
+            metadata: DnsRequestMeta,
+            options: &ResolveOptions,
+        ) -> Option<(FakeIpMode, u32)> {
+            if options.node_host || !options.enable_fake_ip {
+                return None;
+            }
+            metadata.original_dst()?;
+            let settings = self.fake_ip_table.settings();
+            settings
+                .mode
+                .is_enabled()
+                .then_some((settings.mode, settings.ttl.max(1)))
+        }
+
+        /// Whether the routed outbound for `domain` reports a live IPv6 exit.
+        /// No gate installed means capability cannot be confirmed, so `ipv6`
+        /// mode stays conservative and refuses to synthesize.
+        fn fake_ipv6_exit_alive(&self, domain: &str) -> bool {
+            let gate = self.ipv6_route_gate.read();
+            let Some(gate) = gate.as_ref() else {
+                return false;
+            };
+            let outbound = gate.router.route_domain(domain);
+            gate.group_manager
+                .outbound_has_alive_family(outbound, ProbeDomain::Tcp, IpVersion::V6)
+        }
+
+        /// Issue the `AAAA` sibling through the normal pipeline with Fake-IP
+        /// disabled. Policy (request reject, `ipv4_only`, `prefer_ipv4`) and
+        /// the IPv6 exit gate all apply, so a suppressed or rejected AAAA
+        /// never yields a synthetic address. Returns the first usable IPv6
+        /// address so the mapping can record the real target.
+        async fn fake_ip_aaaa_address(
+            &self,
+            raw_query: &[u8],
+            prepared: &PreparedQuery,
+            metadata: DnsRequestMeta,
+            mode: ResolveMode,
+            options: &ResolveOptions,
+        ) -> Option<IpAddr> {
+            let query = prepared.query();
+            let offsets = query.question_offsets()?;
+            let qtype_start = offsets.end().checked_sub(4)?;
+            let mut sibling_query = raw_query.to_vec();
+            let field = sibling_query.get_mut(qtype_start..qtype_start + 2)?;
+            field.copy_from_slice(&28u16.to_be_bytes());
+            let sibling_options = options.sibling();
+            let sibling = Box::pin(self.resolve_inner(
+                &sibling_query,
+                metadata,
+                query.ingress(),
+                &sibling_options,
+                mode,
+                None,
+            ));
+            crate::observe::scope_pin!(sibling);
+            let sibling =
+                crate::observe::flows::dns::scope_purpose("fake_ip_family_probe", sibling);
+            match sibling.await {
+                Ok(outcome) => extract_answer_ips(outcome.rendered())
+                    .into_iter()
+                    .find(|ip| ip.is_ipv6()),
+                Err(_) => None,
+            }
+        }
+
+        /// Three-state Fake-IP rewrite applied after `cache::store` (the cache
+        /// keeps the real upstream answer) and before preference/exit gates.
+        ///
+        /// Returns the rewritten wire when a synthetic `A` answer was produced.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) async fn apply_fake_ip_response(
+            &self,
+            raw_query: &[u8],
+            prepared: &PreparedQuery,
+            response: &[u8],
+            metadata: DnsRequestMeta,
+            mode: ResolveMode,
+            options: &ResolveOptions,
+        ) -> Result<Option<Vec<u8>>, DnsForwardError> {
+            let Some((fake_mode, ttl)) = self.fake_ip_hook(metadata, options) else {
+                return Ok(None);
+            };
+            if prepared.qtype() != 1 {
+                return Ok(None);
+            }
+            // Only NOERROR answers participate; NXDOMAIN/SERVFAIL/rejects stay.
+            if response.get(3).copied().unwrap_or_default() & 0x0f != 0 {
+                return Ok(None);
+            }
+            if crate::dns::response::is_truncated(response) {
+                return Ok(None);
+            }
+            let domain = prepared.domain().to_string();
+            if response_has_family_ips(response, 1) {
+                // A exists: `ipv6` mode leaves the real answer untouched; `all`
+                // mode redirects every client A answer to a synthetic address.
+                if fake_mode != FakeIpMode::All {
+                    return Ok(None);
+                }
+                let real_ip = extract_answer_ips(response)
+                    .into_iter()
+                    .find(|ip| ip.is_ipv4());
+                let Some(fake) = self.fake_ip_table.allocate_with_real_ip(&domain, real_ip) else {
+                    return Ok(None);
+                };
+                let mut rewritten = response.to_vec();
+                if !rewrite_a_records(&mut rewritten, fake, ttl) {
+                    return Ok(None);
+                }
+                tracing::debug!(%domain, %fake, ?real_ip, "DNS Fake-IP: rewrote A answer");
+                return Ok(Some(rewritten));
+            }
+            // No A record: synthesize only when the name really has usable
+            // AAAA records (policy and the IPv6 exit gate already applied).
+            if fake_mode == FakeIpMode::Ipv6 && !self.fake_ipv6_exit_alive(&domain) {
+                return Ok(None);
+            }
+            let Some(real_ip) = self
+                .fake_ip_aaaa_address(raw_query, prepared, metadata, mode, options)
+                .await
+            else {
+                return Ok(None);
+            };
+            let Some(fake) = self
+                .fake_ip_table
+                .allocate_with_real_ip(&domain, Some(real_ip))
+            else {
+                return Ok(None);
+            };
+            tracing::debug!(%domain, %fake, %real_ip, "DNS Fake-IP: synthesized A answer for AAAA-only name");
+            Ok(Some(make_address_response(
+                raw_query,
+                prepared.query(),
+                &[IpAddr::V4(fake)],
+                ttl,
+            )))
+        }
+
+        /// Synchronous Fake-IP rewrite for cached/stale responses. The cache
+        /// stores real addresses, so an `all`-mode client A query must have its
+        /// cached A records replaced on the way out as well.
+        pub(crate) fn apply_fake_ip_cached(
+            &self,
+            qtype: u16,
+            domain: Option<&str>,
+            metadata: DnsRequestMeta,
+            options: &ResolveOptions,
+            response: Bytes,
+        ) -> Bytes {
+            let Some((fake_mode, ttl)) = self.fake_ip_hook(metadata, options) else {
+                return response;
+            };
+            if qtype != 1 || fake_mode != FakeIpMode::All {
+                return response;
+            }
+            let Some(domain) = domain else {
+                return response;
+            };
+            if !answer_has_family_address(1, &response) {
+                return response;
+            }
+            // The cached answer carries the real upstream address; refresh the
+            // mapping's recorded real IP from it.
+            let real_ip = extract_answer_ips(&response)
+                .into_iter()
+                .find(|ip| ip.is_ipv4());
+            let Some(fake) = self.fake_ip_table.allocate_with_real_ip(domain, real_ip) else {
+                return response;
+            };
+            let mut rewritten = response.to_vec();
+            if rewrite_a_records(&mut rewritten, fake, ttl) {
+                Bytes::from(rewritten)
+            } else {
+                response
+            }
         }
     }
 }

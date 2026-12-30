@@ -416,6 +416,7 @@ async fn resolve_claimed(
         cache: CacheAccess::Bypass,
         forced_upstream: Some(UpstreamTag::new(upstream)?),
         node_host: true,
+        enable_fake_ip: false,
     };
     let mut operation = service.operation();
     let mut responses =

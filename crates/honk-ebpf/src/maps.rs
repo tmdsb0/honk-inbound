@@ -62,6 +62,20 @@ pub fn datapath_ready() -> bool {
 #[btf_map]
 pub static DATAPATH_FLAGS_MAP: Array<u32, 1, 0> = Array::new();
 
+/// Runtime Fake-IP IPv4 range written by the control plane, packed in one
+/// `u64`: the high 32 bits hold the host-order range base, the low 32 bits
+/// the prefix length (`0` disables the datapath Fake-IP interception when
+/// `dns.fake_ip` is `off`). A single entry keeps the datapath hook to one
+/// map lookup and one stack slot on the 6.6 stack budget.
+#[btf_map]
+pub static FAKE_IPV4_RANGE_MAP: Array<u64, 1, 0> = Array::new();
+
+#[inline(always)]
+pub fn fake_ipv4_range() -> (u32, u32) {
+    let packed = FAKE_IPV4_RANGE_MAP.get(0).copied().unwrap_or(0);
+    ((packed >> 32) as u32, packed as u32)
+}
+
 /// Route-time offload policy is cached per flow; UDP staging paths re-read
 /// only the enabled/readiness fence before publishing an exact pending mark.
 #[inline(always)]

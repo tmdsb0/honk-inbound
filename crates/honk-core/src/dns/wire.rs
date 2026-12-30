@@ -114,6 +114,47 @@ pub(crate) fn extract_ips_with_ttl_bounded(response: &[u8], limit: usize) -> Vec
     out
 }
 
+/// Overwrite every `A` answer record's address with `fake` and its TTL with
+/// `ttl`, in place (record lengths do not change). Returns `true` when at
+/// least one `A` record was rewritten; CNAME and other records are preserved.
+pub(crate) fn rewrite_a_records(response: &mut [u8], fake: std::net::Ipv4Addr, ttl: u32) -> bool {
+    if response.len() < 12 {
+        return false;
+    }
+    let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;
+    let ancount = u16::from_be_bytes([response[6], response[7]]) as usize;
+    let mut pos = 12;
+    for _ in 0..qdcount {
+        if !skip_dns_name(response, &mut pos) {
+            return false;
+        }
+        pos = pos.saturating_add(4);
+        if pos > response.len() {
+            return false;
+        }
+    }
+    let mut rewritten = false;
+    let octets = fake.octets();
+    for _ in 0..ancount {
+        if !skip_dns_name(response, &mut pos) || pos + 10 > response.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([response[pos], response[pos + 1]]);
+        let rdlength = u16::from_be_bytes([response[pos + 8], response[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlength > response.len() {
+            break;
+        }
+        if rtype == 1 && rdlength == 4 {
+            response[pos - 6..pos - 2].copy_from_slice(&ttl.to_be_bytes());
+            response[pos..pos + 4].copy_from_slice(&octets);
+            rewritten = true;
+        }
+        pos += rdlength;
+    }
+    rewritten
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +269,36 @@ mod tests {
         let mut resp = make_response(1, &[1, 2, 3, 4], 60);
         resp.truncate(resp.len() - 2);
         assert!(extract_ips_from_dns_response(&resp).is_empty());
+    }
+
+    #[test]
+    fn rewrite_a_records_replaces_only_a_records_and_keeps_length() {
+        use std::net::Ipv4Addr;
+        // A response with one CNAME + one A record, as built by a CDN answer.
+        let mut resp = vec![
+            0x00, 0x00, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+            // question: a.example A IN
+            0x01, b'a', 0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x00, 0x00, 0x01, 0x00,
+            0x01, // answer 1: CNAME cdn.example. ttl 300
+            0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x06, 0x03, b'c',
+            b'd', b'n', 0xc0, 0x0e, // answer 2: A 198.51.100.7 ttl 300
+            0xc0, 0x2d, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x04, 198, 51, 100,
+            7,
+        ];
+        let original_len = resp.len();
+        assert!(rewrite_a_records(
+            &mut resp,
+            Ipv4Addr::new(198, 18, 0, 9),
+            45
+        ));
+        assert_eq!(resp.len(), original_len);
+        let ips = extract_ips_with_ttl(&resp);
+        assert_eq!(ips, vec![(IpAddr::from([198, 18, 0, 9]), 45)]);
+        // Idempotent when no A record remains for a different type.
+        assert!(!rewrite_a_records(
+            &mut resp[..12],
+            Ipv4Addr::new(198, 18, 0, 9),
+            45
+        ));
     }
 }

@@ -1275,12 +1275,15 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         &dns_router.geo_fingerprint(),
     )?;
     let hosts_snapshot = hosts_sources.parse()?;
+    let synthetic_ip_table =
+        std::sync::Arc::new(dns::fake_ip::SyntheticIpTable::from_config(&config.dns));
     let dns_forwarder = std::sync::Arc::new(
         dns::forwarder::DnsForwarder::new(
             dns_upstream_pool.clone() as std::sync::Arc<dyn dns::forwarder::DnsUpstreamPool>,
             dns_cache,
             dns_router,
         )
+        .with_fake_ip_table(synthetic_ip_table)
         .with_socket_budget(dns_socket_budget)
         .with_configured_upstreams(&config.dns)
         .with_timeouts(
@@ -1478,6 +1481,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                     router: control_plane.traffic_router(),
                     log_handle: clash_log_handle.clone(),
                     dns_service: control_plane.dns_service(),
+                    synthetic_ip_table: control_plane.synthetic_ip_table(),
                     stream_samplers,
                 });
                 tokio::spawn(clash_api::serve(state, listen));

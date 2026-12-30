@@ -760,12 +760,9 @@ impl Drop for EphemeralRuntimeGuard {
 
 /// Full node-config equality for runtime reuse across generations, ignoring
 /// the parse-time `created_at`/`updated_at` stamps (metadata, not dial
-/// configuration).
+/// configuration) and the nominal port of a hopping node.
 fn same_node_config(a: &Node, b: &Node) -> bool {
-    let mut a = a.clone();
-    a.created_at = b.created_at;
-    a.updated_at = b.updated_at;
-    &a == b
+    a.semantic_eq(b)
 }
 
 /// Registry build/validation errors. A failure here aborts the reload

@@ -426,10 +426,26 @@ impl ControlPlane {
         let reuse_routing_state = routing_state_reusable(&current_config, &new_config)
             && current_router.geo_fingerprint() == traffic_geo_fingerprint;
         // Build the candidate completely before mutating live state. Network lists
-        // the live traffic router already holds keep its matchers, even when only
-        // the DNS router rebuilds.
+        // and geosite selectors the live traffic and DNS routers already hold keep
+        // their matchers, even when only one of the two rebuilds.
         let mut shared = crate::routing::SharedMatchers::default();
         shared.offer(current_router.ip_matchers());
+        shared.offer_geoip(
+            current_router.geoip_source_key(),
+            current_router.geoip_bindings(),
+        );
+        shared.offer_geoip(
+            current_dns_router.geoip_source_key(),
+            current_dns_router.geoip_bindings(),
+        );
+        shared.offer_geosite(
+            current_router.geosite_source_key(),
+            current_router.geosite_bindings(),
+        );
+        shared.offer_geosite(
+            current_dns_router.geosite_source_key(),
+            current_dns_router.geosite_bindings(),
+        );
         let new_router = if reuse_routing_state {
             current_router
         } else {
@@ -797,6 +813,14 @@ impl ControlPlane {
                 publication.commit();
                 *router_guard = new_router;
                 crate::ebpf::record_pname_routing(&router_guard, &**ebpf, &self.degradations);
+                // Fake-IP settings live on the shared table: apply the committed
+                // mode/range/TTL and republish the datapath range atomically
+                // with the config swap.
+                self.synthetic_ip_table.reconfigure(&new_config.dns);
+                let (fake_base, fake_prefix) = self.synthetic_ip_table.ebpf_range();
+                if let Err(error) = ebpf.set_fake_ipv4_range(fake_base, fake_prefix) {
+                    warn!(%error, "Failed to publish Fake-IP range to eBPF after reload");
+                }
                 *config_guard = Arc::new(new_config);
                 match &self.quic_score_target {
                     Some(target) => {

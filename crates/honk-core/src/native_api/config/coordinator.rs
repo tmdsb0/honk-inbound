@@ -760,7 +760,7 @@ fn prepared(
     let update = SourceUpdate {
         sources: validated.sources,
         dependencies: validated.dependencies,
-        geo_sources: None,
+        geo_sources: validated.geo_sources,
     };
     (validated.config, update, diagnostics, committed)
 }

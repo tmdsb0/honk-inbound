@@ -18,7 +18,7 @@ impl CapturedConfig {
         );
         self.dependencies.sort_unstable();
         self.geo = geo;
-        self.retain_geo = true;
+        self.geo_from_assets = true;
         Ok(self)
     }
 
@@ -28,7 +28,7 @@ impl CapturedConfig {
             sources,
             dependencies,
             geo,
-            retain_geo,
+            geo_from_assets,
             hosts,
             ech_paths,
             dependency_root,
@@ -42,14 +42,18 @@ impl CapturedConfig {
         let hosts = hosts
             .parse()
             .map_err(|cause| dependency_error(source, "dns", cause))?;
-        let router = Router::from_config_with_geo_sources(&config.routing, &geo).map_err(|_| {
-            error(
-                source,
-                "routing",
-                "invalid-routing-config",
-                "routing configuration cannot be compiled",
-            )
-        })?;
+        // One matcher pool serves both routers, so their shared geosite
+        // selectors compile to a single matcher during validation too.
+        let mut shared = SharedMatchers::default();
+        let router =
+            Router::from_config_sharing(&config.routing, &geo, &mut shared).map_err(|_| {
+                error(
+                    source,
+                    "routing",
+                    "invalid-routing-config",
+                    "routing configuration cannot be compiled",
+                )
+            })?;
         ControlPlane::compile_routing_plan(&config, &router).map_err(|_| {
             error(
                 source,
@@ -58,7 +62,7 @@ impl CapturedConfig {
                 "routing configuration cannot be compiled",
             )
         })?;
-        DnsRouter::new_with_geo_sources(&config.dns, &geo).map_err(|_| {
+        DnsRouter::new_sharing(&config.dns, &geo, &mut shared).map_err(|_| {
             error(
                 source,
                 "dns",
@@ -83,7 +87,11 @@ impl CapturedConfig {
             config,
             sources,
             dependencies,
-            geo_sources: retain_geo.then_some(geo),
+            // The validated geo bytes travel with the candidate: the reload
+            // transaction reuses them instead of reading and hashing the
+            // multi-megabyte asset files a second time.
+            geo_sources: Some(geo),
+            geo_from_assets,
             ech_paths,
             dependency_root,
         })
@@ -140,13 +148,19 @@ impl ValidatedConfig {
         }
         let requirements = GeoRequirements::for_traffic(&self.config.routing.rules)
             .union(&DnsRouter::geo_requirements(&self.config.dns));
-        let mut dependencies = if let Some(geo) = &self.geo_sources {
-            geo_dependencies(geo, &requirements)?
+        let mut dependencies = if self.geo_from_assets {
+            geo_dependencies(
+                self.geo_sources
+                    .as_ref()
+                    .expect("an asset overlay retains its geo bytes"),
+                &requirements,
+            )?
         } else {
-            GeoSourceSet::capture_for_admission(&requirements, data_dir, |kind, path| {
-                capture.path(path, true, DependencyReader::Geo(kind))
-            })?;
-            Vec::new()
+            // The validated bytes stay in `geo_sources` for the reload; hash
+            // the files again in place without keeping a second copy, so a
+            // replacement between validation and commit is still a conflict.
+            let snapshots = GeoSourceSet::capture_snapshots_for_admission(&requirements, data_dir)?;
+            geo_dependency_snapshots(&snapshots)?
         };
         for (index, path) in self.config.dns.hosts.iter().enumerate() {
             capture.text(path, DependencyReader::Hosts(index, path.clone()))?;

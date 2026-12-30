@@ -3781,3 +3781,51 @@ mod group_detour {
         );
     }
 }
+
+#[test]
+fn test_parse_dns_fake_ip_defaults_and_values() {
+    use crate::dns::FakeIpMode;
+
+    let defaults = parse_dae_config("dns {\n}\n").unwrap();
+    assert_eq!(defaults.dns.fake_ip, FakeIpMode::Off);
+    assert_eq!(defaults.dns.fake_ip_range, "198.18.0.0/16");
+    assert_eq!(defaults.dns.fake_ip_ttl, 60);
+
+    for (text, mode) in [
+        ("off", FakeIpMode::Off),
+        ("ipv6", FakeIpMode::Ipv6),
+        ("all", FakeIpMode::All),
+    ] {
+        let config = parse_dae_config(&format!("dns {{\n    fake_ip: {text}\n}}\n")).unwrap();
+        assert_eq!(config.dns.fake_ip, mode, "{text}");
+    }
+
+    let custom = parse_dae_config(
+        "dns {\n    fake_ip: ipv6\n    fake_ip_range: '198.18.0.0/16'\n    fake_ip_ttl: 30\n}\n",
+    )
+    .unwrap();
+    assert_eq!(custom.dns.fake_ip, FakeIpMode::Ipv6);
+    assert_eq!(custom.dns.fake_ip_range, "198.18.0.0/16");
+    assert_eq!(custom.dns.fake_ip_ttl, 30);
+}
+
+#[test]
+fn test_parse_dns_fake_ip_invalid_values_fall_back_leniently() {
+    use crate::dns::FakeIpMode;
+
+    let mut diagnostics = Vec::new();
+    let config = parse_dae_config_with_diagnostics(
+        "dns {\n    fake_ip: nonsense\n    fake_ip_range: 192.168.0.0/16\n    fake_ip_ttl: 0\n}\n",
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert_eq!(config.dns.fake_ip, FakeIpMode::Off);
+    assert_eq!(config.dns.fake_ip_range, "198.18.0.0/16");
+    assert_eq!(config.dns.fake_ip_ttl, 60);
+    for setting in ["dns.fake_ip", "dns.fake_ip_range", "dns.fake_ip_ttl"] {
+        assert!(
+            diagnostics.iter().any(|d| d.setting == setting),
+            "missing diagnostic for {setting}: {diagnostics:?}"
+        );
+    }
+}

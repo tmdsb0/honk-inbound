@@ -556,6 +556,13 @@ impl ControlPlane {
         let queue_ready = false;
         self.initialize_datapath_flags(epoch.listeners.nfqueue_enabled, queue_ready)
             .await?;
+        // Startup (and any post-start epoch) republishes the Fake-IP range so
+        // the datapath hook matches the table currently installed.
+        let (fake_base, fake_prefix) = self.synthetic_ip_table.ebpf_range();
+        self.ebpf
+            .write()
+            .await
+            .set_fake_ipv4_range(fake_base, fake_prefix)?;
         #[cfg(feature = "ebpf")]
         if let Some(queue) = epoch.queue.as_ref()
             && queue.sequence_ready

@@ -6,6 +6,29 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.5-rc.3] - 2026-12-29
+
+### Fixed
+
+- Geoip selectors are now keyed by the geoip asset state and normalized category code, and both the traffic and DNS routers offer their lookup tries back during a reload so a single-side rebuild reuses the other router's tries instead of keeping a second copy of every referenced category resident or expanding it again; changed `geoip.dat` bytes change the source key and force a rebuild from the new data, and equal network lists still intern as one matcher.
+- A port-hopping Hysteria2 node now derives its node ID from its canonical hop set instead of the nominal port it never dials, and runtime reuse ignores a changed nominal address/port for hopping nodes, so a subscription fetch that draws a random nominal port keeps the same node identity, group membership, and live runtime sessions.
+- Geodata updates and full configuration validation now admit a node served by two subscriptions once — the active copy wins, then the first declared provider — matching startup and reload instead of failing with a duplicate node ID.
+
+## [0.2.5-rc.2] - 2026-12-29
+
+### Added
+
+- Three-state Fake-IP for transparent clients, opt-in via `dns.fake_ip` (`off` | `ipv6` | `all`, default `off`), with `dns.fake_ip_range` (default `198.18.0.0/16`, strictly disjoint from the phone tun2socks `198.19.0.0/16` pool) and `dns.fake_ip_ttl` (default `60`). In `ipv6` mode, names with `AAAA` records but no `A` records whose routed exit has live IPv6 capability get a synthetic IPv4 `A` answer so IPv4-only LAN clients reach them over IPv4; `all` synthesizes the `A` answer for every transparent `A` query. Only transparent clients (DNS query carrying `original_dst`) are rewritten, real addresses stay in the DNS cache, policy-level IPv6 restrictions (`Ipv4Only`, `PreferIpv4`, `AAAA` reject rules) and the IPv6 exit gate stay authoritative, and `off` keeps prior behavior byte-for-byte. Transparent TCP/UDP flows to a fake address restore the domain from the table and route by domain regardless of `dial_mode` (a table miss closes/drops and never dials direct), direct dials use the resolved real target while replies keep the fake source address, fake-IP direct UDP stays in userspace, SOCKS5 UDP bypasses the table, and `POST /cache/fakeip/flush` on the Clash API clears it. The eBPF data path marks the Fake-IP range to force such flows to control-plane routing and disable direct offload.
+
+### Fixed
+
+- Reloads and config validation no longer leave tens of MB resident: the shipped binary defaults jemalloc to `background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0` (still overridable via `_RJEM_MALLOC_CONF`) so freed arena pages return to the kernel; geosite matchers are keyed by the geosite source state and reused across reloads and validation instead of rebuilt; the `GeoSourceSet` captured during candidate validation is passed through `SourceUpdate` so `geosite.dat`/`geoip.dat` are not read and hashed again; and shared `Arc<str>` domain strings replace per-build deep copies of 100k+ geosite rules. In an A/B save/validate loop the peak RSS fell from 303 MB to 110 MB and the settled RSS after two saves from 234 MB to 56 MB.
+- Fake-IP restored flows now route on the real DNS destination address instead of the synthetic one: each table entry records the real upstream or cached `A`/`AAAA` address and the routing connection info uses it, while `original_dst` stays the fake address for the reply source, NAT identity and connection id. Without this a rule such as `dip(geoip: private) -> direct(must)` matched the synthetic `198.18.0.0/16` range (inside `geoip: private`) and sent every Fake-IP flow to `direct`. A mapping with no recorded real address is resolved before routing and dropped if that fails, and restored Fake-IP flows record `dns_mapping` as their `domain_source`.
+
+### Internal
+
+- The 6.6 eBPF verifier 512-byte combined-call-stack limit is respected by packing the Fake-IP range base and prefix into one `u64` map slot and not carrying a Fake-IP flag across calls.
+
 ## [0.2.5-rc.1] - 2026-12-28
 
 ### Added
@@ -516,7 +539,9 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.1...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.3...HEAD
+[0.2.5-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.2...v0.2.5-rc.3
+[0.2.5-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.1...v0.2.5-rc.2
 [0.2.5-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.4...v0.2.5-rc.1
 [0.2.4]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.3...v0.2.4
 [0.2.4-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.4-rc.2...v0.2.4-rc.3

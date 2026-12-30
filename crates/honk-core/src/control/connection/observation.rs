@@ -371,6 +371,14 @@ impl ConnectionObservation {
         self.sniffed(domain, domain.map(|_| DomainSource::DnsMapping), handoff);
     }
 
+    /// Record a domain restored from the Fake-IP synthetic table. The
+    /// synthetic answer is a DNS-provided name-to-address mapping, so it
+    /// reports the same `dns_mapping` source as a SOCKS5 header domain (not
+    /// sniffer evidence).
+    pub(super) fn fake_ip_domain(&self, domain: Option<&str>, handoff: Option<&HandoffResult>) {
+        self.sniffed(domain, domain.map(|_| DomainSource::DnsMapping), handoff);
+    }
+
     fn sniffed(
         &self,
         domain: Option<&str>,

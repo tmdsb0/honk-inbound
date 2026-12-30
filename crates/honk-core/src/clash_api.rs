@@ -110,6 +110,8 @@ pub struct ClashState {
     /// Active-level handle for the Clash API tracing layer.
     pub log_handle: logs::ClashLogHandle,
     pub dns_service: crate::dns::DnsService,
+    /// Shared three-state Fake-IP table (flushed by `/cache/fakeip/flush`).
+    pub synthetic_ip_table: Arc<crate::dns::fake_ip::SyntheticIpTable>,
     /// Shared lazy samplers for high-fanout websocket/HTTP streams.
     pub stream_samplers: Arc<StreamSamplers>,
 }
@@ -1739,8 +1741,11 @@ async fn get_dns_query(
     }
 }
 
-/// Nothing persists FakeIP mappings, so there is nothing to flush.
-async fn flush_fakeip() -> StatusCode {
+/// Drops every in-memory Fake-IP mapping. Subsequent lookups for an
+/// already-issued synthetic address miss and are fast-rejected until the
+/// client re-queries DNS.
+async fn flush_fakeip(State(s): State<Arc<ClashState>>) -> StatusCode {
+    s.synthetic_ip_table.flush();
     StatusCode::NO_CONTENT
 }
 

@@ -119,6 +119,7 @@ impl ControlPlane {
                 dns_router,
             )
             .with_ipv6_route_gate(router, group_manager, exempt)
+            .with_fake_ip_table(Arc::clone(&self.synthetic_ip_table))
             .with_socket_budget(self.dns_socket_budget.clone())
             .with_configured_upstreams(&config.dns)
             .with_timeouts(

@@ -468,6 +468,7 @@ mod asis_transport;
 mod cache_routing;
 #[cfg(feature = "native-api")]
 mod diagnostic;
+mod fake_ip;
 mod family_and_failures;
 mod ipv6_gate;
 mod rule_pipeline;

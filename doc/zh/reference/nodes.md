@@ -53,6 +53,8 @@ VMess JSON 的 `ps` 备注缺失或为空时，先使用 `vmess-{host}` 通过�
 protocol|host|port|credential-fingerprint|dial-shape
 ```
 
+启用端口跳跃的 Hysteria2 节点会用跳跃端口集合替代它从不拨号的名义 `port`。
+
 凭据指纹遵循各处理器的字段优先级。拨号形态包含：
 
 - `sni`、传输方式和 WebSocket/gRPC 形态；

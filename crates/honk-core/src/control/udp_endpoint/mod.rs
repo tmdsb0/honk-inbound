@@ -48,6 +48,9 @@ pub(in crate::control) enum UdpTerminal {
     InitializerFirstPacketMissing,
     InitializerQueueMissing,
     InternalAddressSkipped,
+    /// A transparent destination inside the Fake-IP range had no live
+    /// synthetic mapping (expired, flushed, or table empty) and was dropped.
+    FakeIpMiss,
     LocalRefusal,
     NoAvailableCandidate,
     PacketRejected,
@@ -87,6 +90,7 @@ impl UdpTerminal {
             Self::InitializerFirstPacketMissing => (Failed, "initializer_first_packet_missing"),
             Self::InitializerQueueMissing => (Failed, "initializer_queue_missing"),
             Self::InternalAddressSkipped => (Failed, "internal_address_skipped"),
+            Self::FakeIpMiss => (Failed, "fake_ip_miss"),
             Self::LocalRefusal => (Failed, "local_refusal"),
             Self::NoAvailableCandidate => (Failed, "no_available_candidate"),
             Self::PacketRejected => (Failed, "packet_rejected"),

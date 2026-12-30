@@ -2,6 +2,62 @@ use super::validation::CandidateCheck;
 use super::*;
 
 #[test]
+fn prepared_source_update_carries_validated_geo_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().join("state");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let entry = directory.path().join("main.dae");
+    std::fs::write(
+        &entry,
+        format!(
+            "global {{ data_dir: '{}'\n nfqueue_enable: false\n dial_mode: ip }}\nrouting {{ dip(geoip: lab) -> block\n fallback: direct }}\n",
+            data_dir.display()
+        ),
+    )
+    .unwrap();
+    // `lab` holds 198.51.100.0/24.
+    let geoip = b"\x0a\x0f\x0a\x03lab\x12\x08\x0a\x04\xc6\x33\x64\x00\x10\x18";
+    let geo_path = data_dir.join("geoip.dat");
+    std::fs::write(&geo_path, geoip).unwrap();
+    let loaded = Config::from_dae_file_with_sources(
+        &entry,
+        &HashMap::new(),
+        SourceLimits::DEFAULT,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let active = loaded.config.clone();
+    let validated = offline::validate_for_coordinator(
+        loaded,
+        entry.parent(),
+        &active,
+        &data_dir,
+        SourceLimits::DEFAULT,
+        &mut Vec::new(),
+        &[],
+        None,
+        &[],
+    )
+    .unwrap();
+    let requirements = crate::routing::GeoRequirements::for_traffic(&active.routing.rules);
+    let expected = validated
+        .geo_sources
+        .as_ref()
+        .expect("validation retains the captured geo bytes")
+        .snapshots(&requirements);
+    // Replacing the file after validation must not change what the reload
+    // receives: the prepared update carries the validated bytes.
+    std::fs::write(&geo_path, b"changed after validation").unwrap();
+    let (_, update, _, _) = prepared(validated, Vec::new(), Committed::Resync);
+    let carried = update
+        .geo_sources
+        .expect("the reload receives the validated geo bytes")
+        .snapshots(&requirements);
+    assert_eq!(carried, expected);
+    assert_eq!(carried[0].sha256, crate::configuration::digest(geoip));
+}
+
+#[test]
 fn a_written_but_unconfirmed_replacement_is_not_retryable() {
     let response = write_error(WriteError::ChangedButNotDurable).into_response();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

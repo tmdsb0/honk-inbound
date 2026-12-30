@@ -54,7 +54,7 @@ pub(super) async fn run(context: &ExecutionContext<'_>) -> Result<DnsOutcome, Dn
     let mut traversal = ResponseTraversal::start(context.logical_upstream.clone());
     let mut strict_reusable = true;
     let mut rejected_wire = None;
-    let (status, class, analyzed_answer_ips) = loop {
+    let (status, class, mut analyzed_answer_ips) = loop {
         match context.engine.analyze(
             context.prepared,
             traversal,
@@ -143,6 +143,33 @@ pub(super) async fn run(context: &ExecutionContext<'_>) -> Result<DnsOutcome, Dn
     };
     #[cfg(feature = "native-api")]
     crate::observe::flows::dns::cache_entry(entry_id.as_deref());
+    // Three-state Fake-IP rewrite: after `cache::store` (so the cache keeps
+    // real addresses) and before preference/exit gates (so `all` mode still
+    // honours strategy and `ipv6_gate`).
+    // Only an accepted answer participates: a policy-rejected response (empty
+    // NOERROR wire) must keep its reject semantics and never yield a Fake-IP.
+    let response = if status == OutcomeStatus::Accepted {
+        match context
+            .forwarder
+            .apply_fake_ip_response(
+                context.raw_query,
+                context.prepared,
+                &response,
+                context.metadata,
+                context.mode,
+                context.options,
+            )
+            .await?
+        {
+            Some(rewritten) => {
+                analyzed_answer_ips = None;
+                rewritten
+            }
+            None => response,
+        }
+    } else {
+        response
+    };
     debug!(
         ttl = expiry.ttl().as_secs(),
         bytes = response.len(),
@@ -209,13 +236,20 @@ async fn stale_outcome(
     };
     #[cfg(feature = "native-api")]
     crate::observe::flows::dns::cache_entry(entry_id.as_deref());
+    let stale = context.forwarder.apply_fake_ip_cached(
+        context.prepared.qtype(),
+        Some(context.prepared.domain()),
+        context.metadata,
+        context.options,
+        stale.into(),
+    );
     let stale = context
         .forwarder
         .apply_prefer_strategy(
             context.raw_query,
             context.prepared.query(),
             context.prepared.qtype(),
-            stale.into(),
+            stale,
             context.metadata,
             context.mode,
             context.options,

@@ -1,5 +1,5 @@
 use super::overall_dial_timeout;
-use super::routing::{RoutingDecision, build_connection_info, connection_chains};
+use super::routing::{RoutingDecision, build_routing_connection_info, connection_chains};
 use crate::control::udp_endpoint::{
     DriverReplySocket, RawDnsRoute, UdpEndpoint, UdpInitLease, UdpTerminal,
 };
@@ -205,6 +205,37 @@ impl ControlPlaneHandle {
             return Ok(());
         }
 
+        // Three-state Fake-IP restore, transparent entry only: SOCKS5 UDP
+        // associations (including a phone tun2socks client's own Fake-IP
+        // range) bypass this table entirely. A transparent destination in
+        // the active range maps back to its domain; a miss is dropped at
+        // once and never handed to the datapath or dialed direct.
+        let fake_ip_restore = if !lease.is_socks5() && original_dst.port() != 53 {
+            match self.synthetic_ip_table.lookup_ip(original_dst.ip()) {
+                Some(restore) => Some(restore),
+                None if self.synthetic_ip_table.contains_ip(original_dst.ip()) => {
+                    debug!(
+                        "Fake-IP miss for UDP {} from {}: dropping without dialing",
+                        original_dst, client_addr
+                    );
+                    #[cfg(feature = "ebpf")]
+                    if let Some((verdicts, identity)) = &pending {
+                        verdicts.cancel(*identity).await?;
+                    }
+                    if let Some(terminal) = &native_terminal {
+                        terminal.outcome(UdpTerminal::FakeIpMiss);
+                    }
+                    return Ok(());
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let fake_ip_domain = fake_ip_restore
+            .as_ref()
+            .map(|restore| restore.domain.clone());
+
         let handoff = if raw_dns_route.is_some() {
             None
         } else {
@@ -235,6 +266,7 @@ impl ControlPlaneHandle {
         });
         observation.handoff(handoff.as_ref(), raw_dns_route.is_none());
         let skip_sniff = matches!(dial_mode, DialMode::Ip)
+            || fake_ip_domain.is_some()
             || handoff.as_ref().is_some_and(|ho| {
                 ho.must != 0
                     || matches!(
@@ -290,18 +322,24 @@ impl ControlPlaneHandle {
         // pre-resolved setups. Mark it verified so `dial_mode=domain` routes
         // by it. Staged (tproxy) leases never set it.
         let socks5_domain = lease.take_socks5_domain();
-        let socks5_used = quic_domain.is_none() && socks5_domain.is_some();
-        let (quic_domain, domain_verified, domain_verification) = if socks5_used {
-            let verification =
-                if domain_verification == "not_required" || domain_verification == "failed" {
-                    "socks5_header"
-                } else {
-                    domain_verification
-                };
-            (socks5_domain, true, verification)
-        } else {
-            (quic_domain, domain_verified, domain_verification)
-        };
+        let socks5_used =
+            fake_ip_domain.is_none() && quic_domain.is_none() && socks5_domain.is_some();
+        let (quic_domain, domain_verified, domain_verification) =
+            if let Some(fake) = fake_ip_domain.clone() {
+                // The synthetic answer already binds this address to the exact
+                // domain; SNI sniffing/QUIC domain checks are not consulted.
+                (Some(fake), true, "fake_ip")
+            } else if socks5_used {
+                let verification =
+                    if domain_verification == "not_required" || domain_verification == "failed" {
+                        "socks5_header"
+                    } else {
+                        domain_verification
+                    };
+                (socks5_domain, true, verification)
+            } else {
+                (quic_domain, domain_verified, domain_verification)
+            };
         // Only overwrite the input record left by udp_sniffed() when the
         // SOCKS5 header actually supplied the routing domain: its source is
         // a client mapping rather than a sniffed QUIC SNI. SNI-driven flows
@@ -310,6 +348,47 @@ impl ControlPlaneHandle {
         if socks5_used {
             observation.udp_socks_domain(quic_domain.as_deref(), handoff.as_ref());
         }
+        if domain_verification == "fake_ip" {
+            observation.fake_ip_domain(quic_domain.as_deref(), handoff.as_ref());
+        }
+
+        // A restored Fake-IP flow routes on the real DNS destination:
+        // `original_dst` stays the fake IP for the reply source and NAT
+        // identity, but the synthetic range is inside `dip(geoip: private)`
+        // and must never reach IP rule evaluation. The mapping records the
+        // real IP from the DNS answer; if it is missing (legacy entry),
+        // resolve it now and drop the flow if that fails.
+        let mut resolved_fake_target = None;
+        let fake_ip_routing_ip = if let Some(restore) = &fake_ip_restore {
+            match restore.real_ip {
+                Some(ip) => Some(ip),
+                None => match self
+                    .resolve_fake_ip_target(&restore.domain, original_dst.port(), client_addr)
+                    .await
+                {
+                    Some(target) => {
+                        resolved_fake_target = Some(target);
+                        Some(target.ip())
+                    }
+                    None => {
+                        debug!(
+                            "Fake-IP restore failed for {} ({}): no real address; dropping",
+                            original_dst, restore.domain
+                        );
+                        #[cfg(feature = "ebpf")]
+                        if let Some((verdicts, identity)) = &pending {
+                            verdicts.cancel(*identity).await?;
+                        }
+                        if let Some(terminal) = &native_terminal {
+                            terminal.outcome(UdpTerminal::FakeIpMiss);
+                        }
+                        return Ok(());
+                    }
+                },
+            }
+        } else {
+            None
+        };
 
         let route_started_at = std::time::Instant::now();
         observation.routing_started();
@@ -331,9 +410,10 @@ impl ControlPlaneHandle {
                 native_route: None,
             }
         } else {
-            let conn_info = build_connection_info(
+            let conn_info = build_routing_connection_info(
                 quic_domain.clone(),
                 original_dst,
+                fake_ip_routing_ip,
                 client_addr,
                 "udp",
                 handoff.as_ref(),
@@ -343,6 +423,7 @@ impl ControlPlaneHandle {
                 &conn_info,
                 domain_verified,
                 handoff.as_ref(),
+                fake_ip_domain.is_some(),
                 #[cfg(feature = "native-api")]
                 observation.is_recording(),
             )
@@ -373,13 +454,44 @@ impl ControlPlaneHandle {
         observation.mode_applied(&outbound_name);
         observation.udp_dial_mode(dial_mode, quic_domain.as_deref(), domain_verification, None);
         let mark = route.mark;
+        // A Fake-IP flow dials the real destination resolved from the domain;
+        // replies and the endpoint's reply socket keep `original_dst` (the
+        // fake IP) as their source so the client sees the synthetic address.
+        let fake_ip_flow = fake_ip_domain.is_some();
+        let dial_target = if let Some(restore) = &fake_ip_restore {
+            match resolved_fake_target {
+                Some(target) => target,
+                None => match self
+                    .resolve_fake_ip_target(&restore.domain, original_dst.port(), client_addr)
+                    .await
+                {
+                    Some(target) => target,
+                    None => {
+                        debug!(
+                            "Fake-IP restore failed for {} ({}): no real address; dropping",
+                            original_dst, restore.domain
+                        );
+                        #[cfg(feature = "ebpf")]
+                        if let Some((verdicts, identity)) = &pending {
+                            verdicts.cancel(*identity).await?;
+                        }
+                        if let Some(terminal) = &native_terminal {
+                            terminal.outcome(UdpTerminal::FakeIpMiss);
+                        }
+                        return Ok(());
+                    }
+                },
+            }
+        } else {
+            original_dst
+        };
         // A literal IPv6 UDP destination has no DNS answer to suppress: drop
         // it before dialing (or eBPF offload) when the routed outbound has no
         // usable IPv6 exit, instead of letting it wait to timeout.
-        if original_dst.is_ipv6() {
+        if dial_target.is_ipv6() {
             let group_manager = self.group_manager.read().clone();
             if super::routing::literal_ipv6_exit_unavailable(
-                original_dst,
+                dial_target,
                 &outbound_name,
                 &group_manager,
                 ProbeDomain::DataUdp,
@@ -400,7 +512,10 @@ impl ControlPlaneHandle {
         #[cfg(feature = "ebpf")]
         if let Some((verdicts, identity)) = &pending {
             match outbound_name.as_str() {
-                "direct" => {
+                // A Fake-IP direct flow must stay in userspace (the dial target
+                // was restored to a real address and the kernel would otherwise
+                // try to send the synthetic address out WAN).
+                "direct" if !fake_ip_flow => {
                     verdicts
                         .activate_direct(
                             *identity,
@@ -478,7 +593,7 @@ impl ControlPlaneHandle {
                 }
             }
         }
-        let requested_ipver = if original_dst.is_ipv6() {
+        let requested_ipver = if dial_target.is_ipv6() {
             IpVersion::V6
         } else {
             IpVersion::V4
@@ -529,7 +644,7 @@ impl ControlPlaneHandle {
                             Some(domain) => {
                                 crate::group::ScoreTarget::domain(domain, original_dst.port())
                             }
-                            None => original_dst.into(),
+                            None => dial_target.into(),
                         }),
                     },
                     mode_constraint,
@@ -612,6 +727,7 @@ impl ControlPlaneHandle {
                 mark,
                 client_addr,
                 original_dst,
+                dial_target,
                 target_domain.clone(),
                 connect_timeout,
                 transport_deadline,
@@ -945,8 +1061,10 @@ impl ControlPlaneHandle {
             network = "udp",
             outbound = %outbound_name,
             dialer = %node.name,
+            fake_ip = fake_ip_flow,
             sniffed = quic_domain.as_deref().unwrap_or(""),
             ip = %original_dst,
+            target = %dial_target,
             src = %client_addr,
             "UDP connection: {} -> {} via {} (endpoint driver ready)",
             client_addr,

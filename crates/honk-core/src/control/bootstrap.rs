@@ -187,6 +187,12 @@ impl ControlPlane {
         let initial_routing_plan = Arc::new(Self::compile_routing_plan(&config, &router)?);
         ebpf.publish_routing_plan(&initial_routing_plan, &[])
             .map_err(|error| anyhow::anyhow!("publish initial routing policy: {error:#}"))?;
+        // Publish the Fake-IP IPv4 range used by the datapath hook (`prefix 0`
+        // when `dns.fake_ip: off`, which disables interception entirely).
+        let synthetic_ip_table = dns_forwarder.synthetic_ip_table();
+        let (fake_base, fake_prefix) = synthetic_ip_table.ebpf_range();
+        ebpf.set_fake_ipv4_range(fake_base, fake_prefix)
+            .map_err(|error| anyhow::anyhow!("publish Fake-IP range: {error:#}"))?;
         let ebpf_arc = Arc::new(RwLock::new(ebpf));
         let router_arc = Arc::new(RwLock::new(router));
         let interrupt_groups = config.groups.clone();
@@ -258,6 +264,7 @@ impl ControlPlane {
             proxy_registry,
             dns_resolver,
             dns_controller,
+            synthetic_ip_table,
             group_manager,
             runtime_registry,
             stats: Arc::new(StatsManager::with_tcp_flow_limit(

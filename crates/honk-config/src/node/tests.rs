@@ -333,6 +333,43 @@ fn test_vless_packet_disable_identity_is_effective() {
 }
 
 #[test]
+fn test_hopping_hysteria2_identity_uses_the_hop_set_over_the_nominal_port() {
+    let fetch = |port: u16| {
+        let mut node = Node::from_share_link(&format!(
+            "hysteria2://secret@hy2.example:{port}?mport=32000-32999#hy2"
+        ))
+        .unwrap();
+        assert_eq!(node.port, port);
+        assert_eq!(
+            node.hysteria2().unwrap().port_hopping.as_deref(),
+            Some("32000-32999")
+        );
+        node.id = node.derive_id();
+        node
+    };
+    let (before, after) = (fetch(32112), fetch(32745));
+    assert_eq!(after.id, before.id);
+    assert!(after.identity_material().contains("|32000-32999|"));
+    assert!(after.semantic_eq(&before));
+
+    let mut other_hop_set = fetch(32745);
+    other_hop_set.hysteria2_mut().unwrap().port_hopping = Some("33000-33999".into());
+    assert_ne!(other_hop_set.derive_id(), before.derive_id());
+    assert!(!other_hop_set.semantic_eq(&before));
+}
+
+#[test]
+fn test_semantic_eq_keeps_the_nominal_port_of_a_non_hopping_node() {
+    let before = Node::from_share_link("hysteria2://secret@hy2.example:32112#hy2").unwrap();
+    let mut after = before.clone();
+    after.port = 32745;
+    after.address = "hy2.example:32745".into();
+    after.id = after.derive_id();
+    assert_ne!(after.id, before.id);
+    assert!(!after.semantic_eq(&before));
+}
+
+#[test]
 fn test_derive_id_is_content_derived() {
     let node = Node::from_share_link("trojan://secret@example.com:443#one").unwrap();
     // Same content, different name → same ID.

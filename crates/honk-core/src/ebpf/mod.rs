@@ -503,6 +503,13 @@ pub trait EbpfBackend: Send + Sync {
     fn set_datapath_flags(&mut self, _flags: u32) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Publish the runtime Fake-IP IPv4 range into `FAKE_IPV4_RANGE_MAP`
+    /// (`base` = host-order network address, `prefix_len` = 0 disables the
+    /// datapath hook when `dns.fake_ip: off`).
+    fn set_fake_ipv4_range(&mut self, _base: u32, _prefix_len: u32) -> anyhow::Result<()> {
+        Ok(())
+    }
     #[cfg(test)]
     fn arm_datapath_flags_write_fault(&mut self, _nth: usize) -> anyhow::Result<()> {
         anyhow::bail!("datapath flag fault injection is unsupported")

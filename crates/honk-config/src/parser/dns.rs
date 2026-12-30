@@ -115,6 +115,9 @@ fn raw_fields<'d, 'a>(
             "optimistic_cache_ttl",
             "optimistic_stale_reply_ttl",
             "max_cache_size",
+            "fake_ip",
+            "fake_ip_range",
+            "fake_ip_ttl",
         ]
         .contains(&key.raw())
         {
@@ -122,7 +125,7 @@ fn raw_fields<'d, 'a>(
                 diagnostics,
                 Severity::Warning,
                 "unknown-key",
-                "unknown DNS key ignored; expected bind, use_host, client_subnet, ipversion_prefer, optimistic_cache, optimistic_cache_ttl, optimistic_stale_reply_ttl or max_cache_size",
+                "unknown DNS key ignored; expected bind, use_host, client_subnet, ipversion_prefer, optimistic_cache, optimistic_cache_ttl, optimistic_stale_reply_ttl, max_cache_size, fake_ip, fake_ip_range or fake_ip_ttl",
             );
             continue;
         }
@@ -200,6 +203,56 @@ pub(super) fn parse_section(
                 setting: "dns.ipversion_prefer".to_string(),
                 value: value.to_string(),
                 message: "honk could not parse the preference as decimal 0, 4 or 6; using fallback: no preference"
+                    .to_string(),
+            }
+            },
+        );
+    }
+    if let Some(v) = settings.get("fake_ip") {
+        let value = v.unquote().raw();
+        cfg.fake_ip = lenient(
+            crate::dns::FakeIpMode::parse(value),
+            crate::dns::FakeIpMode::Off,
+            diagnostics,
+            || ConfigDiagnostic {
+                setting: "dns.fake_ip".to_string(),
+                value: value.to_string(),
+                message:
+                    "honk could not parse dns.fake_ip as off, ipv6 or all; using fallback: off"
+                        .to_string(),
+            },
+        );
+    }
+    if let Some(v) = settings.get("fake_ip_range") {
+        let value = v.unquote().raw();
+        let network = lenient(
+            crate::dns::parse_fake_ip_range(value).ok(),
+            crate::dns::DEFAULT_FAKE_IP_RANGE
+                .parse::<ipnet::Ipv4Net>()
+                .expect("default Fake-IP range is valid"),
+            diagnostics,
+            || {
+                ConfigDiagnostic {
+                setting: "dns.fake_ip_range".to_string(),
+                value: value.to_string(),
+                message: "honk could not use dns.fake_ip_range (expected an IPv4 CIDR between /16 and /30 outside reserved LAN ranges); using fallback 198.18.0.0/16"
+                    .to_string(),
+            }
+            },
+        );
+        cfg.fake_ip_range = network.trunc().to_string();
+    }
+    if let Some(v) = settings.get("fake_ip_ttl") {
+        let value = v.unquote().raw();
+        cfg.fake_ip_ttl = lenient(
+            value.parse::<u32>().ok().filter(|ttl| *ttl > 0),
+            crate::dns::DEFAULT_FAKE_IP_TTL,
+            diagnostics,
+            || {
+                ConfigDiagnostic {
+                setting: "dns.fake_ip_ttl".to_string(),
+                value: value.to_string(),
+                message: "honk could not parse dns.fake_ip_ttl as a positive unsigned integer; using fallback 60"
                     .to_string(),
             }
             },

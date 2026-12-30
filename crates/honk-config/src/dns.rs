@@ -269,9 +269,132 @@ where
     Ok(sources)
 }
 
+/// Default synthetic IPv4 range for Fake-IP answers (`198.18.0.0/16`).
+///
+/// Deliberately a `/16`: the phone tun2socks module uses `198.19.0.0/16` for
+/// its own Fake-IP pool, so honk's range stays strictly disjoint from it.
+pub const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.0/16";
+/// Default TTL advertised on synthetic Fake-IP `A` answers, in seconds.
+pub const DEFAULT_FAKE_IP_TTL: u32 = 60;
+
+/// Fake-IP synthesis mode for transparent DNS clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FakeIpMode {
+    /// Disabled (default): behavior is identical to a build without Fake-IP.
+    #[default]
+    Off,
+    /// Synthesize a Fake-IP `A` answer only for names that have `AAAA` records
+    /// but no `A` records, when the routed exit has live IPv6 capability.
+    Ipv6,
+    /// Synthesize a Fake-IP `A` answer for every transparent `A` query.
+    All,
+}
+
+impl FakeIpMode {
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Ipv6 => "ipv6",
+            Self::All => "all",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "ipv6" => Some(Self::Ipv6),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for FakeIpMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when `dns.fake_ip_range` is not a usable IPv4 network.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid dns.fake_ip_range {value:?}: {reason}")]
+pub struct FakeIpRangeError {
+    value: String,
+    reason: &'static str,
+}
+
+impl FakeIpRangeError {
+    fn new(value: &str, reason: &'static str) -> Self {
+        Self {
+            value: value.to_string(),
+            reason,
+        }
+    }
+}
+
+/// Parse and validate a `dns.fake_ip_range` value.
+///
+/// The range must be a canonical IPv4 network between `/16` and `/30` that
+/// does not overlap loopback, link-local, LAN, multicast or reserved space.
+pub fn parse_fake_ip_range(value: &str) -> Result<Ipv4Net, FakeIpRangeError> {
+    let value = value.trim();
+    let network = value
+        .parse::<Ipv4Net>()
+        .map_err(|_| FakeIpRangeError::new(value, "expected an IPv4 CIDR such as 198.18.0.0/16"))?;
+    if network.addr() != network.network() {
+        return Err(FakeIpRangeError::new(
+            value,
+            "host bits must be zero (use the network address)",
+        ));
+    }
+    if !(16..=30).contains(&network.prefix_len()) {
+        return Err(FakeIpRangeError::new(
+            value,
+            "prefix length must be between /16 and /30",
+        ));
+    }
+    const FORBIDDEN: [&str; 7] = [
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/3",
+    ];
+    let network_start = u32::from(network.network());
+    let network_end = u32::from(network.broadcast());
+    for forbidden in FORBIDDEN {
+        let forbidden: Ipv4Net = forbidden.parse().expect("valid literal network");
+        if network_start <= u32::from(forbidden.broadcast())
+            && u32::from(forbidden.network()) <= network_end
+        {
+            return Err(FakeIpRangeError::new(
+                value,
+                "range overlaps loopback, link-local, private, multicast or reserved space",
+            ));
+        }
+    }
+    Ok(network)
+}
+
 /// DNS configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsConfig {
+    /// Fake-IP synthesis mode for transparent DNS clients (default `off`).
+    #[serde(default)]
+    pub fake_ip: FakeIpMode,
+    /// Synthetic IPv4 range for Fake-IP answers (default `198.18.0.0/16`).
+    #[serde(default = "default_fake_ip_range")]
+    pub fake_ip_range: String,
+    /// TTL advertised on synthetic Fake-IP `A` answers, seconds (default 60).
+    #[serde(default = "default_fake_ip_ttl")]
+    pub fake_ip_ttl: u32,
     /// Standalone DNS listener endpoint. Empty disables the listener.
     #[serde(default)]
     pub bind: String,
@@ -349,6 +472,26 @@ impl DnsConfig {
             Some(DnsClientSubnet::Auto { .. }) => self.resolved_client_subnet,
             None => None,
         })
+    }
+
+    /// Validate and return the configured Fake-IP IPv4 range.
+    pub fn fake_ip_range_net(&self) -> Result<Ipv4Net, FakeIpRangeError> {
+        parse_fake_ip_range(&self.fake_ip_range)
+    }
+
+    /// The configured Fake-IP range, falling back to the default when the
+    /// stored text is invalid (dae parsing already falls back leniently).
+    pub fn effective_fake_ip_range(&self) -> Ipv4Net {
+        self.fake_ip_range_net().unwrap_or_else(|_| {
+            DEFAULT_FAKE_IP_RANGE
+                .parse()
+                .expect("default Fake-IP range is valid")
+        })
+    }
+
+    /// Effective Fake-IP TTL in seconds, clamped to at least one second.
+    pub fn effective_fake_ip_ttl(&self) -> u32 {
+        self.fake_ip_ttl.max(1)
     }
 }
 
@@ -809,6 +952,14 @@ fn default_cache_size() -> usize {
     10000
 }
 
+fn default_fake_ip_range() -> String {
+    DEFAULT_FAKE_IP_RANGE.to_string()
+}
+
+fn default_fake_ip_ttl() -> u32 {
+    DEFAULT_FAKE_IP_TTL
+}
+
 impl Default for DnsCacheConfig {
     fn default() -> Self {
         Self {
@@ -823,6 +974,9 @@ impl Default for DnsCacheConfig {
 impl Default for DnsConfig {
     fn default() -> Self {
         Self {
+            fake_ip: FakeIpMode::Off,
+            fake_ip_range: default_fake_ip_range(),
+            fake_ip_ttl: DEFAULT_FAKE_IP_TTL,
             bind: String::new(),
             hosts: Vec::new(),
             client_subnet: String::new(),
@@ -1202,5 +1356,72 @@ mod tests {
         let cfg: DnsConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.fixed_domain_ttl.get("a.test"), Some(&0u32));
         assert_eq!(cfg.fixed_domain_ttl.get("b.test"), Some(&300u32));
+    }
+
+    #[test]
+    fn fake_ip_defaults_are_off_and_198_18_slash_16() {
+        let cfg = DnsConfig::default();
+        assert_eq!(cfg.fake_ip, FakeIpMode::Off);
+        assert!(!cfg.fake_ip.is_enabled());
+        assert_eq!(cfg.fake_ip_range, "198.18.0.0/16");
+        assert_eq!(cfg.fake_ip_ttl, 60);
+        assert_eq!(
+            cfg.effective_fake_ip_range(),
+            "198.18.0.0/16".parse().unwrap()
+        );
+        // Serde default (missing fields) keeps the same defaults.
+        let cfg: DnsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.fake_ip, FakeIpMode::Off);
+        assert_eq!(cfg.fake_ip_range, "198.18.0.0/16");
+        assert_eq!(cfg.fake_ip_ttl, 60);
+    }
+
+    #[test]
+    fn fake_ip_mode_serde_round_trips_all_three_states() {
+        for (text, mode) in [
+            ("off", FakeIpMode::Off),
+            ("ipv6", FakeIpMode::Ipv6),
+            ("all", FakeIpMode::All),
+        ] {
+            assert_eq!(FakeIpMode::parse(text), Some(mode));
+            assert_eq!(mode.as_str(), text);
+            assert_eq!(mode.to_string(), text);
+            let cfg: DnsConfig =
+                serde_json::from_str(&format!(r#"{{"fake_ip":"{text}"}}"#)).unwrap();
+            assert_eq!(cfg.fake_ip, mode);
+        }
+        assert_eq!(FakeIpMode::parse("bogus"), None);
+        assert!(serde_json::from_str::<DnsConfig>(r#"{"fake_ip":"bogus"}"#).is_err());
+    }
+
+    #[test]
+    fn fake_ip_range_rejects_overlap_and_bad_prefix() {
+        assert_eq!(
+            parse_fake_ip_range("198.18.0.0/16").unwrap(),
+            "198.18.0.0/16".parse::<Ipv4Net>().unwrap()
+        );
+        // 198.19.0.0/16 (phone tun2socks) is a valid, disjoint range.
+        assert!(parse_fake_ip_range("198.19.0.0/16").is_ok());
+        for bad in [
+            "198.18.0.0/15", // too wide
+            "198.18.0.0/31", // too small
+            "198.18.1.1/16", // host bits set
+            "192.168.0.0/16",
+            "10.0.0.0/16",
+            "127.0.0.0/16",
+            "169.254.0.0/16",
+            "224.0.0.0/16",
+            "not-a-network",
+        ] {
+            assert!(parse_fake_ip_range(bad).is_err(), "{bad} must be rejected");
+        }
+        let cfg = DnsConfig {
+            fake_ip_range: "bogus".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.effective_fake_ip_range(),
+            "198.18.0.0/16".parse::<Ipv4Net>().unwrap()
+        );
     }
 }

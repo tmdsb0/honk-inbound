@@ -37,10 +37,25 @@ mod flight {
         {
             return Ok(outcome);
         }
+        let wire = template.wire();
+        // A coalesced waiter must observe the same three-state Fake-IP answer
+        // as the leader (the shared template holds the real upstream answer).
+        let rewritten = context
+            .forwarder
+            .apply_fake_ip_response(
+                context.raw_query,
+                context.prepared,
+                &wire,
+                context.metadata,
+                context.mode,
+                context.options,
+            )
+            .await?;
+        let wire: bytes::Bytes = rewritten.map(bytes::Bytes::from).unwrap_or(wire);
         context.forwarder.outcome_from_wire(
             context.engine,
             context.prepared,
-            template.wire(),
+            wire,
             None,
             OutcomeStatus::Accepted,
             Provenance::Upstream,

@@ -60,6 +60,9 @@ impl ControlPlaneHandle {
         mark: Option<honk_outbound::proxy::DirectMark>,
         client_addr: SocketAddr,
         original_dst: SocketAddr,
+        // Dial destination: `original_dst` except for a restored Fake-IP flow,
+        // whose real destination was resolved from the domain.
+        dial_target: SocketAddr,
         target_domain: Option<Arc<str>>,
         connect_timeout: Duration,
         transport_deadline: tokio::time::Instant,
@@ -122,6 +125,7 @@ impl ControlPlaneHandle {
                     .cloned();
                 let udp_pool = Arc::clone(&udp_pool);
                 let alive_set = Arc::clone(&alive_set);
+                let dial_target = dial_target;
                 let target_domain = target_domain.clone();
                 let detour_config = Arc::clone(&detour_config);
                 let detour_manager = Arc::clone(&detour_manager);
@@ -177,7 +181,7 @@ impl ControlPlaneHandle {
                                 .dial_udp_transport_runtime_detoured_ctx(
                                     Arc::clone(&runtime_generation),
                                     node.id,
-                                    original_dst,
+                                    dial_target,
                                     target_domain.as_deref(),
                                     connect_timeout,
                                     Arc::clone(detour),
@@ -189,7 +193,7 @@ impl ControlPlaneHandle {
                                 .dial_udp_transport_runtime_marked(
                                     Arc::clone(&runtime_generation),
                                     node.id,
-                                    original_dst,
+                                    dial_target,
                                     target_domain.as_deref(),
                                     connect_timeout,
                                     mark,
@@ -200,7 +204,7 @@ impl ControlPlaneHandle {
                                 .dial_udp_transport_runtime_ctx(
                                     Arc::clone(&runtime_generation),
                                     node.id,
-                                    original_dst,
+                                    dial_target,
                                     target_domain.as_deref(),
                                     connect_timeout,
                                     &dial_ctx,
@@ -234,7 +238,7 @@ impl ControlPlaneHandle {
                                     client_addr,
                                     path,
                                     target_is_domain.then_some(original_dst),
-                                    original_dst,
+                                    dial_target,
                                     target_domain.as_deref(),
                                     connect_timeout,
                                     Arc::clone(&alive_set),
@@ -249,7 +253,7 @@ impl ControlPlaneHandle {
                                 .dial_udp_transport_speculative(
                                     Arc::clone(&runtime_generation),
                                     node.id,
-                                    original_dst,
+                                    dial_target,
                                     target_domain.as_deref(),
                                     connect_timeout,
                                 )

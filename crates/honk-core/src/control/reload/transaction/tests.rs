@@ -505,8 +505,9 @@ async fn shared_geosite_matchers_follow_reload_ownership() {
     let (_, _, live_routed, live_answered) = live(&cp).await;
     assert!(shared(&live_routed, &routed) && shared(&live_answered, &routed));
 
-    // Only DNS rebuilds: the reused traffic router does not seed the build,
-    // so this generation decides correctly without cross-router sharing.
+    // Only DNS rebuilds: the reused traffic router seeds the build, so its
+    // unchanged geosite selector keeps that matcher instead of building a
+    // second copy.
     let mut dns_only = config.clone();
     dns_only
         .dns
@@ -520,7 +521,23 @@ async fn shared_geosite_matchers_follow_reload_ownership() {
     ));
     let (router, dns, live_routed, live_answered) = live(&cp).await;
     assert!(shared(&live_routed, &routed));
-    assert!(!shared(&live_answered, &routed));
+    assert!(shared(&live_answered, &routed));
+    assert!(blocks(&router, "new.test") && rejects(&dns, "new.test"));
+    assert!(!rejects(&dns, "old.test"));
+
+    // Only the traffic router rebuilds: the reused DNS router seeds the build,
+    // so the new router keeps the same geosite matcher as well.
+    let mut routing_only = config.clone();
+    routing_only
+        .routing
+        .rules
+        .push(routing_only.routing.rules[0].clone());
+    assert!(matches!(
+        apply(&routing_only, &replacement).await,
+        ReloadOutcome::Committed { .. }
+    ));
+    let (router, dns, live_routed, live_answered) = live(&cp).await;
+    assert!(shared(&live_routed, &routed) && shared(&live_answered, &routed));
     assert!(blocks(&router, "new.test") && rejects(&dns, "new.test"));
     assert!(!rejects(&dns, "old.test"));
 }

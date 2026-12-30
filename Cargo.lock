@@ -1672,6 +1672,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
  "tokio-boring",

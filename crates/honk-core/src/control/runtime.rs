@@ -526,6 +526,7 @@ impl ControlPlane {
             proxy_registry: self.proxy_registry.clone(),
             runtime_registry: self.runtime_registry.clone(),
             dns_resolver: self.dns_resolver.clone(),
+            synthetic_ip_table: self.synthetic_ip_table.clone(),
             group_manager: self.group_manager.clone(),
             stats: self.stats.clone(),
             ebpf: self.ebpf.clone(),

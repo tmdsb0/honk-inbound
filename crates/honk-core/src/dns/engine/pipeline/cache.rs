@@ -62,6 +62,15 @@ pub(super) async fn lookup(
         );
     }
     let response = entry.response;
+    // Fake-IP `all` mode rewrites the real cached A records on the way out,
+    // before preference handling so strategy suppression stays authoritative.
+    let response = context.forwarder.apply_fake_ip_cached(
+        context.prepared.qtype(),
+        Some(context.prepared.domain()),
+        context.metadata,
+        context.options,
+        response,
+    );
     let response = context
         .forwarder
         .apply_prefer_strategy(

@@ -16,13 +16,13 @@ mod lpm;
 
 #[cfg(feature = "native-api")]
 pub(crate) mod native;
-pub(crate) use domain::GeositeMatcher;
 use domain::{DomainMatcher, DomainRegistry};
+pub(crate) use domain::{GeositeMatcher, GeositeMatcherRef};
 #[cfg(feature = "native-api")]
 pub(crate) use geo::GeoAssetSnapshot;
 pub(crate) use geo::{GeoAssets, GeoRequirements, GeoSourceSet};
-pub(crate) use ir::SharedMatchers;
 pub use ir::{CompiledCondition, CompiledPredicate, IpMatcher, PortRange};
+pub(crate) use ir::{GeoipMatcherRef, SharedMatchers};
 pub(crate) use lpm::BinaryLpmTrie;
 
 // Read-only dat scan API consumed by honk-tool (`geosite`/`geoip`
@@ -206,6 +206,13 @@ pub struct Router {
     domain_matchers: Arc<[DomainMatcher]>,
     direct_marks: Arc<[u32]>,
     policy_fingerprint: [u8; 32],
+    /// Identity of the geosite source the domain matchers were built from.
+    geosite_source_key: [u8; 32],
+    /// Identity of the geoip source the geoip selectors were built from.
+    geoip_source_key: [u8; 32],
+    /// Every single-code geoip selector this router holds, so a rebuild from
+    /// the same asset bytes can offer its trie back.
+    geoip_selectors: Vec<GeoipMatcherRef>,
 }
 
 impl Router {
@@ -263,11 +270,20 @@ impl Router {
         let geo_fingerprint = geo_sources.fingerprint_for(&requirements);
         let mut registry = DomainRegistry::default();
         let mut compiled = Vec::with_capacity(rules.len());
+        let mut geoip_selectors: Vec<GeoipMatcherRef> = Vec::new();
 
         for (source_index, rule) in rules.iter().enumerate() {
             let mut conditions = Vec::new();
             for not in [false, true] {
-                append_conditions(&mut conditions, not, rule, &assets, &mut registry, shared)?;
+                append_conditions(
+                    &mut conditions,
+                    not,
+                    rule,
+                    &assets,
+                    &mut registry,
+                    shared,
+                    &mut geoip_selectors,
+                )?;
             }
 
             let outbound = rule.outbound.as_str().to_owned();
@@ -358,6 +374,9 @@ impl Router {
             domain_matchers: registry.matchers.into(),
             direct_marks: direct_marks.into(),
             policy_fingerprint,
+            geosite_source_key: assets.geosite_key(),
+            geoip_source_key: assets.geoip_key(),
+            geoip_selectors,
         })
     }
 
@@ -410,7 +429,36 @@ impl Router {
         self.domain_matchers
             .iter()
             .flat_map(|matcher| &matcher.geosite)
+            .map(|selector| &selector.matcher)
             .collect()
+    }
+
+    pub(crate) fn geosite_source_key(&self) -> [u8; 32] {
+        self.geosite_source_key
+    }
+
+    /// Every geosite selector matcher this router holds with its normalized
+    /// code, so a rebuild from the same asset bytes can offer them back.
+    pub(crate) fn geosite_bindings(&self) -> impl Iterator<Item = (&str, &Arc<GeositeMatcher>)> {
+        self.domain_matchers.iter().flat_map(|matcher| {
+            matcher
+                .geosite
+                .iter()
+                .map(|selector| (selector.code.as_ref(), &selector.matcher))
+        })
+    }
+
+    pub(crate) fn geoip_source_key(&self) -> [u8; 32] {
+        self.geoip_source_key
+    }
+
+    /// Every single-code geoip selector trie this router holds with its
+    /// normalized code, so a rebuild from the same asset bytes can offer
+    /// them back.
+    pub(crate) fn geoip_bindings(&self) -> impl Iterator<Item = (&str, &Arc<BinaryLpmTrie>)> {
+        self.geoip_selectors
+            .iter()
+            .map(|selector| (selector.code.as_ref(), &selector.trie))
     }
 
     pub fn domain_predicate_count(&self) -> usize {
@@ -700,6 +748,7 @@ fn append_conditions(
     assets: &GeoAssets,
     registry: &mut DomainRegistry,
     shared: &mut SharedMatchers,
+    geoip_selectors: &mut Vec<GeoipMatcherRef>,
 ) -> anyhow::Result<()> {
     macro_rules! field {
         ($name:ident) => {
@@ -734,7 +783,7 @@ fn append_conditions(
         let (mut geosite_domains, mut matchers) = (Vec::new(), Vec::new());
         for code in geosites {
             let selected = assets.geosite_domains(std::slice::from_ref(code));
-            matchers.push(shared.geosite(code, &selected));
+            matchers.push(shared.geosite(assets.geosite_key(), code, &selected));
             geosite_domains.extend(selected);
         }
         let id = registry.intern(DomainMatcher::new(
@@ -751,14 +800,30 @@ fn append_conditions(
         });
     }
     if !ips.is_empty() || !geo_ips.is_empty() {
-        let mut nets: Vec<_> = ips
-            .iter()
-            .filter_map(|value| parse_ip_net_str(value))
-            .collect();
-        nets.extend(assets.geoip_nets(geo_ips));
+        let matcher = if ips.is_empty() && geo_ips.len() == 1 {
+            // A rule selecting exactly one geoip category uses the category's
+            // shared selector trie, which the DNS router and later builds
+            // reuse under the same geoip source key.
+            let (selector, matcher) =
+                shared.geoip_matcher(assets.geoip_key(), &geo_ips[0], assets.geoip_nets(geo_ips));
+            if !geoip_selectors
+                .iter()
+                .any(|known| known.code == selector.code)
+            {
+                geoip_selectors.push(selector);
+            }
+            matcher
+        } else {
+            let mut nets: Vec<_> = ips
+                .iter()
+                .filter_map(|value| parse_ip_net_str(value))
+                .collect();
+            nets.extend(assets.geoip_nets(geo_ips));
+            shared.ip(nets)
+        };
         conditions.push(CompiledCondition {
             not,
-            predicate: CompiledPredicate::DestinationIp(shared.ip(nets)),
+            predicate: CompiledPredicate::DestinationIp(matcher),
         });
     }
     if !source_ips.is_empty() {

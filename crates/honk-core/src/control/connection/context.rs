@@ -28,6 +28,8 @@ pub(in crate::control) struct ControlPlaneHandle {
     pub(in crate::control) proxy_registry: Arc<ProxyRegistry>,
     pub(in crate::control) runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     pub(in crate::control) dns_resolver: Arc<DnsResolver>,
+    /// Reload-stable three-state Fake-IP table shared with the DNS forwarder.
+    pub(in crate::control) synthetic_ip_table: Arc<crate::dns::fake_ip::SyntheticIpTable>,
     pub(in crate::control) group_manager: SharedGroupManager,
     pub(in crate::control) stats: Arc<StatsManager>,
     pub(in crate::control) ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,

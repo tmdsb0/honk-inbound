@@ -146,6 +146,8 @@ pub struct ControlPlane {
     proxy_registry: Arc<ProxyRegistry>,
     dns_resolver: Arc<DnsResolver>,
     dns_controller: Arc<crate::control::dns_control::DnsController>,
+    /// Reload-stable three-state Fake-IP table shared with the DNS forwarder.
+    synthetic_ip_table: Arc<crate::dns::fake_ip::SyntheticIpTable>,
     group_manager: SharedGroupManager,
     /// Traffic runtimes; DNS generations own separate session registries.
     runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
@@ -394,6 +396,12 @@ impl ControlPlane {
 
     pub fn dns_service(&self) -> crate::dns::DnsService {
         self.dns_controller.dns_service()
+    }
+
+    /// Shared three-state Fake-IP table (also exposed to the Clash API flush
+    /// endpoint and the transparent connection paths).
+    pub fn synthetic_ip_table(&self) -> Arc<crate::dns::fake_ip::SyntheticIpTable> {
+        Arc::clone(&self.synthetic_ip_table)
     }
 
     /// Attach the initial DNS forwarder's AAAA-capability gate to the

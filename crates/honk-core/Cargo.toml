@@ -65,6 +65,9 @@ pin-project-lite.workspace = true
 # binary. The crate compiles jemalloc from C source with the `cc` crate, so
 # the zig wrappers cover the musl cross builds.
 tikv-jemallocator = { version = "0.7", optional = true }
+# Read jemalloc runtime options (and the `malloc_conf` symbol) in the binary's
+# own tests; shares the prefixed `_rjem_` namespace with the allocator crate.
+tikv-jemalloc-sys = { version = "0.7", optional = true }
 
 # Encoding
 brotli.workspace = true
@@ -123,7 +126,7 @@ native-api = ["dep:axum", "dep:tower", "dep:tower-http", "dep:subtle", "dep:hmac
 # Embed pinned doona from HONK_DOONA_DIR and doona lite from its -lite sibling.
 native-ui = ["native-api", "dep:brotli", "dep:flate2"]
 # Route the shipped binary's allocations through jemalloc (see main.rs)
-jemalloc = ["dep:tikv-jemallocator"]
+jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-sys"]
 # Enable jemalloc runtime statistics (e.g. `_RJEM_MALLOC_CONF=stats_print:true`)
 jemalloc-stats = ["jemalloc", "tikv-jemallocator/stats"]
 # VLESS / VMess proxy handlers (xtls-rprx-vision flow support)

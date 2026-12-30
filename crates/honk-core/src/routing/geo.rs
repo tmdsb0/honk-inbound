@@ -348,6 +348,89 @@ impl GeoSourceSet {
         self.fingerprint
     }
 
+    /// Identity of the geosite asset state alone: the content digest when the
+    /// file is present, or its missing/unused marker. Reusable geosite
+    /// matchers are keyed by this, so a changed `geosite.dat` invalidates
+    /// every matcher built from the old bytes.
+    pub(crate) fn geosite_key(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"honk.geosite-source.v1\0");
+        update_source_fingerprint(
+            &mut hash,
+            b"geosite.dat\0",
+            &self.geosite,
+            !matches!(&self.geosite, GeoSource::Unused),
+        );
+        hash.finalize().into()
+    }
+
+    /// Identity of the geoip asset state alone: the content digest when the
+    /// file is present, or its missing/unused marker. Reusable geoip
+    /// matchers are keyed by this, so a changed `geoip.dat` invalidates
+    /// every matcher built from the old bytes.
+    pub(crate) fn geoip_key(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"honk.geoip-source.v1\0");
+        update_source_fingerprint(
+            &mut hash,
+            b"geoip.dat\0",
+            &self.geoip,
+            !matches!(&self.geoip, GeoSource::Unused),
+        );
+        hash.finalize().into()
+    }
+
+    /// Hashes the required geo files directly from `data_dir` without keeping
+    /// their bytes, for rechecks that must see whether a file changed after
+    /// the candidate was validated.
+    #[cfg(feature = "native-api")]
+    pub(crate) fn capture_snapshots_for_admission(
+        requirements: &GeoRequirements,
+        data_dir: &std::path::Path,
+    ) -> std::io::Result<Vec<GeoAssetSnapshot>> {
+        use std::fmt::Write as _;
+        let mut snapshots = Vec::new();
+        for (required, kind, name) in [
+            (
+                !requirements.geosite_codes.is_empty(),
+                "geosite",
+                "geosite.dat",
+            ),
+            (!requirements.geoip_codes.is_empty(), "geoip", "geoip.dat"),
+        ] {
+            if !required {
+                continue;
+            }
+            let path = find_dat_from(name, data_dir)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+            let canonical = std::fs::canonicalize(&path)?;
+            let mut file = std::fs::File::open(&canonical)?;
+            let mut hash = Sha256::new();
+            let mut size_bytes = 0_u64;
+            let mut buffer = [0_u8; 16 * 1024];
+            loop {
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                size_bytes += read as u64;
+                hash.update(&buffer[..read]);
+            }
+            let mut sha256 = String::with_capacity(64);
+            for byte in hash.finalize() {
+                write!(sha256, "{byte:02x}").expect("writing to a String is infallible");
+            }
+            snapshots.push(GeoAssetSnapshot {
+                kind,
+                path: Some(canonical),
+                sha256,
+                size_bytes,
+                modified_at: None,
+            });
+        }
+        Ok(snapshots)
+    }
+
     #[cfg(test)]
     pub(crate) fn from_bytes(geosite: Vec<u8>, geoip: Vec<u8>) -> Self {
         Self::from_sources(GeoSource::present(geosite), GeoSource::present(geoip))
@@ -470,6 +553,10 @@ fn update_source_fingerprint(hash: &mut Sha256, domain: &[u8], source: &GeoSourc
 pub(crate) struct GeoAssets {
     geosite: Option<std::collections::HashMap<String, IndexedGeosite>>,
     geoip: Option<std::collections::HashMap<String, Vec<ipnet::IpNet>>>,
+    /// Identity of the geosite source this index was built from.
+    geosite_key: [u8; 32],
+    /// Identity of the geoip source this index was built from.
+    geoip_key: [u8; 32],
 }
 
 /// Decoded geosite category in the per-code index.
@@ -513,7 +600,20 @@ impl GeoAssets {
         let geoip = (!requirements.geoip_codes.is_empty())
             .then(|| load_geoip_index(&sources.geoip, &requirements.geoip_codes))
             .flatten();
-        Self { geosite, geoip }
+        Self {
+            geosite,
+            geoip,
+            geosite_key: sources.geosite_key(),
+            geoip_key: sources.geoip_key(),
+        }
+    }
+
+    pub(crate) fn geosite_key(&self) -> [u8; 32] {
+        self.geosite_key
+    }
+
+    pub(crate) fn geoip_key(&self) -> [u8; 32] {
+        self.geoip_key
     }
 
     /// Expand geosite codes into compiled domain matchers, cloned from the
@@ -793,6 +893,14 @@ fn split_geosite_entry(data: &[u8]) -> anyhow::Result<(Option<String>, Vec<&[u8]
     Ok((country_code, raw_domains))
 }
 
+fn lowercase_domain(value: String) -> String {
+    if value.chars().any(char::is_uppercase) {
+        value.to_lowercase()
+    } else {
+        value
+    }
+}
+
 /// Decode one geosite Domain message into its matcher plus attribute keys
 /// (tag 3, v2ray `Domain_Attribute`; only the key matters for routing —
 /// dae filters `category@attr` by key presence, case-insensitively).
@@ -814,12 +922,14 @@ fn parse_geosite_domain(data: &[u8]) -> anyhow::Result<Option<(GeositeDomain, Ve
 
     let value = value.ok_or_else(|| anyhow::anyhow!("geosite domain missing value"))?;
     let domain = match dtype {
-        Some(0) => GeositeDomain::Keyword(value),
+        Some(0) => GeositeDomain::Keyword(value.into()),
         Some(1) => GeositeDomain::Regex(
             Regex::new(&value).map_err(|e| anyhow::anyhow!("invalid geosite regex: {}", e))?,
         ),
-        Some(2) => GeositeDomain::Domain(value),
-        Some(3) => GeositeDomain::Full(value),
+        // Full and Domain are case-insensitive matchers; lowercasing once at
+        // parse time lets the matcher sets and policy keys share the string.
+        Some(2) => GeositeDomain::Domain(lowercase_domain(value).into()),
+        Some(3) => GeositeDomain::Full(lowercase_domain(value).into()),
         _ => return Ok(None),
     };
     Ok(Some((domain, attrs)))
@@ -1477,6 +1587,8 @@ mod scan_tests {
         let assets = GeoAssets {
             geosite: None,
             geoip: Some(parse_geoip_index(&dat, &codes).unwrap()),
+            geosite_key: [0; 32],
+            geoip_key: [0; 32],
         };
         tracing::subscriber::with_default(subscriber, || {
             assert_eq!(assets.geoip_nets(&["cn".into()]).len(), 1);
@@ -1670,6 +1782,8 @@ mod scan_tests {
         GeoAssets {
             geosite: Some(parse_geosite_index(dat, &set).unwrap()),
             geoip: None,
+            geosite_key: [0; 32],
+            geoip_key: [0; 32],
         }
     }
 
@@ -1698,6 +1812,8 @@ mod scan_tests {
         let assets = tracing::subscriber::with_default(subscriber, || GeoAssets {
             geosite: Some(parse_geosite_index(&site, &site_codes).unwrap()),
             geoip: Some(parse_geoip_index(&ip, &ip_codes).unwrap()),
+            geosite_key: [0; 32],
+            geoip_key: [0; 32],
         });
 
         let output = std::fs::read_to_string(output.path()).unwrap();
@@ -1831,6 +1947,81 @@ mod scan_tests {
         let assets = GeoAssets::load_codes(&codes, &std::collections::HashSet::new());
         let expanded = assets.geosite_domains(&[format!("{}@{}", cat.code, attr)]);
         assert_eq!(expanded.len(), tool_count, "routing vs tool attr count");
+    }
+
+    #[test]
+    fn geosite_expansion_shares_domain_strings_between_calls() {
+        let dat = geosite_dat(&[(
+            "LAB",
+            vec![
+                domain_msg(2, "shared.example", &[]),
+                domain_msg(3, "Exact.Example", &[]),
+            ],
+        )]);
+        let assets = assets_for(&dat, &["lab"]);
+        let first = assets.geosite_domains(&["lab".to_string()]);
+        let second = assets.geosite_domains(&["lab".to_string()]);
+        assert_eq!(first.len(), 2);
+        match (&first[0], &second[0]) {
+            (GeositeDomain::Domain(a), GeositeDomain::Domain(b)) => {
+                assert!(Arc::ptr_eq(a, b))
+            }
+            _ => panic!("expected shared domain entries"),
+        }
+        match (&first[1], &second[1]) {
+            (GeositeDomain::Full(a), GeositeDomain::Full(b)) => {
+                assert!(Arc::ptr_eq(a, b));
+                assert_eq!(a.as_ref(), "exact.example");
+            }
+            _ => panic!("expected shared full entries"),
+        }
+        let matcher = GeositeMatcher::build(&first);
+        assert!(matcher.matches("www.shared.example"));
+        assert!(matcher.matches("EXACT.example"));
+    }
+
+    #[test]
+    fn geoip_key_tracks_only_the_geoip_asset_state() {
+        let base = GeoSourceSet::from_sources(
+            GeoSource::present(b"geosite-a".to_vec()),
+            GeoSource::present(b"geoip-a".to_vec()),
+        );
+        let geosite_changed = GeoSourceSet::from_sources(
+            GeoSource::present(b"geosite-b".to_vec()),
+            GeoSource::present(b"geoip-a".to_vec()),
+        );
+        let geoip_changed = GeoSourceSet::from_sources(
+            GeoSource::present(b"geosite-a".to_vec()),
+            GeoSource::present(b"geoip-b".to_vec()),
+        );
+        assert_eq!(base.geoip_key(), geosite_changed.geoip_key());
+        assert_ne!(base.geoip_key(), geoip_changed.geoip_key());
+        assert_ne!(
+            base.geoip_key(),
+            GeoSourceSet::from_sources(GeoSource::Unused, GeoSource::Unused).geoip_key()
+        );
+    }
+
+    #[test]
+    fn geosite_key_tracks_only_the_geosite_asset_state() {
+        let base = GeoSourceSet::from_sources(
+            GeoSource::present(b"geosite-a".to_vec()),
+            GeoSource::present(b"geoip-a".to_vec()),
+        );
+        let geoip_changed = GeoSourceSet::from_sources(
+            GeoSource::present(b"geosite-a".to_vec()),
+            GeoSource::present(b"geoip-b".to_vec()),
+        );
+        let geosite_changed = GeoSourceSet::from_sources(
+            GeoSource::present(b"geosite-b".to_vec()),
+            GeoSource::present(b"geoip-a".to_vec()),
+        );
+        assert_eq!(base.geosite_key(), geoip_changed.geosite_key());
+        assert_ne!(base.geosite_key(), geosite_changed.geosite_key());
+        assert_ne!(
+            base.geosite_key(),
+            GeoSourceSet::from_sources(GeoSource::Unused, GeoSource::Unused).geosite_key()
+        );
     }
 
     #[test]

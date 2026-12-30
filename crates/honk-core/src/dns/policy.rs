@@ -126,6 +126,11 @@ pub enum PolicyError {
         #[source]
         source: regex::Error,
     },
+    #[error("DNS policy contains invalid Fake-IP range: {source}")]
+    InvalidFakeIpRange {
+        #[source]
+        source: honk_config::dns::FakeIpRangeError,
+    },
     #[error("DNS canonical field is too large to encode")]
     FieldTooLarge,
 }

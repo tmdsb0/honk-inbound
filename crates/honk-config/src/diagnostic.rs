@@ -234,6 +234,9 @@ pub(crate) fn project_legacy(d: ConfigDiagnostic, source: SourceRef) -> Detailed
         "dns.optimistic_cache_ttl",
         "dns.optimistic_stale_reply_ttl",
         "dns.max_cache_size",
+        "dns.fake_ip",
+        "dns.fake_ip_range",
+        "dns.fake_ip_ttl",
         "experimental.clash_api.enabled",
         "experimental.cache_file.enabled",
         "experimental.cache_file.store_fakeip",
@@ -300,6 +303,9 @@ pub(crate) fn project_legacy(d: ConfigDiagnostic, source: SourceRef) -> Detailed
         "honk could not parse this value as an unsigned decimal integer in range; using fallback 30",
         "honk could not parse this value as an unsigned decimal integer in range; using fallback 10000",
         "honk could not parse this TTL as an unsigned 32-bit decimal integer; entry ignored",
+        "honk could not parse dns.fake_ip as off, ipv6 or all; using fallback: off",
+        "honk could not use dns.fake_ip_range (expected an IPv4 CIDR between /16 and /30 outside reserved LAN ranges); using fallback 198.18.0.0/16",
+        "honk could not parse dns.fake_ip_ttl as a positive unsigned integer; using fallback 60",
     );
     let mut diagnostic =
         DetailedDiagnostic::warning("legacy-config-warning", source, path, value, message);

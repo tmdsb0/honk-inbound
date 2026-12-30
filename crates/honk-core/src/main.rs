@@ -7,6 +7,27 @@ use honk_core::Cli;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// Default jemalloc options for the shipped binary. Without them jemalloc
+/// keeps freed large allocations as dirty pages in each arena (background
+/// threads off, 10 s dirty decay), so reload spikes never return to the idle
+/// RSS. Decay dirty and muzzy pages immediately and let a background thread
+/// do it, while `_RJEM_MALLOC_CONF` in the environment still overrides these
+/// defaults (jemalloc parses the environment after this symbol).
+#[cfg(all(feature = "jemalloc", target_os = "linux"))]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static JEMALLOC_MALLOC_CONF: Option<&'static libc::c_char> = Some(unsafe {
+    // The symbol is a `const char *`; build it from a byte string so it works
+    // whichever signedness `libc::c_char` has on the target.
+    union CStrPtr {
+        bytes: &'static u8,
+        chars: &'static libc::c_char,
+    }
+    CStrPtr {
+        bytes: &b"background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0\0"[0],
+    }
+    .chars
+});
+
 /// Keep the gateway's RSS high-water mark accountable at base-page
 /// granularity: with transparent huge pages, the allocator's page-granular
 /// returns to the OS stay backed in 2 MiB units.
@@ -100,5 +121,44 @@ mod tests {
             client.await.unwrap().unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         });
+    }
+
+    #[cfg(all(feature = "jemalloc", target_os = "linux"))]
+    #[test]
+    fn jemalloc_conf_enables_background_thread_and_immediate_decay() {
+        use std::ffi::CStr;
+
+        // The exported symbol must win over jemalloc's weak default so the
+        // shipped binary parses these defaults.
+        let conf = unsafe { tikv_jemalloc_sys::malloc_conf }.expect("exported malloc_conf");
+        let conf = unsafe { CStr::from_ptr(conf) }.to_str().unwrap();
+        assert_eq!(
+            conf,
+            "background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0"
+        );
+
+        fn opt<T: Copy>(name: &CStr) -> T {
+            let mut value = std::mem::MaybeUninit::<T>::uninit();
+            let mut len = std::mem::size_of::<T>();
+            // SAFETY: `value` and `len` match `T`, and `name` is a valid,
+            // NUL-terminated mallctl name.
+            let rc = unsafe {
+                tikv_jemalloc_sys::mallctl(
+                    name.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(rc, 0, "mallctl {name:?}");
+            assert_eq!(len, std::mem::size_of::<T>());
+            unsafe { value.assume_init() }
+        }
+
+        // The options jemalloc actually parsed, not just our string.
+        assert!(opt::<bool>(c"opt.background_thread"));
+        assert_eq!(opt::<isize>(c"opt.dirty_decay_ms"), 0);
+        assert_eq!(opt::<isize>(c"opt.muzzy_decay_ms"), 0);
     }
 }

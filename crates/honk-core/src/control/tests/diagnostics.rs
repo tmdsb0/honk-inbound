@@ -645,6 +645,7 @@ async fn c14_get_waits_for_a_consistent_reload_commit() {
         router: cp.traffic_router(),
         log_handle: crate::clash_api::logs::layer::<tracing_subscriber::Registry>().1,
         dns_service: cp.dns_service(),
+        synthetic_ip_table: cp.synthetic_ip_table(),
         stream_samplers: Arc::new(crate::clash_api::StreamSamplers::new()),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

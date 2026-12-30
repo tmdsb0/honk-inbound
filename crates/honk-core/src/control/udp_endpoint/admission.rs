@@ -374,6 +374,14 @@ impl UdpInitLease {
         self.socks5_relay.take()
     }
 
+    /// Whether this lease belongs to a SOCKS5 UDP association. SOCKS/HTTP
+    /// inbound flows never participate in Fake-IP restore (a phone tun2socks
+    /// client's own Fake-IPs must pass through untouched); only transparent
+    /// eBPF/TPROXY/NQUEUE leases do.
+    pub(in crate::control) fn is_socks5(&self) -> bool {
+        self.socks5_relay.is_some()
+    }
+
     /// Set by the SOCKS5 adapter from the UDP request header domain.
     pub(in crate::control) fn set_socks5_domain(&mut self, domain: String) {
         self.socks5_domain = Some(domain);

@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::HashMap;
 
 pub(super) fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
     let path = directory.join("config.dae");
@@ -785,6 +784,39 @@ fn cached_presence_and_rebased_active_semantics_are_both_required() {
 }
 
 #[test]
+fn a_node_two_cached_subscriptions_serve_is_admitted_once() {
+    const SHARED: &str = "socks5://127.0.0.1:1080#shared";
+    let temp = tempfile::tempdir().unwrap();
+    let loaded = fixture(
+        temp.path(),
+        "subscription {\n first: 'https://example.invalid/first'\n second: 'https://example.invalid/second'\n}",
+    );
+    let mut active = loaded.config.clone();
+    let [first, second] = &loaded.config.subscriptions[..] else {
+        panic!("two subscriptions");
+    };
+    for subscription in [first, second] {
+        cache_body(Path::new(&active.global.data_dir), subscription, SHARED);
+    }
+    let owners = |active: &Config| {
+        admit(loaded.clone(), active)
+            .unwrap()
+            .config
+            .nodes
+            .iter()
+            .filter(|node| node.name == "shared")
+            .map(|node| node.subscription_id.unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(owners(&active), [first.id]);
+
+    active.nodes.extend(
+        parse_subscription_content_with_diagnostics(second, SHARED, &mut Vec::new()).unwrap(),
+    );
+    assert_eq!(owners(&active), [second.id]);
+}
+
+#[test]
 fn revalidation_detects_a_new_higher_priority_dependency() {
     let working = std::env::current_dir().unwrap();
     let temp = tempfile::tempdir_in(&working).unwrap();
@@ -809,6 +841,64 @@ fn revalidation_detects_a_new_higher_priority_dependency() {
         .unwrap();
     assert_ne!(old.dependencies, dependencies);
     assert_eq!(dependencies[0].path, fs::canonicalize(higher).unwrap());
+}
+
+#[test]
+fn disk_validated_config_retains_geo_bytes_and_recheck_still_sees_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut loaded = fixture(temp.path(), "");
+    loaded.config.routing = honk_config::parser::parse_dae_config_with_detailed_diagnostics(
+        "routing { dip(geoip: lab) -> direct\n fallback: direct }",
+        &mut Vec::new(),
+    )
+    .unwrap()
+    .routing;
+    let active = loaded.config.clone();
+    let data_dir = Path::new(&active.global.data_dir);
+    fs::create_dir_all(data_dir).unwrap();
+    let path = data_dir.join("geoip.dat");
+    let dat = geoip_dat("lab", 2);
+    fs::write(&path, &dat).unwrap();
+    let requirements = GeoRequirements::for_traffic(&active.routing.rules);
+    let validated = validate_for_coordinator(
+        loaded.clone(),
+        loaded.sources[0].path.parent(),
+        &active,
+        data_dir,
+        SourceLimits::default(),
+        &mut Vec::new(),
+        &[],
+        None,
+        &[],
+    )
+    .unwrap();
+    let geo = validated
+        .geo_sources
+        .as_ref()
+        .expect("validated geo bytes are retained for the reload");
+    let snapshots = geo.snapshots(&requirements);
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].sha256, crate::configuration::digest(&dat));
+    assert_eq!(
+        validated.dependencies,
+        validated
+            .recapture_dependencies(&active, data_dir, SourceLimits::default(), &[])
+            .unwrap()
+    );
+    let replacement = geoip_dat("lab", 3);
+    fs::write(&path, &replacement).unwrap();
+    let changed = validated
+        .recapture_dependencies(&active, data_dir, SourceLimits::default(), &[])
+        .unwrap();
+    assert_ne!(validated.dependencies, changed);
+    assert_eq!(
+        changed[0].sha256,
+        crate::configuration::digest(&replacement)
+    );
+    assert_eq!(
+        validated.geo_sources.unwrap().snapshots(&requirements)[0].sha256,
+        crate::configuration::digest(&dat)
+    );
 }
 
 #[test]

@@ -76,6 +76,9 @@ impl ConnectionObservation {
     pub(super) fn udp_sniffed(&self, _domain: Option<&str>, _handoff: Option<&HandoffResult>) {}
 
     #[inline]
+    pub(super) fn fake_ip_domain(&self, _domain: Option<&str>, _handoff: Option<&HandoffResult>) {}
+
+    #[inline]
     pub(super) fn routed(&mut self, _decision: &mut RoutingDecision) {}
 
     #[inline]

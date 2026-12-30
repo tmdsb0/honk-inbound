@@ -20,6 +20,7 @@ pub mod cache;
 pub(crate) mod ecs;
 pub mod endpoint;
 pub mod engine;
+pub mod fake_ip;
 pub mod forwarder;
 pub(crate) mod node_host;
 pub mod outcome;

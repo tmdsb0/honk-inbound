@@ -57,6 +57,22 @@ use crate::{
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 
+/// Whether the packet's destination is the IPv4 Fake-IP range the control
+/// plane published. Only IPv4 packets participate (Fake-IP only synthesizes
+/// IPv4 answers); `prefix == 0` disables the hook entirely (`dns.fake_ip: off`).
+#[inline(always)]
+fn dst_is_fake_ipv4(pkt: &ParsedPacket) -> bool {
+    if pkt.ethh.ether_type != ETH_P_IP.to_be() {
+        return false;
+    }
+    let (base, prefix) = crate::maps::fake_ipv4_range();
+    if prefix == 0 {
+        return false;
+    }
+    let dst = u32::from_be(unsafe { pkt.tuples.five.dst_ip.u6_addr32[3] });
+    honk_ebpf_common::is_fake_ipv4(dst, base, prefix)
+}
+
 #[inline(always)]
 fn redirect_lan_packet_to_control_plane(
     ctx: &TcContext,
@@ -392,7 +408,7 @@ fn cached_udp_decision(
     if state.decision_token != 0 && (outbound != OUTBOUND_DIRECT || !offload || must != 0) {
         return Err(TC_ACT_SHOT);
     }
-    if outbound == OUTBOUND_DIRECT && (must != 0 || offload) {
+    if outbound == OUTBOUND_DIRECT && (must != 0 || offload) && !dst_is_fake_ipv4(pkt) {
         crate::stats::count_tx(ctx, outbound);
         ctx.skb.set_mark(mark | CLASSIFIED_MARK);
         return Err(TC_ACT_OK);
@@ -578,8 +594,9 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
             unsafe { tcp_state.meta.raw } & honk_ebpf_common::ROUTING_META_FLAG_OFFLOAD != 0;
 
         // DNS never carries the mode-offload bit; only a terminal must-direct
-        // result can pass natively on this path.
-        if outbound == OUTBOUND_DIRECT && (must != 0 || offload) {
+        // result can pass natively on this path. A cached direct pass never
+        // carries a Fake-IP destination out to WAN.
+        if outbound == OUTBOUND_DIRECT && (must != 0 || offload) && !dst_is_fake_ipv4(pkt) {
             crate::stats::count_tx(ctx, outbound);
             ctx.skb.set_mark(mark | CLASSIFIED_MARK);
             return Err(TC_ACT_OK);
@@ -762,6 +779,15 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
     };
     decision.apply_mode_flags(flags, pkt.tuples.five.dst_port);
 
+    // Fake-IP destinations live in a reserved local range that no real route
+    // can reach: never let mode offload or a must-direct decision send them
+    // out WAN. Everything except an explicit block is forced back to the
+    // control plane, which restores the real target from the synthetic table
+    // (a miss is dropped there, never dialed direct).
+    if decision.outbound as u8 != OUTBOUND_BLOCK && dst_is_fake_ipv4(pkt) {
+        decision.outbound = OUTBOUND_CONTROL_PLANE_ROUTING as u32;
+        decision.must = 0;
+    }
     let outbound = decision.outbound as u8;
     let mark = decision.mark;
     let must = decision.must as u8;
@@ -773,6 +799,7 @@ fn do_tproxy_lan_ingress(ctx: &TcContext, link_h_len: u32) -> Verdict {
     let offload_direct = pkt.tuples.five.dst_port != 53
         && must == 0
         && outbound != OUTBOUND_BLOCK
+        && outbound != OUTBOUND_CONTROL_PLANE_ROUTING
         && ((flags & honk_ebpf_common::DATAPATH_FLAG_OFFLOAD_ALL != 0)
             || (flags & honk_ebpf_common::DATAPATH_FLAG_OFFLOAD_RULE_DIRECT != 0
                 && outbound == OUTBOUND_DIRECT

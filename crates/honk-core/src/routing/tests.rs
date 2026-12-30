@@ -1724,3 +1724,250 @@ fn shared_matchers_intern_exact_ordered_lists_among_many_distinct_ones() {
     rebuilt.offer(&first);
     assert!(Arc::ptr_eq(&first[7], &rebuilt.ip(list(7))));
 }
+
+/// Builds a minimal geosite.dat: each category lists `Domain` (suffix) entries.
+fn synthetic_geosite(categories: &[(&str, &[&str])]) -> Vec<u8> {
+    fn varint(mut value: u64, out: &mut Vec<u8>) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    fn len_delimited(tag: u32, payload: &[u8], out: &mut Vec<u8>) {
+        varint(u64::from(tag) << 3 | 2, out);
+        varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+    let mut dat = Vec::new();
+    for (code, domains) in categories {
+        let mut entry = Vec::new();
+        len_delimited(1, code.as_bytes(), &mut entry);
+        for domain in *domains {
+            let mut domain_msg = Vec::new();
+            varint(1 << 3, &mut domain_msg); // field 1 (type), varint
+            varint(2, &mut domain_msg); // Domain = suffix match
+            len_delimited(2, domain.as_bytes(), &mut domain_msg);
+            len_delimited(2, &domain_msg, &mut entry);
+        }
+        len_delimited(1, &entry, &mut dat);
+    }
+    dat
+}
+
+#[test]
+fn shared_matchers_reuse_offered_geosite_matchers_by_source_key() {
+    use crate::dns::routing::DnsRouter;
+
+    let config = honk_config::parser::parse_dae_config(
+        "routing {\n domain(geosite:lab) -> block\n fallback: direct\n }\n\
+         dns { routing { request {\n qname(geosite:lab) -> reject\n fallback: asis\n } } }",
+    )
+    .unwrap();
+    let old_sources =
+        GeoSourceSet::from_bytes(synthetic_geosite(&[("LAB", &["old.example"])]), Vec::new());
+    let new_sources =
+        GeoSourceSet::from_bytes(synthetic_geosite(&[("LAB", &["new.example"])]), Vec::new());
+    assert_ne!(old_sources.geosite_key(), new_sources.geosite_key());
+
+    let mut first_shared = SharedMatchers::default();
+    let first_router =
+        Router::from_config_sharing(&config.routing, &old_sources, &mut first_shared).unwrap();
+    let first_dns = DnsRouter::new_sharing(&config.dns, &old_sources, &mut first_shared).unwrap();
+    let old_router_matcher = Arc::clone(first_router.geosite_matchers()[0]);
+    let old_dns_matcher = Arc::clone(first_dns.geosite_matchers()[0]);
+    assert!(Arc::ptr_eq(&old_router_matcher, &old_dns_matcher));
+
+    // A later build offered the live matchers reuses them while the geosite
+    // source state and selector code are unchanged.
+    let mut next_shared = SharedMatchers::default();
+    next_shared.offer_geosite(
+        first_router.geosite_source_key(),
+        first_router.geosite_bindings(),
+    );
+    next_shared.offer_geosite(first_dns.geosite_source_key(), first_dns.geosite_bindings());
+    let second_router =
+        Router::from_config_sharing(&config.routing, &old_sources, &mut next_shared).unwrap();
+    let second_dns = DnsRouter::new_sharing(&config.dns, &old_sources, &mut next_shared).unwrap();
+    assert!(Arc::ptr_eq(
+        &old_router_matcher,
+        second_router.geosite_matchers()[0]
+    ));
+    assert!(Arc::ptr_eq(
+        &old_router_matcher,
+        second_dns.geosite_matchers()[0]
+    ));
+
+    // Changed geosite.dat bytes change the source key, so the offer cannot
+    // hand the old matcher to a build over the new data.
+    let mut changed_shared = SharedMatchers::default();
+    changed_shared.offer_geosite(
+        first_router.geosite_source_key(),
+        first_router.geosite_bindings(),
+    );
+    changed_shared.offer_geosite(first_dns.geosite_source_key(), first_dns.geosite_bindings());
+    let changed_router =
+        Router::from_config_sharing(&config.routing, &new_sources, &mut changed_shared).unwrap();
+    let changed_matcher = Arc::clone(changed_router.geosite_matchers()[0]);
+    assert!(!Arc::ptr_eq(&old_router_matcher, &changed_matcher));
+    let conn = |domain: &str| ConnectionInfo {
+        domain: Some(domain.into()),
+        dst_ip: "192.0.2.2".parse().unwrap(),
+        dst_port: 443,
+        src_ip: "192.0.2.1".parse().unwrap(),
+        src_port: 12345,
+        protocol: "tcp",
+        process_name: None,
+        mac: None,
+        dscp: None,
+    };
+    assert_eq!(changed_router.route(&conn("new.example")), "block");
+    assert_eq!(changed_router.route(&conn("old.example")), "direct");
+    assert_eq!(first_router.route(&conn("old.example")), "block");
+}
+
+/// Builds a minimal geoip.dat: the category lists each IPv4 CIDR.
+fn synthetic_geoip(code: &str, cidrs: &[([u8; 4], u8)]) -> Vec<u8> {
+    fn varint(mut value: u64, out: &mut Vec<u8>) {
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    fn len_delimited(tag: u32, payload: &[u8], out: &mut Vec<u8>) {
+        varint(u64::from(tag) << 3 | 2, out);
+        varint(payload.len() as u64, out);
+        out.extend_from_slice(payload);
+    }
+    let mut entry = Vec::new();
+    len_delimited(1, code.as_bytes(), &mut entry);
+    for (octets, prefix) in cidrs {
+        let mut cidr = Vec::new();
+        len_delimited(1, octets, &mut cidr);
+        varint(2u64 << 3, &mut cidr);
+        varint(u64::from(*prefix), &mut cidr);
+        len_delimited(2, &cidr, &mut entry);
+    }
+    let mut dat = Vec::new();
+    len_delimited(1, &entry, &mut dat);
+    dat
+}
+
+#[test]
+fn shared_matchers_reuse_offered_geoip_matchers_by_source_key() {
+    use crate::dns::routing::{DnsResponseDecision, DnsRouter};
+
+    let config = honk_config::parser::parse_dae_config(
+        "routing {\n dip(geoip:LAB) -> block\n fallback: direct\n }\n\
+         dns { routing { response {\n ip(geoip:lab) -> reject\n fallback: accept\n } } }",
+    )
+    .unwrap();
+    let old_sources = GeoSourceSet::from_bytes(
+        Vec::new(),
+        synthetic_geoip("LAB", &[([198, 51, 100, 0], 24)]),
+    );
+    let new_sources = GeoSourceSet::from_bytes(
+        Vec::new(),
+        synthetic_geoip("LAB", &[([203, 0, 113, 0], 24)]),
+    );
+    assert_ne!(old_sources.geoip_key(), new_sources.geoip_key());
+
+    let mut first_shared = SharedMatchers::default();
+    let first_router =
+        Router::from_config_sharing(&config.routing, &old_sources, &mut first_shared).unwrap();
+    let first_dns = DnsRouter::new_sharing(&config.dns, &old_sources, &mut first_shared).unwrap();
+    let (old_code, old_router_trie) = first_router
+        .geoip_bindings()
+        .next()
+        .map(|(code, trie)| (code.to_string(), Arc::clone(trie)))
+        .expect("router holds the geoip selector");
+    let old_dns_trie = Arc::clone(first_dns.answer_ip_tries()[0]);
+    assert_eq!(old_code, "lab");
+    assert!(Arc::ptr_eq(&old_router_trie, &old_dns_trie));
+
+    // A later Router-only build offered only the live DNS selector reuses
+    // its trie without any traffic-router ip matcher offer.
+    let mut router_only_shared = SharedMatchers::default();
+    router_only_shared.offer_geoip(first_dns.geoip_source_key(), first_dns.geoip_bindings());
+    let second_router =
+        Router::from_config_sharing(&config.routing, &old_sources, &mut router_only_shared)
+            .unwrap();
+    let second_router_trie = Arc::clone(second_router.geoip_bindings().next().unwrap().1);
+    assert!(Arc::ptr_eq(&old_dns_trie, &second_router_trie));
+
+    // A later DNS-only build offered only the live Router selector reuses
+    // its trie.
+    let mut dns_only_shared = SharedMatchers::default();
+    dns_only_shared.offer_geoip(
+        first_router.geoip_source_key(),
+        first_router.geoip_bindings(),
+    );
+    let second_dns =
+        DnsRouter::new_sharing(&config.dns, &old_sources, &mut dns_only_shared).unwrap();
+    assert!(Arc::ptr_eq(
+        &old_router_trie,
+        second_dns.answer_ip_tries()[0]
+    ));
+
+    // A rebuilt DNS router offered its own live selector reuses it too.
+    let mut self_shared = SharedMatchers::default();
+    self_shared.offer_geoip(first_dns.geoip_source_key(), first_dns.geoip_bindings());
+    let rebuilt_dns = DnsRouter::new_sharing(&config.dns, &old_sources, &mut self_shared).unwrap();
+    assert!(Arc::ptr_eq(&old_dns_trie, rebuilt_dns.answer_ip_tries()[0]));
+
+    // Changed geoip.dat bytes change the source key, so old offers cannot
+    // hand an old trie to a build over the new data.
+    let mut changed_shared = SharedMatchers::default();
+    changed_shared.offer_geoip(
+        first_router.geoip_source_key(),
+        first_router.geoip_bindings(),
+    );
+    changed_shared.offer_geoip(first_dns.geoip_source_key(), first_dns.geoip_bindings());
+    changed_shared.offer(first_router.ip_matchers());
+    let changed_router =
+        Router::from_config_sharing(&config.routing, &new_sources, &mut changed_shared).unwrap();
+    let changed_dns =
+        DnsRouter::new_sharing(&config.dns, &new_sources, &mut changed_shared).unwrap();
+    let changed_router_trie = Arc::clone(changed_router.geoip_bindings().next().unwrap().1);
+    let changed_dns_trie = Arc::clone(changed_dns.answer_ip_tries()[0]);
+    assert!(Arc::ptr_eq(&changed_router_trie, &changed_dns_trie));
+    assert!(!Arc::ptr_eq(&old_router_trie, &changed_router_trie));
+
+    let conn = |ip: &str| ConnectionInfo {
+        domain: None,
+        dst_ip: ip.parse().unwrap(),
+        dst_port: 443,
+        src_ip: "192.0.2.1".parse().unwrap(),
+        src_port: 12345,
+        protocol: "tcp",
+        process_name: None,
+        mac: None,
+        dscp: None,
+    };
+    assert_eq!(changed_router.route(&conn("203.0.113.1")), "block");
+    assert_eq!(changed_router.route(&conn("198.51.100.1")), "direct");
+    assert_eq!(first_router.route(&conn("198.51.100.1")), "block");
+    let response =
+        |dns: &DnsRouter, ip: &str| dns.select_response("a.test", 1, &[ip.parse().unwrap()], "");
+    assert_eq!(
+        response(&changed_dns, "203.0.113.1"),
+        DnsResponseDecision::Reject
+    );
+    assert_eq!(
+        response(&changed_dns, "198.51.100.1"),
+        DnsResponseDecision::Accept
+    );
+    assert_eq!(
+        response(&first_dns, "198.51.100.1"),
+        DnsResponseDecision::Reject
+    );
+}

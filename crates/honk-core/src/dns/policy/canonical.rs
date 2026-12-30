@@ -178,6 +178,17 @@ pub(super) fn encode(config: &DnsConfig) -> Result<Vec<u8>, PolicyError> {
     writer.u64(u64::try_from(config.cache.max_size).map_err(|_| PolicyError::FieldTooLarge)?);
     writer.u64(STALE_RETENTION_SECS);
     writer.u32(config.cache.stale_reply_ttl);
+    // Fake-IP fields join the policy identity only when enabled, so `off`
+    // preserves the pre-Fake-IP canonical bytes exactly.
+    if config.fake_ip.is_enabled() {
+        writer.byte(fake_ip_mode(config.fake_ip));
+        let network = config
+            .fake_ip_range_net()
+            .map_err(|source| PolicyError::InvalidFakeIpRange { source })?;
+        writer.u32(u32::from(network.network()));
+        writer.u32(network.prefix_len() as u32);
+        writer.u32(config.effective_fake_ip_ttl());
+    }
     if let Some(network) = client_subnet {
         writer.byte(network.prefix_len());
         for octet in network.network().octets() {
@@ -318,6 +329,14 @@ fn response_action(writer: &mut Writer, action: &DnsResponseAction) -> Result<()
         }
     }
     Ok(())
+}
+
+fn fake_ip_mode(mode: honk_config::dns::FakeIpMode) -> u8 {
+    match mode {
+        honk_config::dns::FakeIpMode::Off => 0,
+        honk_config::dns::FakeIpMode::Ipv6 => 1,
+        honk_config::dns::FakeIpMode::All => 2,
+    }
 }
 
 fn strategy(config: &DnsConfig) -> u8 {

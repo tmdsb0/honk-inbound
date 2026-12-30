@@ -191,6 +191,7 @@ async fn spawn_app_with_config(mut config: Config, secret: &str, external_ui: &s
         router: control.traffic_router(),
         log_handle,
         dns_service: control.dns_service(),
+        synthetic_ip_table: control.synthetic_ip_table(),
         connection_pool: control.connection_pool(),
         stream_samplers: Arc::new(clash_api::StreamSamplers::new()),
     });
@@ -1786,13 +1787,34 @@ async fn test_cache_flush_endpoints() {
     let db = app.state.cache_db.as_ref().unwrap();
     db.save_clash_global("node-a");
 
-    // Nothing persists FakeIP mappings; the flush is accepted and touches nothing.
+    // The Fake-IP flush drops every in-memory synthetic mapping (and leaves
+    // the persisted Clash mode alone).
+    let fake_cfg = DnsConfig {
+        fake_ip: honk_config::dns::FakeIpMode::All,
+        ..Default::default()
+    };
+    assert!(app.state.synthetic_ip_table.reconfigure(&fake_cfg));
+    let fake = app
+        .state
+        .synthetic_ip_table
+        .allocate("fake-flush.test")
+        .expect("synthetic address");
     let resp = client
         .post(app.url("/cache/fakeip/flush"))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 204);
+    assert_eq!(
+        app.state.synthetic_ip_table.lookup_ip(fake.into()),
+        None,
+        "flush clears the synthetic table"
+    );
+    let off_cfg = DnsConfig {
+        fake_ip: honk_config::dns::FakeIpMode::Off,
+        ..Default::default()
+    };
+    app.state.synthetic_ip_table.reconfigure(&off_cfg);
     assert_eq!(db.load_clash_global().as_deref(), Some("node-a"));
 
     // DNS cache flush clears both the in-memory cache and persisted answers.
@@ -2138,6 +2160,7 @@ async fn test_dns_query_upstream_and_nxdomain() {
         router: app.state.router.clone(),
         log_handle: app.state.log_handle.clone(),
         dns_service: nx_service,
+        synthetic_ip_table: Arc::new(honk_core::dns::fake_ip::SyntheticIpTable::disabled()),
         connection_pool: app.state.connection_pool.clone(),
         stream_samplers: app.state.stream_samplers.clone(),
     });

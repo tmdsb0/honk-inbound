@@ -461,6 +461,29 @@ async fn reused_runtime_is_closed_by_the_new_owner_only_after_commit() {
 }
 
 #[test]
+fn build_reusing_reuses_a_hopping_node_across_nominal_port_changes() {
+    let mut hopped = node("hy2", NodeProtocol::Hysteria2);
+    hopped.hysteria2_mut().unwrap().port_hopping = Some("32000-32999".into());
+    hopped.port = 32112;
+    hopped.address = "hy2.example:32112".into();
+    hopped.id = hopped.derive_id();
+    let first = OutboundRuntimeRegistry::build(std::slice::from_ref(&hopped)).unwrap();
+    let mut reparsed = hopped.clone();
+    reparsed.port = 32745;
+    reparsed.address = "hy2.example:32745".into();
+    reparsed.id = reparsed.derive_id();
+    assert_eq!(reparsed.id, hopped.id);
+    let (second, reused) =
+        OutboundRuntimeRegistry::build_reusing(std::slice::from_ref(&reparsed), 64, Some(&first))
+            .unwrap();
+    assert!(reused.contains(&hopped.id));
+    assert!(Arc::ptr_eq(
+        &first.get(&hopped.id).unwrap(),
+        &second.get(&hopped.id).unwrap()
+    ));
+}
+
+#[test]
 fn build_reusing_ignores_parse_timestamps() {
     let mut parsed = node("trojan", NodeProtocol::Trojan);
     parsed.tls_mut().unwrap().sni = Some("example.com".to_string());

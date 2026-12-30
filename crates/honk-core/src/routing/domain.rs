@@ -7,10 +7,19 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub(crate) enum GeositeDomain {
-    Full(String),
-    Domain(String),
-    Keyword(String),
+    Full(Arc<str>),
+    Domain(Arc<str>),
+    Keyword(Arc<str>),
     Regex(Regex),
+}
+
+/// One compiled geosite selector: the normalized code that selected it and
+/// the matcher it resolved to. The code lets a later build offer the matcher
+/// back to [`super::SharedMatchers`] under the same source fingerprint.
+#[derive(Debug, Clone)]
+pub(crate) struct GeositeMatcherRef {
+    pub(crate) code: Arc<str>,
+    pub(crate) matcher: Arc<GeositeMatcher>,
 }
 
 /// Fast matcher over a compiled geosite domain list.
@@ -23,9 +32,9 @@ pub(crate) enum GeositeDomain {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GeositeMatcher {
     /// Exact host names, stored lowercased.
-    full: std::collections::HashSet<String>,
+    full: std::collections::HashSet<Arc<str>>,
     /// Dot-boundary suffixes, stored lowercased.
-    suffix: std::collections::HashSet<String>,
+    suffix: std::collections::HashSet<Arc<str>>,
     /// Case-sensitive substring automaton for keywords.
     keyword_ac: Option<aho_corasick::AhoCorasick>,
     /// Full regular expressions (matched against the original domain).
@@ -39,12 +48,12 @@ impl GeositeMatcher {
         for d in domains {
             match d {
                 GeositeDomain::Full(v) => {
-                    matcher.full.insert(v.to_lowercase());
+                    matcher.full.insert(lowercase_shared(v));
                 }
                 GeositeDomain::Domain(v) => {
-                    matcher.suffix.insert(v.to_lowercase());
+                    matcher.suffix.insert(lowercase_shared(v));
                 }
-                GeositeDomain::Keyword(v) => keywords.push(v.as_str()),
+                GeositeDomain::Keyword(v) => keywords.push(v.as_ref()),
                 GeositeDomain::Regex(re) => matcher.regex.push(re.clone()),
             }
         }
@@ -89,7 +98,7 @@ impl GeositeMatcher {
     }
 }
 
-pub(super) type DomainMatcherKey = Vec<(u8, String)>;
+pub(super) type DomainMatcherKey = Vec<(u8, Arc<str>)>;
 
 /// One `domain(...)` call. Every entry, including expanded geosite codes, is
 /// an alternative: dae ORs the arguments of a single call.
@@ -99,7 +108,7 @@ pub(super) struct DomainMatcher {
     suffixes: Vec<String>,
     keywords: Vec<String>,
     /// One matcher per configured selector, matched as their union.
-    pub(super) geosite: Vec<Arc<GeositeMatcher>>,
+    pub(super) geosite: Vec<GeositeMatcherRef>,
 }
 
 impl DomainMatcher {
@@ -109,7 +118,7 @@ impl DomainMatcher {
         keywords: &[String],
         regexes: &[String],
         geosite: &[GeositeDomain],
-        matchers: Vec<Arc<GeositeMatcher>>,
+        matchers: Vec<GeositeMatcherRef>,
     ) -> anyhow::Result<(DomainMatcherKey, Self)> {
         let mut patterns = Vec::with_capacity(regexes.len() + domains.len());
         for pattern in regexes {
@@ -127,14 +136,14 @@ impl DomainMatcher {
         }
         let mut key = patterns
             .iter()
-            .map(|pattern| (0, pattern.as_str().to_owned()))
-            .chain(suffixes.iter().cloned().map(|value| (1, value)))
-            .chain(keywords.iter().cloned().map(|value| (2, value)))
+            .map(|pattern| (0, Arc::from(pattern.as_str())))
+            .chain(suffixes.iter().map(|value| (1, Arc::from(value.as_str()))))
+            .chain(keywords.iter().map(|value| (2, Arc::from(value.as_str()))))
             .chain(geosite.iter().map(|domain| match domain {
-                GeositeDomain::Full(value) => (3, value.to_lowercase()),
-                GeositeDomain::Domain(value) => (4, value.to_lowercase()),
-                GeositeDomain::Keyword(value) => (5, value.clone()),
-                GeositeDomain::Regex(value) => (6, value.as_str().to_owned()),
+                GeositeDomain::Full(value) => (3, lowercase_shared(value)),
+                GeositeDomain::Domain(value) => (4, lowercase_shared(value)),
+                GeositeDomain::Keyword(value) => (5, Arc::clone(value)),
+                GeositeDomain::Regex(value) => (6, Arc::from(value.as_str())),
             }))
             .collect::<Vec<_>>();
         key.sort();
@@ -168,10 +177,21 @@ impl DomainMatcher {
             })
             || (!self.geosite.is_empty() && {
                 let lower = lowercase(domain);
-                bounded_any::<BOUNDED, _>(&self.geosite, deadline, |matcher| {
-                    matcher.matches_bounded::<BOUNDED>(domain, &lower, deadline)
+                bounded_any::<BOUNDED, _>(&self.geosite, deadline, |selector| {
+                    selector
+                        .matcher
+                        .matches_bounded::<BOUNDED>(domain, &lower, deadline)
                 })
             })
+    }
+}
+
+/// Shares an already-lowercase string; only names that change are allocated.
+fn lowercase_shared(value: &Arc<str>) -> Arc<str> {
+    if value.chars().any(char::is_uppercase) {
+        Arc::from(value.to_lowercase())
+    } else {
+        Arc::clone(value)
     }
 }
 

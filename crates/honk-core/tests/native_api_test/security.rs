@@ -501,6 +501,7 @@ async fn native_and_clash_tokens_do_not_cross_authorize() {
         router: app.control.traffic_router(),
         log_handle: clash_api::logs::layer::<tracing_subscriber::Registry>().1,
         dns_service: app.control.dns_service(),
+        synthetic_ip_table: app.control.synthetic_ip_table(),
         stream_samplers: Arc::new(clash_api::StreamSamplers::new()),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

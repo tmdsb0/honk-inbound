@@ -418,6 +418,29 @@ impl Default for RoutingMeta {
     }
 }
 
+/// Default Fake-IP IPv4 range base (`198.18.0.0/16`) as a host-order u32.
+/// The /16 keeps zero overlap with the phone tun2socks Fake-IP range
+/// `198.19.0.0/16`.
+pub const DEFAULT_FAKE_IPV4_BASE: u32 = u32::from_be_bytes([198, 18, 0, 0]);
+pub const DEFAULT_FAKE_IPV4_PREFIX_LEN: u32 = 16;
+
+/// Whether `addr` (host-order IPv4, e.g. `u32::from_be_bytes([198, 18, 1, 2])`)
+/// lies inside the Fake-IP range `base/prefix_len`. A zero base or a prefix
+/// length outside `1..=32` matches nothing, so an unwritten map disables the
+/// datapath hook.
+#[inline(always)]
+pub const fn is_fake_ipv4(addr: u32, base: u32, prefix_len: u32) -> bool {
+    if prefix_len == 0 || prefix_len > 32 || base == 0 {
+        return false;
+    }
+    let mask = if prefix_len == 32 {
+        u32::MAX
+    } else {
+        !(u32::MAX >> prefix_len)
+    };
+    (addr & mask) == (base & mask)
+}
+
 /// First 64 bits of the dae0/dae0peer ULA addresses (`fd00:686f:6e6b::/64`)
 /// as a big-endian u64.
 pub const DAE0_IPV6_PREFIX_HI: u64 = 0xfd00_686f_6e6b_0000;
@@ -652,6 +675,64 @@ const _: () = {
 unsafe impl aya::Pod for RedirectTuple {}
 #[cfg(not(target_arch = "bpf"))]
 unsafe impl aya::Pod for RedirectEntry {}
+
+#[cfg(test)]
+mod fake_ipv4_range_tests {
+    use super::*;
+
+    fn ip(a: u8, b: u8, c: u8, d: u8) -> u32 {
+        u32::from_be_bytes([a, b, c, d])
+    }
+
+    #[test]
+    fn default_range_is_198_18_slash_16_and_excludes_198_19() {
+        assert_eq!(DEFAULT_FAKE_IPV4_BASE, ip(198, 18, 0, 0));
+        assert_eq!(DEFAULT_FAKE_IPV4_PREFIX_LEN, 16);
+        for addr in [ip(198, 18, 0, 0), ip(198, 18, 0, 1), ip(198, 18, 255, 255)] {
+            assert!(is_fake_ipv4(
+                addr,
+                DEFAULT_FAKE_IPV4_BASE,
+                DEFAULT_FAKE_IPV4_PREFIX_LEN
+            ));
+        }
+        for addr in [
+            ip(198, 19, 0, 0),
+            ip(198, 19, 0, 1),
+            ip(198, 19, 255, 255),
+            ip(198, 17, 255, 255),
+            ip(198, 20, 0, 0),
+            ip(0, 0, 0, 0),
+        ] {
+            assert!(!is_fake_ipv4(
+                addr,
+                DEFAULT_FAKE_IPV4_BASE,
+                DEFAULT_FAKE_IPV4_PREFIX_LEN
+            ));
+        }
+    }
+
+    #[test]
+    fn disabled_or_invalid_range_matches_nothing() {
+        for prefix in [0, 33, u32::MAX] {
+            assert!(!is_fake_ipv4(
+                DEFAULT_FAKE_IPV4_BASE,
+                DEFAULT_FAKE_IPV4_BASE,
+                prefix
+            ));
+        }
+        assert!(!is_fake_ipv4(ip(1, 2, 3, 4), 0, 32));
+    }
+
+    #[test]
+    fn prefix_mask_matches_canonical_network_only() {
+        let base = ip(10, 20, 30, 0);
+        assert!(is_fake_ipv4(ip(10, 20, 30, 0), base, 24));
+        assert!(is_fake_ipv4(ip(10, 20, 30, 255), base, 24));
+        assert!(!is_fake_ipv4(ip(10, 20, 31, 0), base, 24));
+        assert!(is_fake_ipv4(ip(10, 20, 30, 7), ip(10, 20, 30, 7), 32));
+        assert!(!is_fake_ipv4(ip(10, 20, 30, 8), ip(10, 20, 30, 7), 32));
+    }
+}
 
 #[cfg(test)]
 mod nfqueue_abi_tests {

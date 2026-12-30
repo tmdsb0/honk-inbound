@@ -516,3 +516,41 @@ fn matcher_config(matcher: DnsDomainMatcher) -> DnsConfig {
     config.routing.request.fallback = DnsRequestAction::AsIs;
     config
 }
+
+#[test]
+fn fake_ip_fields_join_policy_identity_only_when_enabled() {
+    use honk_config::dns::FakeIpMode;
+
+    let default = DnsConfig::default();
+    let default_id = PolicyId::from_config(&default).unwrap();
+
+    // `off` ignores the other Fake-IP fields entirely.
+    let mut off_custom = default.clone();
+    off_custom.fake_ip_range = "198.19.0.0/16".into();
+    off_custom.fake_ip_ttl = 5;
+    assert_eq!(PolicyId::from_config(&off_custom).unwrap(), default_id);
+
+    let mut ipv6 = default.clone();
+    ipv6.fake_ip = FakeIpMode::Ipv6;
+    let mut all = ipv6.clone();
+    all.fake_ip = FakeIpMode::All;
+    let ipv6_id = PolicyId::from_config(&ipv6).unwrap();
+    let all_id = PolicyId::from_config(&all).unwrap();
+    assert_ne!(ipv6_id, default_id);
+    assert_ne!(ipv6_id, all_id);
+
+    let mut ipv6_other_range = ipv6.clone();
+    ipv6_other_range.fake_ip_range = "198.19.0.0/16".into();
+    assert_ne!(PolicyId::from_config(&ipv6_other_range).unwrap(), ipv6_id);
+
+    let mut ipv6_other_ttl = ipv6.clone();
+    ipv6_other_ttl.fake_ip_ttl = 30;
+    assert_ne!(PolicyId::from_config(&ipv6_other_ttl).unwrap(), ipv6_id);
+
+    let mut invalid = ipv6.clone();
+    invalid.fake_ip_range = "192.168.0.0/16".into();
+    assert!(matches!(
+        PolicyId::from_config(&invalid),
+        Err(PolicyError::InvalidFakeIpRange { .. })
+    ));
+}
