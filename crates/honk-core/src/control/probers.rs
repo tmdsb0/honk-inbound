@@ -469,7 +469,14 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                     .run(tokio::time::timeout_at(dns_deadline, attempt))
                     .await
                 {
-                    if !matches!(&result, Ok(Err(error)) if honk_outbound::proxy::is_packet_rejection(error))
+                    // A failure on the node's own detour belongs to the front,
+                    // not to the node: it is no verdict about this node.
+                    let front_failure = matches!(
+                        &result,
+                        Ok(Err(error)) if honk_outbound::proxy::failed_hop(error).is_some()
+                    );
+                    if !front_failure
+                        && !matches!(&result, Ok(Err(error)) if honk_outbound::proxy::is_packet_rejection(error))
                     {
                         let sample = result.as_ref().ok().and_then(|result| result.as_ref().ok());
                         dns_observation = Some(HealthObservation::probe(
@@ -482,24 +489,31 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                             }),
                         ));
                     }
-                    Some(match result {
-                        Ok(Ok(_)) => {
-                            let elapsed = start.elapsed();
-                            if let Some(reporter) = &reporter {
-                                reporter.probe_latency(elapsed);
+                    if front_failure {
+                        // Cancelled is the neutral score outcome: an attempt
+                        // that says nothing about this node.
+                        probe_finish(&reporter, ScoreOutcome::Cancelled);
+                        None
+                    } else {
+                        Some(match result {
+                            Ok(Ok(_)) => {
+                                let elapsed = start.elapsed();
+                                if let Some(reporter) = &reporter {
+                                    reporter.probe_latency(elapsed);
+                                }
+                                probe_finish(&reporter, ScoreOutcome::Success);
+                                Ok(elapsed)
                             }
-                            probe_finish(&reporter, ScoreOutcome::Success);
-                            Ok(elapsed)
-                        }
-                        Ok(Err(error)) => {
-                            probe_finish(&reporter, ScoreOutcome::from_error(&error));
-                            Err(error.context("UDP probe failed"))
-                        }
-                        Err(_) => {
-                            probe_finish(&reporter, ScoreOutcome::Timeout);
-                            Err(anyhow::anyhow!("UDP probe timeout"))
-                        }
-                    })
+                            Ok(Err(error)) => {
+                                probe_finish(&reporter, ScoreOutcome::from_error(&error));
+                                Err(error.context("UDP probe failed"))
+                            }
+                            Err(_) => {
+                                probe_finish(&reporter, ScoreOutcome::Timeout);
+                                Err(anyhow::anyhow!("UDP probe timeout"))
+                            }
+                        })
+                    }
                 } else {
                     None
                 }

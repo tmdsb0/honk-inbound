@@ -19,7 +19,7 @@ use std::sync::Arc;
 ///
 /// A node-level detour is bound once here and read from `NodeRuntime::detour()`.
 /// A **group-level** detour is different: it is built fresh on each dial by
-/// [`group_detour`] and passed to the protocol handler, and when present it
+/// [`group_detour_for_chain`] and passed to the protocol handler, and when present it
 /// **wins over** the node's own `dialer-proxy` (the dial path returns early).
 /// Both eventually feed the same `DetourPath` resolution, but they are two
 /// mechanisms with that precedence, not one binding read twice.
@@ -106,31 +106,49 @@ pub(crate) fn bind_node_detours(
     }
 }
 
-/// The detour that applies to a group, following the nested groups it draws
-/// its members from.
+/// The first explicit `detour:` named along a selection chain.
 ///
-/// `filter: group(X)` is a reference edge, not a copied node list: the group
-/// borrows X's current selection. It is meant to borrow the way that selection
-/// leaves the machine too, so a group naming no detour of its own inherits the
-/// first one found in a breadth-first walk of its upstream groups, in
-/// declaration order. An explicit `detour:`, including `direct`, wins and
-/// stops the walk. `visited` makes a
-/// cycle in the group graph harmless — the graph itself is only checked when
-/// the outbound registry is built, which is later than a flow's lookup.
-fn effective_group_detour<'a>(
-    config: &'a honk_config::Config,
-    group_name: &str,
-) -> Option<&'a str> {
-    let start = config
-        .groups
-        .iter()
-        .find(|group| group.name == group_name)?;
-    if let Some(detour) = start.detour.as_deref() {
-        return Some(detour);
+/// `chain` is a selection chain from the routing group down to the leaf node:
+/// `[group, ..sub-groups, leaf-node]`. Only the entries before the leaf are
+/// groups, and the outermost group that names a detour — including `direct` —
+/// wins, the same order the routing group resolves in. A chain naming a group
+/// and no leaf (the fallback for a build that keeps no chain) is walked the
+/// same way.
+///
+/// Walking the flow's own chain, rather than every group the routing group
+/// happens to reference, is what keeps a detour on one member group from
+/// applying to flows selected from a sibling: a group such as `Final`
+/// referencing `[Masque-JP, ISP-SUB, Lianshi]` where only the empty `Lianshi`
+/// names a detour still leaves every other member on its own path. A leaf's
+/// node name never matches a group, because a group may not share a name with
+/// a node.
+fn chain_detour_name<'a>(config: &'a honk_config::Config, chain: &[String]) -> Option<&'a str> {
+    chain.iter().find_map(|name| {
+        config
+            .groups
+            .iter()
+            .find(|group| &group.name == name)
+            .and_then(|group| group.detour.as_deref())
+    })
+}
+
+/// Whether a group's flows can ride a front anywhere in its static group
+/// graph: its own `detour:`, or one reachable through the nested groups it
+/// draws members from (and its `final:` fallback). An explicit `direct` counts
+/// — the group names a front even though the path is direct. This is the
+/// latency sweep's scheduling predicate, so it stays a conservative superset:
+/// the per-flow detour is resolved by [`group_detour_for_chain`].
+pub(crate) fn group_has_detour(config: &honk_config::Config, group_name: &str) -> bool {
+    let Some(start) = config.groups.iter().find(|group| group.name == group_name) else {
+        return false;
+    };
+    if start.detour.is_some() {
+        return true;
     }
     let mut visited = vec![start.name.as_str()];
-    let mut pending: std::collections::VecDeque<_> =
+    let mut pending: std::collections::VecDeque<&str> =
         start.groups.iter().map(String::as_str).collect();
+    pending.extend(start.final_outbound.as_deref());
     while let Some(name) = pending.pop_front() {
         if visited.contains(&name) {
             continue;
@@ -139,44 +157,25 @@ fn effective_group_detour<'a>(
         let Some(group) = config.groups.iter().find(|group| group.name == name) else {
             continue;
         };
-        if let Some(detour) = group.detour.as_deref() {
-            return Some(detour);
+        if group.detour.is_some() {
+            return true;
         }
         pending.extend(group.groups.iter().map(String::as_str));
+        pending.extend(group.final_outbound.as_deref());
     }
-    None
+    false
 }
 
-/// Whether a group's flows ride a front: its own `detour:`, or one inherited
-/// from a nested group it draws members from. An explicit `direct` counts —
-/// the group names a front even though the path is direct. The latency sweep
-/// uses this to decide which groups get their group observations refreshed.
-pub(crate) fn group_has_detour(config: &honk_config::Config, group_name: &str) -> bool {
-    effective_group_detour(config, group_name).is_some()
-}
-
-/// The path a group asks its members to leave through, when one applies.
-///
-/// A group resolves to a node only once a flow arrives, so its detour cannot
-/// be bound to that node the way a node's own is: which member carries the
-/// flow is decided per flow, and the name is resolved here and handed to the
-/// dial that needs it. A group that names no detour of its own inherits one
-/// from the nested groups it draws its members from — see the
-/// `effective_group_detour` helper below.
-///
-/// `None` means no detour applies — not that a named one is broken.
-/// A name that resolves to nothing leaves the flow on the node's own path
-/// rather than failing it, because the configuration was rejected at load
-/// before it could reach this point.
-pub(crate) fn group_detour(
+/// Turn a detour name into the path a dial needs: a built-in node, a node, or
+/// a group resolved fresh on each dial.
+fn detour_for_name(
     config: &honk_config::Config,
     proxies: &Arc<ProxyRegistry>,
     generation: &Arc<OutboundRuntimeRegistry>,
     manager: &Arc<GroupManager>,
-    group_name: &str,
+    name: &str,
     rider: NodeProtocol,
 ) -> Option<Arc<DetourPath>> {
-    let name = effective_group_detour(config, group_name)?;
     if matches!(name, honk_config::Config::BUILTIN_DIRECT_NODE) {
         let node = config.builtin_node(name)?;
         return Some(Arc::new(DetourPath::new(
@@ -206,28 +205,28 @@ pub(crate) fn group_detour(
     None
 }
 
-/// Resolve the detour for one dial, trying the routing group first and the
-/// selection chain's owning group second.
+/// The path a flow leaves through, given its selection chain.
 ///
-/// When a candidate came through a group's `final:` fallback the routing group
-/// (e.g. `Final`) names no `detour:` of its own and is not linked to the
-/// fallback group by a member edge, so looking the detour up by that name
-/// returns nothing. The chain records the real owning group as its
-/// second-to-last element; falling back to it keeps the front — and anything
-/// it inherits — applied to the dial. TCP and UDP dials used to spell this
-/// `.or_else` out independently.
+/// A group resolves to a node only once a flow arrives, so its detour cannot
+/// be bound to that node the way a node's own is: which member carries the
+/// flow is decided per flow, and the name is resolved here and handed to the
+/// dial that needs it. A group that names no detour of its own borrows the
+/// detour of the nested group it actually selects from — never a sibling's.
+///
+/// `None` means no detour applies — not that a named one is broken.
+/// A name that resolves to nothing leaves the flow on the node's own path
+/// rather than failing it, because the configuration was rejected at load
+/// before it could reach this point.
 pub(crate) fn group_detour_for_chain(
     config: &honk_config::Config,
     proxies: &Arc<ProxyRegistry>,
     generation: &Arc<OutboundRuntimeRegistry>,
     manager: &Arc<GroupManager>,
-    group_name: &str,
-    owning_group: Option<&str>,
+    chain: &[String],
     rider: NodeProtocol,
 ) -> Option<Arc<DetourPath>> {
-    group_detour(config, proxies, generation, manager, group_name, rider).or_else(|| {
-        owning_group.and_then(|via| group_detour(config, proxies, generation, manager, via, rider))
-    })
+    let name = chain_detour_name(config, chain)?;
+    detour_for_name(config, proxies, generation, manager, name, rider)
 }
 
 #[cfg(test)]
@@ -727,16 +726,17 @@ mod tests {
         config
     }
 
-    fn detour_of_group(config: &honk_config::Config, group: &str) -> Option<Arc<DetourPath>> {
+    fn detour_of_chain(config: &honk_config::Config, chain: &[&str]) -> Option<Arc<DetourPath>> {
         let (generation, _) =
             OutboundRuntimeRegistry::build_reusing(&config.nodes, 4, None).unwrap();
         let manager = Arc::new(GroupManager::new(&config.groups, &config.nodes));
-        group_detour(
+        let chain: Vec<String> = chain.iter().map(|name| (*name).to_string()).collect();
+        group_detour_for_chain(
             config,
             &Arc::new(ProxyRegistry::new()),
             &Arc::new(generation),
             &manager,
-            group,
+            &chain,
             NodeProtocol::Trojan,
         )
     }
@@ -747,7 +747,7 @@ mod tests {
     fn a_group_detour_naming_a_node_resolves_to_that_node() {
         let config = group_named("wallet", Some("front"));
         let front_id = config.nodes[0].id;
-        let path = detour_of_group(&config, "wallet").expect("a node name must resolve");
+        let path = detour_of_chain(&config, &["wallet", "leaf"]).expect("a node name must resolve");
         assert!(
             format!("{path:?}").contains(&front_id.to_string()),
             "the path must name the node the group pointed at: {path:?}"
@@ -755,7 +755,7 @@ mod tests {
     }
 
     /// A group detour naming a MASQUE node refuses a MASQUE rider at dial
-    /// time instead of nesting tunnels. The rider reaches `group_detour`
+    /// time instead of nesting tunnels. The rider reaches the chain resolver
     /// as an explicit argument, so the node front is judged like the group
     /// front is; the group itself needs no MASQUE member for this.
     #[tokio::test]
@@ -784,12 +784,12 @@ mod tests {
         let (generation, _) =
             OutboundRuntimeRegistry::build_reusing(&config.nodes, 4, None).unwrap();
         let manager = Arc::new(GroupManager::new(&config.groups, &config.nodes));
-        let path = group_detour(
+        let path = group_detour_for_chain(
             &config,
             &Arc::new(ProxyRegistry::new()),
             &Arc::new(generation),
             &manager,
-            "wallet",
+            &["wallet".to_string(), "leaf".to_string()],
             NodeProtocol::Masque,
         )
         .expect("a node name must resolve");
@@ -818,7 +818,7 @@ mod tests {
     fn a_group_detour_may_name_direct() {
         let config = group_named("wallet", Some("direct"));
         assert!(
-            detour_of_group(&config, "wallet").is_some(),
+            detour_of_chain(&config, &["wallet", "leaf"]).is_some(),
             "direct must resolve to the built-in node"
         );
     }
@@ -829,7 +829,7 @@ mod tests {
     fn a_group_naming_no_detour_has_none_to_apply() {
         let config = group_named("wallet", None);
         assert!(
-            detour_of_group(&config, "wallet").is_none(),
+            detour_of_chain(&config, &["wallet", "leaf"]).is_none(),
             "no name means no detour, not a broken one"
         );
     }
@@ -846,7 +846,7 @@ mod tests {
             ..Default::default()
         });
         assert!(
-            detour_of_group(&config, "wallet").is_none(),
+            detour_of_chain(&config, &["wallet", "leaf"]).is_none(),
             "a group is carried by its own detour, not a neighbour's"
         );
     }
@@ -864,7 +864,8 @@ mod tests {
             ..Default::default()
         });
         let front_id = config.nodes[0].id;
-        let path = detour_of_group(&config, "wallet").expect("an inherited detour must resolve");
+        let path = detour_of_chain(&config, &["wallet", "upstream", "leaf"])
+            .expect("an inherited detour must resolve");
         assert!(
             format!("{path:?}").contains(&front_id.to_string()),
             "the inherited path must name the upstream detour node: {path:?}"
@@ -889,7 +890,8 @@ mod tests {
             ..Default::default()
         });
         let front_id = config.nodes[0].id;
-        let path = detour_of_group(&config, "wallet").expect("a chained detour must resolve");
+        let path = detour_of_chain(&config, &["wallet", "mid", "upstream", "leaf"])
+            .expect("a chained detour must resolve");
         assert!(
             format!("{path:?}").contains(&front_id.to_string()),
             "the chain must reach the upstream detour node: {path:?}"
@@ -914,7 +916,8 @@ mod tests {
             detour: Some("front".into()),
             ..Default::default()
         });
-        let path = detour_of_group(&config, "wallet").expect("the group's own detour must resolve");
+        let path = detour_of_chain(&config, &["wallet", "upstream", "leaf"])
+            .expect("the group's own detour must resolve");
         let rendered = format!("{path:?}");
         assert!(
             rendered.contains(&own_id.to_string()),
@@ -926,7 +929,101 @@ mod tests {
         );
     }
 
-    /// A cycle in the nested-group graph must not hang the lookup.
+    /// The reported production shape: `Final` references several member
+    /// groups, and only the unrelated, empty `Lianshi` names `detour:
+    /// Qianzhi`. A flow whose selection path stays inside `ISP-SUB` (or
+    /// `Masque-JP`, or through a group referencing `Final` such as `Google`)
+    /// must not inherit `Qianzhi`; only a path that actually selects through
+    /// `Lianshi` does.
+    #[test]
+    fn a_sibling_member_groups_detour_does_not_leak_onto_another_members_path() {
+        let mut config = group_named("Lianshi", Some("front"));
+        for name in ["ISP-SUB", "Masque-JP"] {
+            config.groups.push(honk_config::group::Group {
+                name: name.into(),
+                policy: honk_config::group::GroupPolicy::Selector,
+                ..Default::default()
+            });
+        }
+        config.groups.push(honk_config::group::Group {
+            name: "Final".into(),
+            policy: honk_config::group::GroupPolicy::Selector,
+            groups: vec!["Masque-JP".into(), "ISP-SUB".into(), "Lianshi".into()],
+            ..Default::default()
+        });
+        config.groups.push(honk_config::group::Group {
+            name: "Google".into(),
+            policy: honk_config::group::GroupPolicy::Fallback,
+            groups: vec!["Final".into()],
+            ..Default::default()
+        });
+        for chain in [
+            vec!["Final", "ISP-SUB", "hk"],
+            vec!["Final", "Masque-JP", "jp-h3"],
+            vec!["Google", "Final", "ISP-SUB", "hk"],
+            vec!["Google", "Final", "Masque-JP", "jp-h3"],
+        ] {
+            assert!(
+                detour_of_chain(&config, &chain).is_none(),
+                "{chain:?} must not ride the sibling Lianshi's detour"
+            );
+        }
+        let front_id = config.nodes[0].id;
+        for chain in [
+            vec!["Final", "Lianshi", "leaf"],
+            vec!["Google", "Final", "Lianshi", "leaf"],
+        ] {
+            let path = detour_of_chain(&config, &chain)
+                .unwrap_or_else(|| panic!("{chain:?} selects through Lianshi and must inherit"));
+            assert!(
+                format!("{path:?}").contains(&front_id.to_string()),
+                "{chain:?} must name the front Lianshi's detour points at"
+            );
+        }
+    }
+
+    /// The selection chain built by `GroupManager` feeds the same rule: `Final`
+    /// defaulting to `ISP-SUB` resolves to `ISP-SUB`'s node with no detour,
+    /// even though `Lianshi` (with a detour) is another of its members.
+    #[test]
+    fn a_real_selection_chain_does_not_pick_up_a_sibling_detour() {
+        let mut config = group_named("Lianshi", Some("front"));
+        let hk = socks5_node("hk", "127.0.0.1:9".parse().unwrap());
+        config.nodes.push(hk.clone());
+        config.groups.push(honk_config::group::Group {
+            name: "ISP-SUB".into(),
+            policy: honk_config::group::GroupPolicy::Selector,
+            nodes: vec![hk.id],
+            ..Default::default()
+        });
+        config.groups.push(honk_config::group::Group {
+            name: "Final".into(),
+            policy: honk_config::group::GroupPolicy::Selector,
+            groups: vec!["ISP-SUB".into(), "Lianshi".into()],
+            default: Some("ISP-SUB".into()),
+            ..Default::default()
+        });
+        let manager = Arc::new(GroupManager::new(&config.groups, &config.nodes));
+        let chain = manager
+            .selection_chain_for_network("Final", honk_outbound::group::SelectionNetwork::Tcp);
+        assert_eq!(chain, vec!["Final", "ISP-SUB", "hk"]);
+        let (generation, _) =
+            OutboundRuntimeRegistry::build_reusing(&config.nodes, 4, None).unwrap();
+        let path = group_detour_for_chain(
+            &config,
+            &Arc::new(ProxyRegistry::new()),
+            &Arc::new(generation),
+            &manager,
+            &chain,
+            NodeProtocol::Trojan,
+        );
+        assert!(
+            path.is_none(),
+            "Final's real selection chain {chain:?} must stay on its own path"
+        );
+    }
+
+    /// A cycle in the nested-group graph must not hang the static predicate.
     #[test]
     fn inheritance_walks_a_cycle_only_once() {
         let mut config = group_named("wallet", None);
@@ -937,7 +1034,8 @@ mod tests {
             policy: honk_config::group::GroupPolicy::Selector,
             ..Default::default()
         });
-        assert!(detour_of_group(&config, "wallet").is_none());
+        assert!(detour_of_chain(&config, &["wallet", "leaf"]).is_none());
+        assert!(!group_has_detour(&config, "wallet"));
     }
 
     /// The sweep's front-group predicate: explicit, inherited, and `direct`
@@ -962,10 +1060,17 @@ mod tests {
             detour: Some("direct".into()),
             ..Default::default()
         });
+        config.groups.push(honk_config::group::Group {
+            name: "final_child".into(),
+            final_outbound: Some("fronted".into()),
+            policy: honk_config::group::GroupPolicy::Fallback,
+            ..Default::default()
+        });
         assert!(group_has_detour(&config, "fronted"));
         assert!(!group_has_detour(&config, "plain"));
         assert!(group_has_detour(&config, "child"));
         assert!(group_has_detour(&config, "directed"));
+        assert!(group_has_detour(&config, "final_child"));
         assert!(!group_has_detour(&config, "missing"));
     }
 }

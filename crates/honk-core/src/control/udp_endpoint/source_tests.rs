@@ -856,10 +856,9 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
         identity_b.0,
         identity_b.1,
     ));
-    // Five failures sit on the node — one below the traffic-death threshold
-    // of six. The transport-timeout failure below supplies the sixth and
-    // marks DataUdp dead.
-    for _ in 0..5 {
+    // Traffic failures never decide liveness: a burst leaves DataUdp alive
+    // and only queues the emergency probe.
+    for _ in 0..20 {
         alive.report_unavailable_traffic(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
@@ -874,6 +873,22 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
     let remote_end = io::Error::new(io::ErrorKind::ConnectionAborted, "remote source END");
     assert!(!owner.handle_transport_error(&remote_end));
     owner.fail(ScoreOutcome::from_io_error(&remote_end));
+    assert!(
+        alive.is_alive_for(
+            node.id,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        ),
+        "the source failure reports traffic failure but never marks the node dead"
+    );
+    // The emergency probe verdict (three probe failures) marks DataUdp dead.
+    for _ in 0..3 {
+        alive.mark_dead_for(
+            node.id,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        );
+    }
     assert!(!alive.is_alive_for(
         node.id,
         honk_outbound::alive::ProbeDomain::DataUdp,

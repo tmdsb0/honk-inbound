@@ -539,10 +539,12 @@ pub struct Group {
     /// Unlike a node's own detour, a group's cannot be bound to anything ahead
     /// of time: which member carries a flow is decided when the flow arrives.
     /// The name is therefore resolved on each dial and applied to whichever
-    /// member the group then picks. A group naming none inherits the detour of
-    /// the first nested group in `groups` that has one, because
-    /// `filter: group(X)` borrows X's selection rather than copying a node
-    /// list. An explicit name, including `direct`, stops that walk.
+    /// member the group then picks. A group naming none borrows the detour of
+    /// the nested group its selection actually passes through — the same
+    /// `filter: group(X)` reference it borrows the selection from — so a front
+    /// on one member group never applies to a flow selected from a sibling
+    /// member group. An explicit name, including `direct`, wins for every
+    /// member of this group.
     ///
     /// Groups that name no detour serialize exactly as they always have:
     /// a `"detour": null` on every group would be noise in every written

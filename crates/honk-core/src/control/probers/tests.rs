@@ -1134,14 +1134,30 @@ async fn http_probe_rides_own_detour_when_front_answers() {
     );
 }
 
+/// A probe that cannot get through the node's own front is reported as a
+/// front failure with no observation: the front is what failed, and charging
+/// it to the node is what marked healthy riders dead.
 #[tokio::test]
-async fn http_probe_fails_when_own_detour_front_is_down() {
+async fn http_probe_reports_a_dead_own_detour_as_a_front_failure() {
     let (prober, rider_id, peer_addr, peer, _) = detour_probe_setup(false, true).await;
-    let result = probe_rider(&prober, rider_id, peer_addr).await;
+    let outcome = prober
+        .probe_http(
+            rider_id,
+            peer_addr,
+            &format!("http://{peer_addr}/"),
+            Duration::from_secs(2),
+            Default::default(),
+        )
+        .await;
     peer.abort();
     assert!(
-        !matches!(result, HttpProbeResult::WarmSuccess(_)),
-        "probe through a dead front must fail, got {result:?}"
+        matches!(outcome.result, HttpProbeResult::FrontFailure(_)),
+        "a dead front must be reported as a front failure, got {:?}",
+        outcome.result
+    );
+    assert!(
+        outcome.observation.is_none(),
+        "a front failure is no observation about the node"
     );
 }
 

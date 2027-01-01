@@ -961,14 +961,23 @@ impl AliveDialerSet {
                     _ = this.url_group_wake_notify.notified(), if emergency_workers.len() < concurrency => {}
                     node = trigger_rx.recv(), if emergency_workers.len() < concurrency => {
                         if let Some(id) = node {
-                            {
+                            let request = this.take_trigger_request(id);
+                            if request.tcp || request.udp {
                                 let mut states = this.states.write();
-                                // The emergency probe runs TCP only; UDP
-                                // backoff stays with the UDP domains.
                                 if let Some(entry) = states.get_mut(&id) {
-                                    for ipver in [IpVersion::V4, IpVersion::V6] {
-                                        entry[alive_index(ProbeDomain::Tcp, ipver)]
-                                            .cooldown_until = Instant::now();
+                                    if request.tcp {
+                                        for ipver in [IpVersion::V4, IpVersion::V6] {
+                                            entry[alive_index(ProbeDomain::Tcp, ipver)]
+                                                .cooldown_until = Instant::now();
+                                        }
+                                    }
+                                    if request.udp {
+                                        for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+                                            for ipver in [IpVersion::V4, IpVersion::V6] {
+                                                entry[alive_index(domain, ipver)].cooldown_until =
+                                                    Instant::now();
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -976,9 +985,17 @@ impl AliveDialerSet {
                             emergency_workers.spawn(async move {
                                 if let Ok(permit) = this.acquire_health_probe() {
                                     let cancel = permit.cancellation();
-                                    this.probe_node(id, timeout).await;
-                                    if this.take_trigger_custom_urls(id) {
+                                    if request.tcp {
+                                        this.probe_node(id, timeout).await;
+                                    }
+                                    if request.custom_urls {
                                         this.probe_triggered_custom_urls(id, timeout, &cancel)
+                                            .await;
+                                    }
+                                    if request.udp {
+                                        let registration =
+                                            this.registered.read().get(&id).cloned();
+                                        this.probe_node_udp_registered(id, timeout, registration)
                                             .await;
                                     }
                                 }

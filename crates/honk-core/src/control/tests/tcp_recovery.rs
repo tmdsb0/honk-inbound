@@ -379,10 +379,20 @@ async fn loopback_recovery(
             1
         );
     } else {
+        // The failed node is retried inside this flow; the rapid dial
+        // failures land inside the 2s coalescing window, so they count once
+        // and must not strike-demote the node for a single burst.
         assert!(
-            handle
+            !handle
                 .alive_set
                 .is_failure_demoted(node_a.id, ProbeDomain::Tcp, IpVersion::V4)
+        );
+        assert!(
+            !handle
+                .alive_set
+                .get_probe_history(node_a.id, ProbeDomain::Tcp, IpVersion::V4)
+                .is_empty(),
+            "the failed dials are still recorded as observations"
         );
     }
     client.shutdown().await?;

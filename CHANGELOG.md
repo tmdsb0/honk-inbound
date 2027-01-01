@@ -6,6 +6,29 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.2.5] - 2026-12-31
+
+### Added
+
+- Subscription, geodata and external UI downloads request `Accept-Encoding: gzip, br` and stream-decode the response under the existing wire and plaintext size caps.
+
+### Fixed
+
+- Real-traffic failures no longer mark a node dead on their own: they record the observation and trigger the failing domain's existing emergency health probe (2s cooldown, node-deduplicated) whose probe threshold decides liveness, so a burst of failed flows to one blocked target cannot eject a healthy node.
+- Dial-failure strike demotion coalesces failures within a 2-second window, so a same-millisecond burst of concurrent dial failures counts once and cannot instantly demote a node, while sustained failures still accumulate.
+- AnyTLS now tolerates high-latency peers instead of tearing down healthy sessions and streams after three seconds: the SYNACK deadline, the mid-frame stall timeout after an inbound budget wait, and the overflow reader-stall grace all allow six seconds.
+- A DNS over TCP or TLS query retries on a new connection when the reused one fails, instead of on another idle one that the upstream may have closed as well.
+- Geodata updates and full configuration validation no longer fail because two subscriptions serve the same node; startup and reload already accept that.
+- A group's `detour:` now applies only to flows whose own selection path passes through the group that names it. A member group's front no longer attaches itself to the sibling members of a group that merely references it, so one member group's unreachable front can no longer fail (and, through dial-failure accounting, mark dead) nodes selected from another member group.
+- Manual group probes, the periodic fronted-group refresh, and the clash delay tests measure each member through the front on that member's own path instead of one front shared by the whole group.
+- A detour failure is never charged to the node it carries. A front that cannot be set up — its group selects no member, or the leg never got a front — used to be blamed on the rider, whose six following traffic failures then marked a healthy node dead and cut its flows. Dial failures (TCP and UDP) now charge only a named front, and a probe that fails on the node's own front is reported as a front failure with no observation about the node, so the health ledger no longer marks the rider dead.
+- A port-hopping Hysteria2 node keeps the same node ID and reuses its runtime when a subscription fetch changes its nominal port, since hopping dials only its hop set.
+- Linux kernels with two-segment release strings (such as `7.4` or `7.4-rc1`) now attach TCX classifiers and FD-owned cgroup BPF links directly instead of falling back to legacy netlink TC or `BPF_PROG_ATTACH`, and parse kernel release strings without failing or truncating the patch version.
+- Routing parenthesis errors point to the start of the unfinished statement or to the line with the extra closing parenthesis.
+- Session pools shut themselves down when the last owner drops, so releasing a generation without an explicit retirement no longer panics in-flight dial tasks with `running pool cannot receive shutdown`.
+- `POST /api/v1/config/validate` accepts JSON bodies up to 1 MiB instead of 64 KiB, so a configuration spread over several files can be checked in one request.
+- Split the WAN egress classifier into tail-called TCP/UDP handlers so it fits the kernel verifier's per-program instruction budget on 6.12; the routing decision is evaluated once at the TC entry and carried to the tail through scratch.
+
 ## [0.2.5-rc.3] - 2026-12-29
 
 ### Fixed
@@ -539,7 +562,8 @@ Summarised from the [release notes](https://github.com/daeuniverse/honk/releases
 - Shared UDP sources survive malformed SOCKS5, Trojan and Juicity datagrams.
 - QUIC session tickets honour `skip_cert_verify`, and a reload restores warm carriers and probes.
 
-[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.3...HEAD
+[Unreleased]: https://github.com/daeuniverse/honk/compare/v0.2.5...HEAD
+[0.2.5]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.3...v0.2.5
 [0.2.5-rc.3]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.2...v0.2.5-rc.3
 [0.2.5-rc.2]: https://github.com/daeuniverse/honk/compare/v0.2.5-rc.1...v0.2.5-rc.2
 [0.2.5-rc.1]: https://github.com/daeuniverse/honk/compare/v0.2.4...v0.2.5-rc.1

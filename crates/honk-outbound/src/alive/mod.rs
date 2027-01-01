@@ -120,6 +120,10 @@ pub enum HttpProbeResult {
     WarmSuccess(Duration),
     SetupFailure(String),
     ExchangeFailure(String),
+    /// The probe failed on the node's own detour (its front): the front could
+    /// not carry the leg, so the outcome says nothing about the node itself
+    /// and must not charge its health.
+    FrontFailure(String),
     LocalRefusal(crate::proxy::PacketRejection),
     Cancelled,
 }
@@ -241,31 +245,17 @@ const fn probe_failure_threshold(domain: ProbeDomain) -> u32 {
     }
 }
 
-/// Returns the failure threshold for traffic-based health checks.
-///
-/// Six consecutive real-traffic failures with no success in between
-/// isolate the node (alive = false) in that domain/family: a few failures
-/// in a row are common on lossy paths, target-side resets, or a burst of
-/// flows racing a node's outage/recovery, and each one used to kill live
-/// calls on the same node. Any success resets the streak, so a healthy node
-/// never accumulates to six. Recovery is left to the health-check probe,
-/// whose first success revives the node.
-const fn traffic_failure_threshold(_domain: ProbeDomain) -> u32 {
-    6
-}
-
 #[derive(Debug, Clone)]
 struct PerProtocolState {
     alive: bool,
     /// A probe or traffic outcome has reached this state; a fresh state's
     /// `alive: true` is only the optimistic default.
     measured: bool,
-    /// Probe-based consecutive failures.
+    /// Probe-based consecutive failures — the only counter that owns
+    /// liveness.
     consecutive_failures: u32,
     /// Probe-based consecutive successes (for recovery hysteresis).
     consecutive_successes: u32,
-    /// Traffic-based consecutive failures (separate counter, higher thresholds).
-    traffic_failures: u32,
     cooldown_until: Instant,
     /// When true, the node is in deep backoff: probes continue on the slow
     /// max_cooldown cadence until resuscitation.
@@ -280,7 +270,6 @@ impl PerProtocolState {
         self.measured = true;
         self.consecutive_failures = 0;
         self.consecutive_successes = 0;
-        self.traffic_failures = 0;
         self.stopped = false;
         self.cooldown_until = Instant::now();
     }
@@ -292,7 +281,6 @@ impl PerProtocolState {
             && self.alive
             && self.consecutive_failures == 0
             && self.consecutive_successes == 0
-            && self.traffic_failures == 0
             && !self.stopped
     }
 
@@ -302,7 +290,6 @@ impl PerProtocolState {
             measured: false,
             consecutive_failures: 0,
             consecutive_successes: 0,
-            traffic_failures: 0,
             cooldown_until: Instant::now(),
             stopped: false,
         }
@@ -317,6 +304,45 @@ impl Default for PerProtocolState {
 
 fn fresh_states() -> [PerProtocolState; ALIVE_STATES_PER_NODE] {
     std::array::from_fn(|_| PerProtocolState::new())
+}
+
+/// Work requested for one node popped from the emergency probe queue.
+///
+/// Traffic failures and wake-ups for the same node merge into one entry:
+/// liveness is decided by probes, so a failing flow asks for the probe that
+/// owns its domain instead of touching the alive flag itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EmergencyProbeRequest {
+    /// Run the TCP/HTTP node probe.
+    tcp: bool,
+    /// Also probe the group's custom check URLs after the global probe.
+    custom_urls: bool,
+    /// Run the UDP data-path/DNS probe.
+    udp: bool,
+}
+
+impl EmergencyProbeRequest {
+    fn tcp(custom_urls: bool) -> Self {
+        Self {
+            tcp: true,
+            custom_urls,
+            udp: false,
+        }
+    }
+
+    fn udp() -> Self {
+        Self {
+            tcp: false,
+            custom_urls: false,
+            udp: true,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.tcp |= other.tcp;
+        self.custom_urls |= other.custom_urls;
+        self.udp |= other.udp;
+    }
 }
 
 type EbpfAliveCallback = dyn Fn(Uuid, u8, u32, u32, bool) + Send + Sync;
@@ -415,12 +441,11 @@ pub struct AliveDialerSet {
     max_cooldown: Duration,
     /// Bounded node-deduplicated emergency probe queue. A pending node owns
     /// at most one entry, so traffic failure storms cannot grow memory. The
-    /// value records whether custom `check_url` probing should also run after
-    /// the global TCP probe (coalesced via `|=` when a failure trigger arrives
-    /// alongside a node-only wake).
+    /// value records which probes the pending wake should run (merged when a
+    /// trigger arrives alongside another request for the same node).
     trigger_tx: tokio::sync::mpsc::Sender<Uuid>,
     trigger_rx: Mutex<Option<tokio::sync::mpsc::Receiver<Uuid>>>,
-    trigger_pending: Mutex<HashMap<Uuid, bool>>,
+    trigger_pending: Mutex<HashMap<Uuid, EmergencyProbeRequest>>,
     health_control: Mutex<runner::HealthControl>,
     health_mode: tokio::sync::watch::Sender<runner::HealthMode>,
     health_changed: tokio::sync::Notify,
@@ -1085,24 +1110,29 @@ impl AliveDialerSet {
     }
 
     pub fn trigger_probe(&self, node_id: Uuid) {
-        self.enqueue_trigger_probe(node_id, true);
+        self.enqueue_trigger_probe(node_id, EmergencyProbeRequest::tcp(true));
     }
 
     pub(super) fn trigger_probe_node_only(&self, node_id: Uuid) {
-        self.enqueue_trigger_probe(node_id, false);
+        self.enqueue_trigger_probe(node_id, EmergencyProbeRequest::tcp(false));
     }
 
-    fn enqueue_trigger_probe(&self, node_id: Uuid, probe_custom_urls: bool) {
+    /// Queue a UDP emergency probe (DNS exchange + data-path handshake).
+    pub(super) fn trigger_probe_udp(&self, node_id: Uuid) {
+        self.enqueue_trigger_probe(node_id, EmergencyProbeRequest::udp());
+    }
+
+    fn enqueue_trigger_probe(&self, node_id: Uuid, request: EmergencyProbeRequest) {
         let _control = self.health_control.lock();
         if *self.health_mode.borrow() != runner::HealthMode::Running {
             return;
         }
         let mut pending = self.trigger_pending.lock();
         if let Some(existing) = pending.get_mut(&node_id) {
-            *existing |= probe_custom_urls;
+            existing.merge(request);
             return;
         }
-        pending.insert(node_id, probe_custom_urls);
+        pending.insert(node_id, request);
         if self.trigger_tx.try_send(node_id).is_err() {
             // Queue saturation drops this request (a later traffic failure or
             // periodic sweep retries it), and releases its dedup reservation.
@@ -1110,12 +1140,15 @@ impl AliveDialerSet {
         }
     }
 
-    pub(super) fn take_trigger_custom_urls(&self, node_id: Uuid) -> bool {
+    /// Consume the pending request for a node popped from the emergency
+    /// queue. The map entry stays in place until `finish_trigger_probe` so
+    /// triggers arriving during the probe still coalesce into this node.
+    fn take_trigger_request(&self, node_id: Uuid) -> EmergencyProbeRequest {
         self.trigger_pending
             .lock()
             .get_mut(&node_id)
-            .map(|flag| std::mem::replace(flag, false))
-            .unwrap_or(false)
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     pub(crate) fn finish_trigger_probe(&self, node_id: Uuid) {
@@ -1204,8 +1237,18 @@ mod trigger_tests {
         }
         set.trigger_probe(same);
         assert_eq!(receiver.try_recv(), Ok(same));
-        assert!(set.take_trigger_custom_urls(same));
-        assert!(!set.take_trigger_custom_urls(same));
+        assert_eq!(
+            set.take_trigger_request(same),
+            EmergencyProbeRequest {
+                tcp: true,
+                custom_urls: true,
+                udp: false,
+            }
+        );
+        assert_eq!(
+            set.take_trigger_request(same),
+            EmergencyProbeRequest::default()
+        );
         set.finish_trigger_probe(same);
 
         // A failure trigger coalesces custom-URL probing onto a queued node-only wake.
@@ -1213,7 +1256,30 @@ mod trigger_tests {
         assert_eq!(receiver.try_recv(), Ok(same));
         set.trigger_probe(same);
         assert!(receiver.try_recv().is_err());
-        assert!(set.take_trigger_custom_urls(same));
+        assert_eq!(
+            set.take_trigger_request(same),
+            EmergencyProbeRequest {
+                tcp: true,
+                custom_urls: true,
+                udp: false,
+            }
+        );
+        set.finish_trigger_probe(same);
+
+        // A UDP traffic failure merges into a pending TCP wake instead of
+        // queueing a second probe for the same node.
+        set.trigger_probe_node_only(same);
+        assert_eq!(receiver.try_recv(), Ok(same));
+        set.trigger_probe_udp(same);
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            set.take_trigger_request(same),
+            EmergencyProbeRequest {
+                tcp: true,
+                custom_urls: false,
+                udp: true,
+            }
+        );
         set.finish_trigger_probe(same);
     }
 }

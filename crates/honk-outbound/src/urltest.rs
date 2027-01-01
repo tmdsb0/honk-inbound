@@ -658,6 +658,45 @@ pub async fn urltest_group_with_feedback(
     cancel: ProbeCancellation,
     detour: Option<Arc<DetourPath>>,
 ) -> Vec<(String, anyhow::Result<Duration>)> {
+    let members: Vec<(Node, Option<Arc<DetourPath>>)> = members
+        .iter()
+        .cloned()
+        .map(|node| (node, detour.clone()))
+        .collect();
+    urltest_group_with_member_detours(
+        &members,
+        generation,
+        registry,
+        alive_set,
+        url,
+        timeout,
+        group_manager,
+        cancel,
+    )
+    .await
+}
+
+/// Measure every member of a group concurrently, each through the front that
+/// member's own selection path names.
+///
+/// A group's flows do not all leave the machine the same way: one member may
+/// ride a front and another may not, so the front is a property of the member's
+/// path rather than of the group. Passing one detour for every member — what
+/// this replaced — measured (and, on failure, blamed) one member's path on
+/// behalf of a sibling that never used it.
+///
+/// Returns one `(node_name, result)` entry per member, in member order.
+#[allow(clippy::too_many_arguments)]
+pub async fn urltest_group_with_member_detours(
+    members: &[(Node, Option<Arc<DetourPath>>)],
+    generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
+    registry: &Arc<ProxyRegistry>,
+    alive_set: &Arc<AliveDialerSet>,
+    url: &str,
+    timeout: Duration,
+    group_manager: Arc<GroupManager>,
+    cancel: ProbeCancellation,
+) -> Vec<(String, anyhow::Result<Duration>)> {
     urltest_group_impl(
         members,
         generation,
@@ -667,14 +706,13 @@ pub async fn urltest_group_with_feedback(
         timeout,
         Some(group_manager),
         cancel,
-        detour,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn urltest_group_impl(
-    members: &[Node],
+    members: &[(Node, Option<Arc<DetourPath>>)],
     generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
     registry: &Arc<ProxyRegistry>,
     alive_set: &Arc<AliveDialerSet>,
@@ -682,17 +720,12 @@ async fn urltest_group_impl(
     timeout: Duration,
     group_manager: Option<Arc<GroupManager>>,
     cancel: ProbeCancellation,
-    detour: Option<Arc<DetourPath>>,
 ) -> Vec<(String, anyhow::Result<Duration>)> {
     let timeout = urltest_timeout(timeout);
     let semaphore = Arc::new(tokio::sync::Semaphore::new(URLTEST_MAX_CONCURRENT));
     let url = url.to_string();
-    // The group front is not the node's own path: the caller passes it in
-    // here, while the node's own front is merged one layer down. Capture
-    // the flag before the detour moves into the per-member tasks.
-    let direct = detour.is_none();
     let mut join_set = tokio::task::JoinSet::new();
-    for node in members {
+    for (node, detour) in members {
         let node = node.clone();
         let generation = Arc::clone(generation);
         let registry = registry.clone();
@@ -701,6 +734,9 @@ async fn urltest_group_impl(
         let permit = semaphore.clone();
         let group_manager = group_manager.clone();
         let cancel = cancel.clone();
+        // A member's own path is the node's; a fronted member's is the front's.
+        // Only the former may record the measurement against the node.
+        let direct = detour.is_none();
         let detour = detour.clone();
         join_set.spawn(async move {
             let Some(_permit) = cancel.run(permit.acquire_owned()).await else {
@@ -747,7 +783,7 @@ async fn urltest_group_impl(
     let order: std::collections::HashMap<&str, usize> = members
         .iter()
         .enumerate()
-        .map(|(i, n)| (n.name.as_str(), i))
+        .map(|(i, (n, _))| (n.name.as_str(), i))
         .collect();
     results.sort_by_key(|(name, _)| order.get(name.as_str()).copied().unwrap_or(usize::MAX));
     results

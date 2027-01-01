@@ -1630,6 +1630,17 @@ async fn node_delay_failures_return_503_without_advancing_real_dial_streaks() {
             .alive_set
             .is_failure_demoted(node_id, ProbeDomain::Tcp, IpVersion::V4)
     );
+    // A second failure inside the 2s coalescing window still counts once.
+    app.state
+        .alive_set
+        .record_dial_failure(node_id, ProbeDomain::Tcp, IpVersion::V4);
+    assert!(
+        !app.state
+            .alive_set
+            .is_failure_demoted(node_id, ProbeDomain::Tcp, IpVersion::V4)
+    );
+    // The first failure past the coalescing window strikes and demotes.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
     app.state
         .alive_set
         .record_dial_failure(node_id, ProbeDomain::Tcp, IpVersion::V4);

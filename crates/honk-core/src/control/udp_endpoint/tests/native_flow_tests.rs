@@ -63,9 +63,10 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
                 death_called.store(true, Ordering::Relaxed);
                 callback_pool.remove_by_node(node);
             })));
-            // Five traffic failures sit on the node; the driver's transport
-            // error below is the sixth and marks DataUdp dead.
-            for _ in 0..5 {
+            // Traffic failures never decide liveness: even a sustained
+            // burst leaves the node alive and never invokes the death
+            // callback (only the probe threshold does).
+            for _ in 0..20 {
                 alive.report_unavailable_traffic(
                     TEST_NODE_ID,
                     honk_outbound::alive::ProbeDomain::DataUdp,
@@ -93,7 +94,10 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
         let first = driver.wait_first_ack().await;
         if reason == "transport_error" {
             assert!(first.is_err());
-            assert!(death_called.load(Ordering::Relaxed));
+            assert!(
+                !death_called.load(Ordering::Relaxed),
+                "traffic failure alone must not run the death cleanup"
+            );
         } else {
             first.unwrap();
         }

@@ -14,6 +14,9 @@ pub(super) struct Candidate {
     pub(super) ticket: ProbeTicket,
     pub(super) transport: Transport,
     pub(super) family: Family,
+    /// Group path from the probed group down to this leaf, ending with the
+    /// leaf's node name; empty for a node-target probe (no group detour).
+    pub(super) chain: Vec<String>,
     pub(super) rows: Vec<usize>,
 }
 /// One probe destination. HTTP probes can carry several configured URLs
@@ -275,15 +278,28 @@ fn plan(
                             return Err(tcp_only());
                         }
                     }
-                    if let Some(&attempt) = unique.get(&(node.id, transport, family)) {
+                    // The detour follows the path this leaf leaves through:
+                    // the probed group's member chain to the leaf, ending with
+                    // the leaf node name. A sibling member group's front never
+                    // enters this path. One leaf reachable through several
+                    // members is still dialled once, along the path its first
+                    // member reports, so a group with two members sharing a
+                    // leaf does not probe that leaf twice.
+                    let chain = match group.as_deref() {
+                        Some(top) => manager.member_detour_chain(top, member, node, domain),
+                        None => Vec::new(),
+                    };
+                    let key = (node.id, transport, family);
+                    if let Some(&attempt) = unique.get(&key) {
                         candidates[attempt].rows.push(index);
                     } else {
-                        unique.insert((node.id, transport, family), candidates.len());
+                        unique.insert(key, candidates.len());
                         candidates.push(Candidate {
                             node: node.clone(),
                             ticket: state.alive_set.probe_ticket(node.id),
                             transport,
                             family,
+                            chain,
                             rows: vec![index],
                         });
                     }

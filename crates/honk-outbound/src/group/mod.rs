@@ -178,7 +178,9 @@ pub enum GroupMember<'a> {
 }
 
 impl<'a> GroupMember<'a> {
-    fn tag(self) -> &'a str {
+    /// The display tag a group reports this member under: a node's name or a
+    /// sub-group's name.
+    pub fn tag(self) -> &'a str {
         match self {
             Self::Node(node) => &node.name,
             Self::Group(group) => &group.name,

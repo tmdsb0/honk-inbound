@@ -325,7 +325,19 @@ fn retired_generation_dial_failures_do_not_poison_health() {
         );
     }
 
-    assert!(!live.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
+    // The live generation records every traffic failure (and leaves liveness
+    // to the emergency probe); the retired generation records nothing.
+    assert_eq!(
+        live.get_probe_history(node_id, ProbeDomain::DataUdp, IpVersion::V4)
+            .len(),
+        50
+    );
+    assert!(live.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
+    assert!(
+        retired
+            .get_probe_history(node_id, ProbeDomain::DataUdp, IpVersion::V4)
+            .is_empty()
+    );
     assert!(retired.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
 }
 
@@ -478,8 +490,11 @@ async fn assert_ride_race_fails(
     );
 }
 
+/// A detour that never reached a front — here the group names no node at all —
+/// is nobody's health evidence: not the front's (there is none) and above all
+/// not the rider's, whose own path may be perfectly fine.
 #[tokio::test]
-async fn detour_setup_failure_demotes_rider_on_tcp_dial() {
+async fn detour_setup_failure_never_charges_the_rider_on_tcp_dial() {
     let ride = detour_socks5_node("ride", "127.0.0.1", 1080);
     let ride_group = honk_config::group::Group {
         name: "ride-group".into(),
@@ -516,19 +531,22 @@ async fn detour_setup_failure_demotes_rider_on_tcp_dial() {
             .is_failure_demoted(ride.id, ProbeDomain::Tcp, IpVersion::V4),
         "a fresh rider carries no strike"
     );
-    assert_ride_race_fails(&handle, &ride, &generation, target).await;
+    // Well past the two-failure strike threshold and the traffic-failure
+    // threshold: a front that cannot be set up must never cost the rider.
+    for _ in 0..8 {
+        assert_ride_race_fails(&handle, &ride, &generation, target).await;
+    }
     assert!(
         !handle
             .alive_set
             .is_failure_demoted(ride.id, ProbeDomain::Tcp, IpVersion::V4),
-        "one setup failure is below the two-failure strike threshold"
+        "a detour setup failure must never strike-demote the rider"
     );
-    assert_ride_race_fails(&handle, &ride, &generation, target).await;
     assert!(
         handle
             .alive_set
-            .is_failure_demoted(ride.id, ProbeDomain::Tcp, IpVersion::V4),
-        "the second consecutive setup failure must strike-demote the rider"
+            .is_alive_for(ride.id, ProbeDomain::Tcp, IpVersion::V4),
+        "a detour setup failure must never mark the rider dead"
     );
 }
 
@@ -560,6 +578,9 @@ async fn detour_hop_failure_still_demotes_front_not_rider_on_tcp_dial() {
     );
     let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
     assert_ride_race_fails(&handle, &ride, &generation, target).await;
+    // Failures inside the 2s coalescing window count once, so the second
+    // failure must cross the window to complete the strike streak.
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
     assert_ride_race_fails(&handle, &ride, &generation, target).await;
     assert!(
         handle

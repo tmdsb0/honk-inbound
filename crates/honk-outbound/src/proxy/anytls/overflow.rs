@@ -25,7 +25,7 @@ const MAX_OVERFLOW_TERMINAL_EVENTS: usize = 2;
 /// here, the shared byte budget in `inbound`). Parked bytes are not a
 /// stall — only the absence of reader progress is — and without pressure a
 /// slow reader is never reset.
-pub(super) const OVERFLOW_STALL_GRACE: Duration = Duration::from_secs(3);
+pub(super) const OVERFLOW_STALL_GRACE: Duration = Duration::from_secs(6);
 /// One bounded wait round at an emergency hard cap with no stream past
 /// the grace. Sized well above the 12–16ms reader-task startup delay
 /// measured on a 9.4Gbps burst (a healthy reader's first flush wakes the

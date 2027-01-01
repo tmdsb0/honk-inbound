@@ -1,5 +1,6 @@
 use super::*;
 
+mod detour_chains;
 #[cfg(feature = "flow-observation")]
 mod observation;
 mod selector_networks;
@@ -1848,11 +1849,17 @@ fn urltest_flaky_node_stays_demoted_after_dial_failure() {
     assert_eq!(m.select_node("g").unwrap().name, "a");
 
     // One transient dial failure leaves no strike — 'a' keeps the seat.
-    alive.record_dial_failure(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
+    let t0 = std::time::Instant::now();
+    alive.record_dial_failure_at(nid("a"), ProbeDomain::Tcp, IpVersion::V4, t0);
     assert_eq!(m.select_node("g").unwrap().name, "a");
-    // The second consecutive failure supplies the ranking strike and moves
-    // to 'b'.
-    alive.record_dial_failure(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
+    // The second consecutive failure (past the coalescing window) supplies
+    // the ranking strike and moves to 'b'.
+    alive.record_dial_failure_at(
+        nid("a"),
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        t0 + Duration::from_secs(2),
+    );
     assert_eq!(m.select_node("g").unwrap().name, "b");
 
     // 'a' recovers after two good probes; 7ms beats b's 21ms but stays
@@ -1863,9 +1870,14 @@ fn urltest_flaky_node_stays_demoted_after_dial_failure() {
 
     // Now the flaky loop: a user dial through 'a' fails → strike, an
     // emergency re-probe succeeds (the node works 60% of the time).
-    for round in 0..6 {
+    for round in 0..6u64 {
         alive.report_unavailable_traffic(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
-        alive.record_dial_failure(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
+        alive.record_dial_failure_at(
+            nid("a"),
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            t0 + Duration::from_secs(4 + round * 2),
+        );
         probe_ok(nid("a"), 7);
         assert_eq!(
             m.select_node("g").unwrap().name,
@@ -1886,13 +1898,19 @@ fn urltest_flaky_node_stays_demoted_after_dial_failure() {
     probe_ok2(&alive2, nid("a"), 7);
     probe_ok2(&alive2, nid("b"), 21);
     assert_eq!(m2.select_node("g2").unwrap().name, "a");
-    alive2.record_dial_failure(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
+    let t2 = std::time::Instant::now();
+    alive2.record_dial_failure_at(nid("a"), ProbeDomain::Tcp, IpVersion::V4, t2);
     assert_eq!(
         m2.select_node("g2").unwrap().name,
         "a",
         "one transient failure keeps the incumbent"
     );
-    alive2.record_dial_failure(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
+    alive2.record_dial_failure_at(
+        nid("a"),
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        t2 + Duration::from_secs(2),
+    );
     assert_eq!(m2.select_node("g2").unwrap().name, "b");
     probe_ok2(&alive2, nid("a"), 7);
     assert_eq!(m2.select_node("g2").unwrap().name, "b");
@@ -1925,11 +1943,17 @@ fn urltest_strike_demotion_needs_two_consecutive_successes() {
     probe_ok2(&alive, nid("b"), 21);
     assert_eq!(m.select_node("g").unwrap().name, "a");
 
-    // Two consecutive dial failures strike the incumbent; a lone one does
-    // not.
-    alive.record_dial_failure(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
+    // Two consecutive dial failures (spaced past the coalescing window)
+    // strike the incumbent; a lone one does not.
+    let t0 = std::time::Instant::now();
+    alive.record_dial_failure_at(nid("a"), ProbeDomain::Tcp, IpVersion::V4, t0);
     assert_eq!(m.select_node("g").unwrap().name, "a");
-    alive.record_dial_failure(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.record_dial_failure_at(
+        nid("a"),
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        t0 + Duration::from_secs(2),
+    );
     assert_eq!(m.select_node("g").unwrap().name, "b");
 
     // One lucky success: the strike is still pending — 'a' stays demoted

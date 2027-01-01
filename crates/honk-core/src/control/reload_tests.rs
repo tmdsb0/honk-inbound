@@ -933,8 +933,10 @@ async fn final_only_leaf_health_push_updates_all_ancestor_datapath_slots() {
             .get_outbound_alive(outbound + affected_count as u8, 2, 0)
             .unwrap()
     );
-    for _ in 0..50 {
-        alive.report_unavailable_traffic(backup, ProbeDomain::DataUdp, IpVersion::V4);
+    // Three probe failures (the probe threshold) mark the UDP domain dead;
+    // that death notification must publish to every ancestor slot.
+    for _ in 0..3 {
+        alive.mark_dead_for(backup, ProbeDomain::DataUdp, IpVersion::V4);
     }
     let (node_id, domain, ipver) = received.try_recv().unwrap();
     publisher.publish(node_id, domain, ipver).await;
@@ -4423,22 +4425,34 @@ async fn udp_node_death_keeps_tcp_ready_pool_and_tcp_death_purges_it() {
     // callback.
     cp.alive_set().remove_node(node.id);
 
-    // Five traffic failures stay below the traffic-death threshold (six).
-    for _ in 1..=5 {
+    // Traffic failures alone never mark the node dead (the emergency probe's
+    // verdict owns liveness): a burst leaves the UDP domain alive.
+    for _ in 0..20 {
         cp.alive_set()
             .report_unavailable_traffic(node.id, ProbeDomain::DataUdp, IpVersion::V4);
     }
     assert!(
         cp.alive_set()
             .is_alive_for(node.id, ProbeDomain::DataUdp, IpVersion::V4),
-        "the UDP domain survives five traffic failures"
+        "traffic failures alone must not mark the UDP domain dead"
+    );
+    // Two probe failures stay below the probe threshold (three); the third
+    // marks only the UDP domain dead.
+    for _ in 0..2 {
+        cp.alive_set()
+            .mark_dead_for(node.id, ProbeDomain::DataUdp, IpVersion::V4);
+    }
+    assert!(
+        cp.alive_set()
+            .is_alive_for(node.id, ProbeDomain::DataUdp, IpVersion::V4),
+        "the UDP domain survives two probe failures"
     );
     cp.alive_set()
-        .report_unavailable_traffic(node.id, ProbeDomain::DataUdp, IpVersion::V4);
+        .mark_dead_for(node.id, ProbeDomain::DataUdp, IpVersion::V4);
     assert!(
         !cp.alive_set()
             .is_alive_for(node.id, ProbeDomain::DataUdp, IpVersion::V4),
-        "the sixth traffic failure marks the UDP domain dead"
+        "the third probe failure marks the UDP domain dead"
     );
     cp.connection_pool.check_invariants();
     assert_eq!(
@@ -4726,9 +4740,9 @@ async fn tcp_node_death_keeps_udp_flow_and_endpoint() {
     );
 
     // Only the UDP domain's death retires UDP work on the node.
-    for _ in 0..6 {
+    for _ in 0..3 {
         cp.alive_set()
-            .report_unavailable_traffic(node_id, ProbeDomain::DataUdp, IpVersion::V4);
+            .mark_dead_for(node_id, ProbeDomain::DataUdp, IpVersion::V4);
     }
     assert!(
         !lease.still_initializing(),
@@ -4768,9 +4782,9 @@ async fn udp_node_death_keeps_tcp_flow_and_closes_udp_flow_and_endpoint() {
     let udp_signal_check = Arc::clone(&udp_signal);
     let udp_relay = spawn_close_ack(udp_cancel, udp_signal);
 
-    for _ in 0..6 {
+    for _ in 0..3 {
         cp.alive_set()
-            .report_unavailable_traffic(node_id, ProbeDomain::DataUdp, IpVersion::V4);
+            .mark_dead_for(node_id, ProbeDomain::DataUdp, IpVersion::V4);
     }
 
     assert!(
@@ -4847,10 +4861,10 @@ async fn udp_v6_node_death_keeps_v4_udp_endpoint_and_flow() {
     let v6_signal_check = Arc::clone(&v6_signal);
     let v6_relay = spawn_close_ack(v6_cancel, v6_signal);
 
-    // Five failures stay alive; the sixth flips only (DataUdp, V6).
-    for _ in 0..5 {
+    // Two probe failures stay alive; the third flips only (DataUdp, V6).
+    for _ in 0..2 {
         cp.alive_set()
-            .report_unavailable_traffic(node_id, ProbeDomain::DataUdp, IpVersion::V6);
+            .mark_dead_for(node_id, ProbeDomain::DataUdp, IpVersion::V6);
     }
     assert!(
         cp.alive_set()
@@ -4858,7 +4872,7 @@ async fn udp_v6_node_death_keeps_v4_udp_endpoint_and_flow() {
     );
     assert!(v4_lease.still_initializing() && v6_lease.still_initializing());
     cp.alive_set()
-        .report_unavailable_traffic(node_id, ProbeDomain::DataUdp, IpVersion::V6);
+        .mark_dead_for(node_id, ProbeDomain::DataUdp, IpVersion::V6);
 
     assert!(
         !v6_lease.still_initializing(),
@@ -4883,9 +4897,9 @@ async fn udp_v6_node_death_keeps_v4_udp_endpoint_and_flow() {
     );
 
     // The V4 death retires the V4 work alone.
-    for _ in 0..6 {
+    for _ in 0..3 {
         cp.alive_set()
-            .report_unavailable_traffic(node_id, ProbeDomain::DataUdp, IpVersion::V4);
+            .mark_dead_for(node_id, ProbeDomain::DataUdp, IpVersion::V4);
     }
     assert!(
         !v4_lease.still_initializing(),

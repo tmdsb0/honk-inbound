@@ -345,7 +345,7 @@ impl PartialEq<Vec<u8>> for InboundPayload {
 /// Peer silence mid-frame after a budget wait. Independent of the overflow
 /// reap grace: that one is tuned for reader progress, this one for a peer
 /// that stops sending a frame body it announced.
-const FRAME_BODY_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const FRAME_BODY_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 async fn complete_frame_body<T>(
     budget_waited: bool,
@@ -784,5 +784,44 @@ impl tokio::io::AsyncRead for AnyTlsStream {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peer that stops mid-frame after an inbound budget wait gets six
+    /// seconds, not the old three: a slow-but-alive peer must survive a
+    /// three-second gap, and the stall only fires past the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn complete_frame_body_tolerates_three_second_stall() {
+        assert_eq!(FRAME_BODY_STALL_TIMEOUT, std::time::Duration::from_secs(6));
+        let mut body = Box::pin(complete_frame_body(
+            true,
+            std::future::pending::<std::io::Result<()>>(),
+        ));
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), &mut body)
+                .await
+                .is_err(),
+            "a three-second stall must still be inside the frame-body deadline"
+        );
+
+        let err = body.await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn complete_frame_body_without_budget_wait_does_not_time_out() {
+        let body = Box::pin(complete_frame_body(
+            false,
+            std::future::ready(Ok::<(), std::io::Error>(())),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(1), body)
+            .await
+            .expect("ready body without budget wait completes immediately")
+            .unwrap();
     }
 }

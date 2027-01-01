@@ -3,7 +3,7 @@
 use super::latencies::{LatencySample, SyncLatencies10};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const TIMEOUT_LATENCY: Duration = Duration::from_secs(10);
 
@@ -31,6 +31,13 @@ pub(crate) const SLOW_DIAL_FLOOR: Duration = Duration::from_millis(250);
 /// failure (the retry race rescues the flow) must not demote the node.
 pub(crate) const DIAL_FAILURE_STRIKE_AT: u8 = 2;
 
+/// Minimum spacing between counted real dial failures for one node state.
+/// Concurrent failures inside the window (a burst of racing flows losing the
+/// same flow) collapse into the first one, so a same-millisecond storm cannot
+/// reach [`DIAL_FAILURE_STRIKE_AT`] on its own; failures spanning multiple
+/// windows still accumulate and demote the node.
+pub(crate) const DIAL_FAILURE_COALESCE_WINDOW: Duration = Duration::from_secs(2);
+
 /// Verdict of one real dial against the node's own traffic EMA.
 pub(crate) enum TrafficVerdict {
     /// EMA still warming up — no judgement made.
@@ -43,6 +50,8 @@ struct FailureState {
     strikes: u8,
     clear_progress: u8,
     dial_fail_streak: u8,
+    /// Timestamp of the last dial failure counted toward `dial_fail_streak`.
+    last_dial_fail_at: Option<Instant>,
 }
 
 impl FailureState {
@@ -123,20 +132,32 @@ impl DialerCollection {
         failure.clear_progress = 0;
     }
 
-    /// Record one real dial failure. The streak threshold, strike, and
-    /// unavailable publication share one order with real-success resets.
-    pub(crate) fn record_dial_failure(&self) {
+    /// Record one real dial failure at `now`. Failures inside
+    /// [`DIAL_FAILURE_COALESCE_WINDOW`] of the last counted failure collapse
+    /// into it; the streak threshold, strike, and unavailable publication
+    /// share one order with real-success resets.
+    pub(crate) fn record_dial_failure_at(&self, now: Instant) {
         let mut failure = self.failure_state.lock();
+        if failure
+            .last_dial_fail_at
+            .is_some_and(|last| now.saturating_duration_since(last) < DIAL_FAILURE_COALESCE_WINDOW)
+        {
+            return;
+        }
+        failure.last_dial_fail_at = Some(now);
         failure.dial_fail_streak = failure.dial_fail_streak.saturating_add(1);
         if failure.dial_fail_streak >= DIAL_FAILURE_STRIKE_AT {
             self.mark_unavailable_locked(&mut failure);
         }
     }
 
-    /// A real dial success breaks the failure streak (probe successes do
-    /// not — a probe-alive but dial-dead node must still accumulate).
+    /// A real dial success breaks the failure streak and its coalescing
+    /// window (probe successes do not — a probe-alive but dial-dead node must
+    /// still accumulate).
     pub(crate) fn reset_dial_fail_streak(&self) {
-        self.failure_state.lock().dial_fail_streak = 0;
+        let mut failure = self.failure_state.lock();
+        failure.dial_fail_streak = 0;
+        failure.last_dial_fail_at = None;
     }
 
     /// Failure-demoted nodes rank below every non-demoted candidate until

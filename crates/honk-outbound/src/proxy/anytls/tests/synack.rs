@@ -106,6 +106,65 @@ async fn reused_v2_session_requires_synack_within_deadline() {
     drop((first, second));
 }
 
+/// A high-latency peer may take longer than three seconds to SYNACK; the old
+/// 3s deadline must not drain the carrier early. Only past six seconds does
+/// the missed open start the drain.
+#[tokio::test(start_paused = true)]
+async fn synack_deadline_tolerates_three_second_latency() {
+    assert_eq!(SYNACK_TIMEOUT, Duration::from_secs(6));
+    let (session, mut server) = establish_test_session("127.0.0.1:443").await;
+    expect_handshake(&mut server).await;
+    write_frame(&mut server, CMD_SERVER_SETTINGS, 0, b"v=2\n")
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert!(session.peer_supports_synack.load(Ordering::Acquire));
+
+    // The first stream takes sid 1, which predates SYNACK tracking; the
+    // second is the tracked carrier open whose deadline this test exercises.
+    let _first = session
+        .open_stream_direct(
+            vec![0x01, 1, 1, 1, 1, 0, 80],
+            session.try_reserve().unwrap(),
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        read_frame(&mut server).await.unwrap();
+    }
+    let stream = session
+        .open_stream_direct(
+            vec![0x01, 2, 2, 2, 2, 0, 80],
+            session.try_reserve().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_frame(&mut server).await.unwrap().0, CMD_SYN);
+    assert_eq!(read_frame(&mut server).await.unwrap().0, CMD_PSH);
+
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !session.is_closed(),
+        "a three-second SYNACK delay must not close the session"
+    );
+    assert_eq!(
+        crate::session::ManagedSession::state(&*session),
+        crate::session::SessionState::Active,
+        "a three-second SYNACK delay must keep the carrier active"
+    );
+    assert!(session.synack_pending.lock().sids.contains_key(&stream.sid));
+
+    tokio::time::advance(SYNACK_TIMEOUT - Duration::from_secs(3) + Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        crate::session::ManagedSession::state(&*session),
+        crate::session::SessionState::Draining,
+        "a SYNACK missing past six seconds still drains the carrier"
+    );
+    drop(stream);
+}
+
 #[tokio::test(start_paused = true)]
 async fn silent_window_reports_one_node_failure_episode() {
     use crate::group::ScoreOutcome;
@@ -295,7 +354,9 @@ async fn synack_deadlines_do_not_share_elapsed_time() {
     acknowledged.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"acknowledged");
 
-    tokio::time::advance(Duration::from_millis(1600)).await;
+    // 500ms have passed since the unanswered open; stop just short of its
+    // six-second deadline, then cross it.
+    tokio::time::advance(SYNACK_TIMEOUT - Duration::from_millis(700)).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(1), unanswered.read(&mut [0; 1]))
             .await
@@ -303,7 +364,7 @@ async fn synack_deadlines_do_not_share_elapsed_time() {
         "the later open keeps its own full deadline"
     );
 
-    tokio::time::advance(Duration::from_millis(1000)).await;
+    tokio::time::advance(Duration::from_millis(300)).await;
     tokio::task::yield_now().await;
     let error = tokio::time::timeout(Duration::from_millis(100), unanswered.read(&mut [0; 1]))
         .await

@@ -69,7 +69,7 @@ const DEFAULT_PADDING_SCHEME: &[u8] = b"stop=8\n\
 6=500-1000\n\
 7=500-1000";
 /// Reused v2 sessions must prove that a newly opened target is still live.
-const SYNACK_TIMEOUT: Duration = Duration::from_secs(3);
+const SYNACK_TIMEOUT: Duration = Duration::from_secs(6);
 /// A session that stays fully silent this long after a missed SYNACK is
 /// retired together with its streams.
 const SILENT_SESSION_GRACE: Duration = Duration::from_secs(10);

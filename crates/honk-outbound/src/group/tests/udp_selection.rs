@@ -195,8 +195,14 @@ fn udp_pick_keeps_tcp_mirror_with_only_synthetic_failures() {
         Some("b")
     );
 
-    for _ in 0..2 {
-        alive.record_dial_failure(b, ProbeDomain::DataUdp, IpVersion::V4);
+    let t0 = std::time::Instant::now();
+    for index in 0..2u64 {
+        alive.record_dial_failure_at(
+            b,
+            ProbeDomain::DataUdp,
+            IpVersion::V4,
+            t0 + Duration::from_secs(index * 2),
+        );
     }
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
         assert_eq!(
@@ -238,8 +244,14 @@ fn udp_pick_switches_after_real_evidence_survives_ring_eviction() {
             .map(|node| node.name.as_str()),
         Some("b")
     );
-    for _ in 0..2 {
-        alive.record_dial_failure(b, ProbeDomain::DataUdp, IpVersion::V4);
+    let t0 = std::time::Instant::now();
+    for index in 0..2u64 {
+        alive.record_dial_failure_at(
+            b,
+            ProbeDomain::DataUdp,
+            IpVersion::V4,
+            t0 + Duration::from_secs(index * 2),
+        );
     }
     let synthetic_choice = manager
         .select_node_for_domain("udp-ring", ProbeDomain::DataUdp, IpVersion::V4)
@@ -251,8 +263,13 @@ fn udp_pick_switches_after_real_evidence_survives_ring_eviction() {
         IpVersion::V4,
         Duration::from_millis(20),
     );
-    for _ in 0..11 {
-        alive.record_dial_failure(b, ProbeDomain::DataUdp, IpVersion::V4);
+    for index in 0..11u64 {
+        alive.record_dial_failure_at(
+            b,
+            ProbeDomain::DataUdp,
+            IpVersion::V4,
+            t0 + Duration::from_secs(4 + index * 2),
+        );
     }
     assert!(
         alive

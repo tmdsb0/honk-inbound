@@ -748,80 +748,102 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         } else {
                             tokio::select! {
                                 result = std::panic::AssertUnwindSafe(dial_fut).catch_unwind() => Some(result),
-                                _ = task_shutdown_rx.changed() => None,
+                                changed = task_shutdown_rx.changed() => {
+                                    // The pool requested shutdown or its sender was
+                                    // dropped. Both mean the pool is going away;
+                                    // a closed channel is never a panic here.
+                                    if changed.is_err() {
+                                        tracing::debug!(
+                                            id,
+                                            "pool dial observed a closed shutdown channel"
+                                        );
+                                    }
+                                    None
+                                }
                             }
                         };
                         let signal = {
                             let mut pool = task_pool.lock();
-                            if PoolState::from(task_state.load(Ordering::Acquire))
-                                != PoolState::Running
-                            {
-                                if let Some(Ok(Ok(session))) = &result {
-                                    // A completion that lost the terminal race is never
-                                    // published: protocol-owned tasks may retain its Arc.
-                                    session.close();
+                            let terminal = PoolState::from(task_state.load(Ordering::Acquire))
+                                != PoolState::Running;
+                            match (terminal, result) {
+                                (false, Some(result)) => {
+                                    if pool.dial_done.as_ref().map(|(i, _)| *i) == Some(id) {
+                                        pool.dial_done = None;
+                                    }
+                                    guard.armed = false;
+                                    match result {
+                                        Ok(Ok(session)) if session.is_closed() => {
+                                            let backoff =
+                                                Self::record_dial_failure(&mut pool, &config);
+                                            DialSignal::Failed(crate::SharedError::new(anyhow!(
+                                                "session established but immediately unusable (backoff {backoff:?})"
+                                            )))
+                                        }
+                                        Ok(Ok(session)) => {
+                                            pool.dial_failures = 0;
+                                            pool.next_dial_at = None;
+                                            tracing::debug!(id, "pool dial succeeded");
+                                            session
+                                                .bind_capacity_notify(Arc::clone(&capacity_notify));
+                                            pool.sessions.push(session);
+                                            DialSignal::Done
+                                        }
+                                        Ok(Err(e)) => {
+                                            let backoff = if crate::proxy::is_packet_rejection(&e) {
+                                                None
+                                            } else {
+                                                Some(Self::record_dial_failure(&mut pool, &config))
+                                            };
+                                            // The waiter only sees the outer context; keep
+                                            // the full chain available for diagnostics.
+                                            tracing::debug!(
+                                                consecutive = pool.dial_failures,
+                                                ?backoff,
+                                                "session dial failed: {:#}",
+                                                e
+                                            );
+                                            let context = backoff.map_or_else(
+                                                || "session dial rejected".to_owned(),
+                                                |backoff| {
+                                                    format!(
+                                                        "session dial failed ({} consecutive, backoff {:?})",
+                                                        pool.dial_failures, backoff
+                                                    )
+                                                },
+                                            );
+                                            DialSignal::Failed(crate::SharedError::fanout(
+                                                e.context(context),
+                                            ))
+                                        }
+                                        Err(_panic) => {
+                                            // A dial must fail with an error, never panic.
+                                            tracing::error!(id, "session dial panicked");
+                                            pool.dial_failures += 1;
+                                            pool.next_dial_at =
+                                                Some(Instant::now() + config.dial_backoff);
+                                            DialSignal::Failed(crate::SharedError::new(anyhow!(
+                                                "session dial panicked (backoff {:?})",
+                                                config.dial_backoff
+                                            )))
+                                        }
+                                    }
                                 }
-                                if pool.dial_done.as_ref().map(|(i, _)| *i) == Some(id) {
-                                    pool.dial_done = None;
-                                }
-                                guard.armed = false;
-                                DialSignal::Closed
-                            } else {
-                                if pool.dial_done.as_ref().map(|(i, _)| *i) == Some(id) {
-                                    pool.dial_done = None;
-                                }
-                                guard.armed = false;
-                                match result.expect("running pool cannot receive shutdown") {
-                                    Ok(Ok(session)) if session.is_closed() => {
-                                        let backoff = Self::record_dial_failure(&mut pool, &config);
-                                        DialSignal::Failed(crate::SharedError::new(anyhow!(
-                                            "session established but immediately unusable (backoff {backoff:?})"
-                                        )))
+                                (_, late) => {
+                                    // A terminal pool — or a dial that woke on a
+                                    // closed shutdown channel without publishing —
+                                    // never publishes its session, clears its own
+                                    // inflight entry and wakes waiters as Closed.
+                                    if let Some(Ok(Ok(session))) = &late {
+                                        // A completion that lost the terminal race is never
+                                        // published: protocol-owned tasks may retain its Arc.
+                                        session.close();
                                     }
-                                    Ok(Ok(session)) => {
-                                        pool.dial_failures = 0;
-                                        pool.next_dial_at = None;
-                                        tracing::debug!(id, "pool dial succeeded");
-                                        session.bind_capacity_notify(Arc::clone(&capacity_notify));
-                                        pool.sessions.push(session);
-                                        DialSignal::Done
+                                    if pool.dial_done.as_ref().map(|(i, _)| *i) == Some(id) {
+                                        pool.dial_done = None;
                                     }
-                                    Ok(Err(e)) => {
-                                        let backoff = if crate::proxy::is_packet_rejection(&e) {
-                                            None
-                                        } else {
-                                            Some(Self::record_dial_failure(&mut pool, &config))
-                                        };
-                                        // The waiter only sees the outer context; keep
-                                        // the full chain available for diagnostics.
-                                        tracing::debug!(
-                                            consecutive = pool.dial_failures,
-                                            ?backoff,
-                                            "session dial failed: {:#}",
-                                            e
-                                        );
-                                        let context = backoff.map_or_else(
-                                            || "session dial rejected".to_owned(),
-                                            |backoff| {
-                                                format!(
-                                                    "session dial failed ({} consecutive, backoff {:?})",
-                                                    pool.dial_failures, backoff
-                                                )
-                                            },
-                                        );
-                                        DialSignal::Failed(crate::SharedError::fanout(e.context(context)))
-                                    }
-                                    Err(_panic) => {
-                                        // A dial must fail with an error, never panic.
-                                        tracing::error!(id, "session dial panicked");
-                                        pool.dial_failures += 1;
-                                        pool.next_dial_at =
-                                            Some(Instant::now() + config.dial_backoff);
-                                        DialSignal::Failed(crate::SharedError::new(anyhow!(
-                                            "session dial panicked (backoff {:?})",
-                                            config.dial_backoff
-                                        )))
-                                    }
+                                    guard.armed = false;
+                                    DialSignal::Closed
                                 }
                             }
                         };
@@ -972,6 +994,17 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 .map(|session| session.active_streams())
                 .sum(),
         }
+    }
+}
+
+impl<S: ManagedSession + 'static> Drop for SessionPool<S> {
+    fn drop(&mut self) {
+        // An owner can release the last `SessionPool` reference without an
+        // explicit `retire()`/`shutdown()` (for example a generation runtime
+        // dropped on reload). Close it before `shutdown_tx` is dropped so the
+        // pool reaches a terminal state first and in-flight dial tasks never
+        // observe a closed watch channel while the pool still looks Running.
+        self.shutdown();
     }
 }
 

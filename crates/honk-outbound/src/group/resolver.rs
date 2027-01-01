@@ -502,6 +502,88 @@ impl GroupManager {
         self.selection_path_for_network(group_name, network).0
     }
 
+    /// The ordinary-membership path from `group_name` to `leaf`, as group
+    /// names followed by the leaf's node name (`[group, ..sub-groups, leaf]`).
+    /// Nodes are checked before sub-groups at each level, in declaration
+    /// order; `None` when the leaf is not reachable that way.
+    pub fn membership_chain_to_leaf(
+        &self,
+        group_name: &str,
+        leaf: uuid::Uuid,
+    ) -> Option<Vec<String>> {
+        fn walk(
+            this: &GroupManager,
+            name: &str,
+            leaf: uuid::Uuid,
+            visited: &mut Vec<String>,
+            depth: usize,
+        ) -> Option<Vec<String>> {
+            if depth >= MAX_GROUP_DEPTH || visited.iter().any(|seen| seen == name) {
+                return None;
+            }
+            let entry = this.groups.get(name)?;
+            visited.push(name.to_string());
+            let path = if entry.group.nodes.contains(&leaf) {
+                let leaf_name = this
+                    .nodes
+                    .get(&leaf)
+                    .map_or_else(|| leaf.to_string(), |node| node.name.clone());
+                Some(vec![name.to_string(), leaf_name])
+            } else {
+                let mut found = None;
+                for child in &entry.group.groups {
+                    if let Some(mut rest) = walk(this, child, leaf, visited, depth + 1) {
+                        rest.insert(0, name.to_string());
+                        found = Some(rest);
+                        break;
+                    }
+                }
+                found
+            };
+            visited.pop();
+            path
+        }
+        let mut visited = Vec::new();
+        walk(self, group_name, leaf, &mut visited, 0)
+    }
+
+    /// The group path a member's representative leaf leaves through, as
+    /// `[group, ..sub-groups, leaf]`. A direct node member follows its
+    /// membership path from `group_name`; a sub-group member follows the
+    /// sub-group's current selection chain to `leaf`, falling back to the
+    /// membership path when that selection is not formed.
+    ///
+    /// This is the path a flow selected through `group_name` actually takes,
+    /// so per-flow detours can resolve along it without consulting sibling
+    /// member groups the flow does not ride.
+    pub fn member_detour_chain(
+        &self,
+        group_name: &str,
+        member: GroupMember<'_>,
+        leaf: &Node,
+        domain: ProbeDomain,
+    ) -> Vec<String> {
+        match member {
+            GroupMember::Node(_) => self
+                .membership_chain_to_leaf(group_name, leaf.id)
+                .unwrap_or_else(|| vec![group_name.to_string(), leaf.name.clone()]),
+            GroupMember::Group(sub) => {
+                let mut chain = vec![group_name.to_string()];
+                let network = SelectionNetwork::from_probe_domain(domain);
+                let sub_chain = self.selection_chain_for_network(&sub.name, network);
+                if sub_chain.last().is_some_and(|name| name == &leaf.name) {
+                    chain.extend(sub_chain);
+                } else if let Some(path) = self.membership_chain_to_leaf(&sub.name, leaf.id) {
+                    chain.extend(path);
+                } else {
+                    chain.push(sub.name.clone());
+                    chain.push(leaf.name.clone());
+                }
+                chain
+            }
+        }
+    }
+
     fn selection_path_for_network(
         &self,
         group_name: &str,

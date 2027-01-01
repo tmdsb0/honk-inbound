@@ -2885,9 +2885,9 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
     driver.start(lease.take_first().unwrap()).unwrap();
     drop(lease);
     driver.wait_first_ack().await.unwrap();
-    // Five failures already sit on the node (one below the traffic-death
-    // threshold of six); a reply-idle expiry must not supply the sixth and
-    // mark DataUdp dead.
+    // Five traffic failures already sit on the node; a reply-idle expiry is
+    // not node health evidence and must not add another failure record (or
+    // mark DataUdp dead).
     for _ in 0..5 {
         alive.report_unavailable_traffic(
             TEST_NODE_ID,
@@ -3720,14 +3720,9 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
         alive.set_death_callback(Some(Box::new(move |node_id, _name, _, _| {
             callback_pool.remove_by_node(node_id);
         })));
-        // DataUdp retires on the sixth traffic failure; the driver supplies the last one.
-        for _ in 0..5 {
-            alive.report_unavailable_traffic(
-                TEST_NODE_ID,
-                honk_outbound::alive::ProbeDomain::DataUdp,
-                honk_outbound::alive::IpVersion::V4,
-            );
-        }
+        // Traffic failures never decide liveness; the driver's transport
+        // failure retires its own endpoint and scores the node I/O-negative,
+        // which moves selection to the other node.
 
         let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
         let mut lease = match pool.reserve_or_enqueue(client, dst, b"first", slow_permit, &stats) {

@@ -802,8 +802,15 @@ async fn shared_source_uplink_stalled_past_the_limit_fails_the_node() {
     f.wait_until("source to retire", || f.pool.sources.is_empty())
         .await;
     assert!(
-        !node_alive(&f),
-        "an uplink that admits nothing is evidence against the node"
+        node_alive(&f),
+        "traffic failure alone never marks the node dead (the probe decides)"
+    );
+    assert_eq!(
+        f.alive
+            .get_probe_history(f.node.id, ProbeDomain::DataUdp, f.family)
+            .len(),
+        6,
+        "an uplink that admits nothing still reports one traffic failure"
     );
     drop((ea, transport));
     f.shutdown().await;
@@ -1122,7 +1129,7 @@ async fn shared_source_idle_flow_timeout_keeps_active_sibling_and_node_health() 
     assert!(
         f.alive
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family),
-        "an idle flow timeout must not supply the third DataUdp failure"
+        "an idle flow timeout must not charge the node's DataUdp health"
     );
     assert_eq!(
         f.alive

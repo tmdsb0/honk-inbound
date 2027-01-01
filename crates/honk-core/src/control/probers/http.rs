@@ -204,6 +204,15 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 if let Some(rejection) = honk_outbound::proxy::packet_rejection(&error) {
                     return honk_outbound::alive::HttpProbeResult::LocalRefusal(rejection).into();
                 }
+                // A node that rides its own detour (dialer-proxy) can only warm
+                // over that front. A failure of the leg is the front's health,
+                // so it is reported without an observation about the node.
+                if honk_outbound::proxy::failed_hop(&error).is_some() {
+                    return honk_outbound::alive::HttpProbeResult::FrontFailure(format!(
+                        "warm failed: {error:#}"
+                    ))
+                    .into();
+                }
                 // A warmup failure is a dial-phase failure (the session could
                 // not be established), so it is recorded as unavailable — the
                 // same calibre the measure phase uses for a non-rejection
@@ -251,9 +260,16 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 close_ephemeral(ephemeral, &cancel).await;
                 return honk_outbound::alive::HttpProbeResult::Cancelled.into();
             };
-            let observation = if result
+            // A detour leg failure belongs to the front the leg dialled, never
+            // to the node it carried: recording it as the node's own failure is
+            // what marked healthy riders dead whenever a front was down.
+            let front_failure = result
                 .as_ref()
-                .is_err_and(honk_outbound::proxy::is_packet_rejection)
+                .is_err_and(|error| honk_outbound::proxy::failed_hop(error).is_some());
+            let observation = if front_failure
+                || result
+                    .as_ref()
+                    .is_err_and(honk_outbound::proxy::is_packet_rejection)
             {
                 None
             } else {
@@ -275,6 +291,14 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                     if let Some(rejection) = honk_outbound::proxy::packet_rejection(&error) {
                         return honk_outbound::alive::HttpProbeResult::LocalRefusal(rejection)
                             .into();
+                    }
+                    if honk_outbound::proxy::failed_hop(&error).is_some() {
+                        return honk_outbound::alive::HttpProbeOutcome {
+                            result: honk_outbound::alive::HttpProbeResult::FrontFailure(format!(
+                                "{error:#}"
+                            )),
+                            observation: None,
+                        };
                     }
                     honk_outbound::alive::HttpProbeResult::ExchangeFailure(format!("{error:#}"))
                 }

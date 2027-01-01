@@ -3463,13 +3463,11 @@ fn real_udp_test_handle(config: Config) -> ControlPlaneHandle {
     control_plane.spawn_handle()
 }
 
-/// A Trojan rider on an empty detour group is charged for the setup
-/// failure: the detoured UDP dial resolves the group before any socket,
-/// so two preparations strike-demote the rider in DataUdp. Socks5/SS/VLESS
-/// riders must not be used here: the guard in `prepare_udp_candidates`
-/// refuses them with a plain error that already demotes via the `None` arm.
+/// A Trojan rider on an empty detour group fails every preparation — the
+/// detoured dial resolves the group before any socket — and none of those
+/// failures may be charged to the rider: its own path is not what failed.
 #[tokio::test]
-async fn udp_detour_setup_failure_demotes_rider() {
+async fn udp_detour_setup_failure_never_charges_the_rider() {
     let mut ride = Node {
         name: "ride-trojan".into(),
         outbound: honk_config::node::OutboundConfig::from_protocol(
@@ -3508,19 +3506,22 @@ async fn udp_detour_setup_failure_demotes_rider() {
             .is_failure_demoted(ride.id, ProbeDomain::DataUdp, IpVersion::V4),
         "a fresh rider carries no strike"
     );
-    serve_test_udp(&handle).await.unwrap();
+    // Well past the strike and traffic thresholds: a front that selects no
+    // node must never cost the rider its liveness.
+    for _ in 0..8 {
+        serve_test_udp(&handle).await.unwrap();
+    }
     assert!(
         !handle
             .alive_set
             .is_failure_demoted(ride.id, ProbeDomain::DataUdp, IpVersion::V4),
-        "one setup failure is below the two-failure strike threshold"
+        "a detour setup failure must never strike-demote the rider"
     );
-    serve_test_udp(&handle).await.unwrap();
     assert!(
         handle
             .alive_set
-            .is_failure_demoted(ride.id, ProbeDomain::DataUdp, IpVersion::V4),
-        "the second consecutive setup failure must strike-demote the rider"
+            .is_alive_for(ride.id, ProbeDomain::DataUdp, IpVersion::V4),
+        "a detour setup failure must never mark the rider dead"
     );
 }
 

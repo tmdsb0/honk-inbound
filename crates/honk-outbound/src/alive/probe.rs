@@ -47,7 +47,7 @@ impl AliveDialerSet {
         }
         let changed = match latency {
             Some(latency) => self.record_probe_latency_state(node_id, domain, ipver, latency),
-            None => self.mark_unavailable_state(node_id, domain, ipver, false, false),
+            None => self.mark_unavailable_state(node_id, domain, ipver, false),
         };
         // Removal and result mutation have one order. Notifications run unlocked;
         // a reentrant resolver/callback must not authorize another old update.
@@ -181,8 +181,8 @@ impl AliveDialerSet {
 
             let mut best_success: Option<(Duration, Option<HealthObservation>)> = None;
             let mut family_failed = false;
-            // A family whose addresses were all locally refused carries no
-            // node evidence either way.
+            // A family whose addresses were all locally refused — or all failed
+            // on the node's own front — carries no node evidence either way.
             let mut family_refused_only = true;
             let mut last_failure_observation: Option<HealthObservation> = None;
             let mut cancelled = false;
@@ -226,6 +226,19 @@ impl AliveDialerSet {
                                 break 'targets;
                             }
                             tracing::debug!(%error, "HTTP health probe locally refused");
+                            continue;
+                        }
+                        HttpProbeResult::FrontFailure(error) => {
+                            // The node's own front failed to carry the leg: the
+                            // front's health, not this node's. It is no evidence
+                            // about the node, so the family stays as unmeasured
+                            // as a local refusal.
+                            tracing::debug!(
+                                "HTTP health check front failed for node '{}' via {} ({}): {error}",
+                                node_name,
+                                a,
+                                check_url
+                            );
                             continue;
                         }
                         HttpProbeResult::SetupFailure(error) => {
@@ -411,6 +424,18 @@ impl AliveDialerSet {
                         return false;
                     }
                     tracing::debug!(%error, "Custom HTTP health probe locally refused");
+                    continue;
+                }
+                HttpProbeResult::FrontFailure(error) => {
+                    // A front failure says nothing about the member it carried,
+                    // so it is not charged to this (tag, url) liveness.
+                    tracing::debug!(
+                        "Custom HTTP health check front failed for member '{}' (leaf '{}') via {} (url={}): {error}",
+                        tag,
+                        leaf,
+                        a,
+                        url
+                    );
                     continue;
                 }
                 HttpProbeResult::SetupFailure(error) => {

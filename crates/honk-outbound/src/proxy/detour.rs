@@ -273,7 +273,9 @@ impl DetourPath {
 
     /// A human name for what this path points at, for error reports that
     /// fail before any front is chosen: the group name, or the node's name.
-    pub(crate) fn target_description(&self) -> String {
+    /// What this path names — a node's name or a group's name — for messages
+    /// that do not care which kind it is.
+    pub fn target_description(&self) -> String {
         match &self.target {
             DetourTarget::Node(node_id) => self
                 .generation

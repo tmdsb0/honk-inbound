@@ -391,7 +391,9 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
 
     /// Shut the pool down: reject offers/inserts/prewarms, abort the
     /// in-flight dial, wake every waiter with PoolClosed, close all
-    /// sessions, and stop the janitor. Terminal and idempotent.
+    /// sessions, and stop the janitor. Terminal and idempotent; [`Drop`]
+    /// calls it when the last owner drops without an explicit
+    /// `retire()`/`shutdown()`.
     pub fn shutdown(&self) {
         loop {
             let current = self.state();

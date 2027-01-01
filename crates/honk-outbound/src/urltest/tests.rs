@@ -11,6 +11,12 @@ use std::net::SocketAddr;
 use std::time::SystemTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// Member pairs for the per-member group probe: these cases give every member
+/// the same (absent) front, so each one measures its own path.
+fn pairs(members: &[Node]) -> Vec<(Node, Option<Arc<DetourPath>>)> {
+    members.iter().cloned().map(|node| (node, None)).collect()
+}
+
 /// Mock handler: dials the requested target with a plain TcpStream
 /// (no proxy protocol, no SO_MARK). Nodes named "bad" always fail.
 struct MockHandler;
@@ -1004,7 +1010,7 @@ async fn test_urltest_group_does_not_penalize_resolver_rejection() {
 
     for _ in 0..2 {
         let results = urltest_group_impl(
-            std::slice::from_ref(&member),
+            &[(member.clone(), None)],
             &runtime,
             &registry,
             &alive_set,
@@ -1012,7 +1018,6 @@ async fn test_urltest_group_does_not_penalize_resolver_rejection() {
             Duration::from_millis(50),
             None,
             Default::default(),
-            None,
         )
         .await;
         assert!(crate::proxy::is_packet_rejection(
@@ -1050,7 +1055,7 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
     let runtime = Arc::new(crate::runtime::OutboundRuntimeRegistry::build(&members).unwrap());
     for _ in 0..3 {
         let results = urltest_group_impl(
-            &members,
+            &pairs(&members),
             &runtime,
             &registry,
             &alive_set,
@@ -1058,7 +1063,6 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
             Duration::from_secs(5),
             None,
             Default::default(),
-            None,
         )
         .await;
         assert_eq!(results.len(), members.len());
@@ -1073,9 +1077,15 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
             alive_set.get_last_latency(member.id, ProbeDomain::Tcp, IpVersion::V4),
             Some(Duration::from_millis(999)),
         );
-        alive_set.record_dial_failure(member.id, ProbeDomain::Tcp, IpVersion::V4);
+        let now = std::time::Instant::now();
+        alive_set.record_dial_failure_at(member.id, ProbeDomain::Tcp, IpVersion::V4, now);
         assert!(!alive_set.is_failure_demoted(member.id, ProbeDomain::Tcp, IpVersion::V4));
-        alive_set.record_dial_failure(member.id, ProbeDomain::Tcp, IpVersion::V4);
+        alive_set.record_dial_failure_at(
+            member.id,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            now + Duration::from_secs(2),
+        );
         assert!(alive_set.is_failure_demoted(member.id, ProbeDomain::Tcp, IpVersion::V4));
     }
 }
@@ -1100,7 +1110,7 @@ async fn group_probe_member_panic_does_not_fail_health_mode() {
     // unobservable.
     let cancel = alive_set.acquire_health_probe().unwrap().cancellation();
     let results = urltest_group_impl(
-        &members,
+        &pairs(&members),
         &runtime,
         &registry,
         &alive_set,
@@ -1108,7 +1118,6 @@ async fn group_probe_member_panic_does_not_fail_health_mode() {
         Duration::from_secs(5),
         None,
         cancel,
-        None,
     )
     .await;
     assert!(

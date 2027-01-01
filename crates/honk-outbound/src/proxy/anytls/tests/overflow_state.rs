@@ -194,3 +194,30 @@ async fn overflow_admit_hard_cap_waits_inside_the_grace() {
     assert!(victim.stalled_for >= OVERFLOW_STALL_GRACE);
     assert!(matches!(overflow.admit(2, event), OverflowAction::Parked));
 }
+
+/// High-latency readers get a full six seconds without flush progress before
+/// the overflow reaper may take a stream: three seconds is still inside the
+/// grace (the old value would already have reaped), six is past it.
+#[tokio::test(start_paused = true)]
+async fn overflow_stall_grace_tolerates_three_second_stall() {
+    assert_eq!(OVERFLOW_STALL_GRACE, Duration::from_secs(6));
+    let mut overflow = OverflowState::default();
+    for _ in 0..SESSION_OVERFLOW_HARD_CAP {
+        overflow.push_back(1, StreamEvent::Data(InboundPayload::for_test(vec![1; 8])));
+    }
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(matches!(
+        overflow.admit(2, StreamEvent::Data(InboundPayload::for_test(vec![9]))),
+        OverflowAction::Wait(..)
+    ));
+    assert!(overflow.has(1));
+
+    tokio::time::advance(OVERFLOW_STALL_GRACE - Duration::from_secs(3)).await;
+    let OverflowAction::Kill(victim, _) =
+        overflow.admit(2, StreamEvent::Data(InboundPayload::for_test(vec![9])))
+    else {
+        panic!("a stream stalled past the six-second grace must be reaped")
+    };
+    assert_eq!(victim.sid, 1);
+    assert!(victim.stalled_for >= OVERFLOW_STALL_GRACE);
+}

@@ -408,21 +408,21 @@ async fn attempt_wire(
         return AttemptOutcome::refused();
     };
     let runtime = ephemeral.runtime();
-    // A group probe rides the detour the group names, so the latency reflects
-    // the path real flows take rather than the node's own direct path out. The
-    // rider is the candidate's own protocol because the front is resolved per
-    // member. A node that names its own front (dialer-proxy) dials through it
-    // the same way real flows do; the group's named front, if any, wins.
-    let group_detour = plan.group.as_ref().and_then(|group| {
-        crate::control::node_detour::group_detour(
-            &plan.config,
-            &state.proxy_registry,
-            &plan.registry,
-            &plan.manager,
-            group,
-            candidate.node.protocol(),
-        )
-    });
+    // A group probe rides the detour its own selection path names, so the
+    // latency reflects the path real flows take rather than the node's own
+    // direct path out. The rider is the candidate's own protocol because the
+    // front is resolved per member. A node that names its own front
+    // (dialer-proxy) dials through it the same way real flows do; the group's
+    // named front, if any, wins — and a sibling member group's front never
+    // enters this candidate's chain.
+    let group_detour = crate::control::node_detour::group_detour_for_chain(
+        &plan.config,
+        &state.proxy_registry,
+        &plan.registry,
+        &plan.manager,
+        &candidate.chain,
+        candidate.node.protocol(),
+    );
     let node_detour = group_detour
         .is_none()
         .then(|| plan.registry.detour_for(candidate.node.id))

@@ -34,7 +34,7 @@ use honk_outbound::alive::{AliveDialerSet, HealthCheckError, IpVersion, ProbeDom
 use honk_outbound::group::SelectionNetwork;
 use honk_outbound::group::{GroupManager, SharedGroupManager};
 use honk_outbound::urltest::{
-    urltest_group_with_feedback, urltest_node_in_generation_with_feedback,
+    urltest_group_with_member_detours, urltest_node_in_generation_with_feedback,
 };
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -748,6 +748,39 @@ async fn get_proxy_delay(
         .unwrap_or_else(health_probe_error)
 }
 
+/// The members a clash delay test measures, each with the front its own
+/// selection path names: a member reached through a sub-group that carries a
+/// `detour:` rides that front, a plain member rides none. The tag is what the
+/// API reports the measurement under.
+fn group_delay_members(
+    s: &ClashState,
+    config: &Config,
+    name: &str,
+) -> Vec<(
+    String,
+    Node,
+    Option<Arc<honk_outbound::proxy::detour::DetourPath>>,
+)> {
+    let generation = s.runtime_registry.read().clone();
+    let manager = s.group_manager.read().clone();
+    let targets = manager.delay_test_targets(name);
+    targets
+        .into_iter()
+        .map(|(member, leaf)| {
+            let chain = manager.member_detour_chain(name, member, leaf, ProbeDomain::Tcp);
+            let detour = crate::control::node_detour::group_detour_for_chain(
+                config,
+                &s.proxy_registry,
+                &generation,
+                &manager,
+                &chain,
+                leaf.protocol(),
+            );
+            (member.tag().to_owned(), leaf.clone(), detour)
+        })
+        .collect()
+}
+
 async fn proxy_delay(
     s: Arc<ClashState>,
     name: String,
@@ -796,36 +829,24 @@ async fn proxy_delay(
     }
 
     let is_group = config.groups.iter().any(|group| group.name == name);
-    // A group may name a detour — a front node or another group. Measure each
-    // member through that front so the reported delay is the one real flows pay,
-    // not the member's own direct path out.
-    let detour = if is_group {
-        crate::control::node_detour::group_detour(
-            &config,
-            &s.proxy_registry,
-            &s.runtime_registry.read().clone(),
-            &s.group_manager.read().clone(),
-            &name,
-            NodeProtocol::Direct,
-        )
-    } else {
-        None
-    };
-    drop(config);
     if is_group {
-        let members = {
-            let gm = s.group_manager.read();
-            gm.delay_test_members(&name)
-        };
+        // A group's members do not all leave the machine the same way: measure
+        // each through the front its own selection path names, so the reported
+        // delay is the one real flows pay and a sibling member group's front is
+        // never substituted for it.
+        let members = group_delay_members(&s, &config, &name);
         if members.is_empty() {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, "group has no members");
         }
-        let leaves: Vec<Node> = members.iter().map(|(_, leaf)| leaf.clone()).collect();
+        drop(config);
         let generation = s.runtime_registry.read().clone();
         let results = {
             let group_manager = s.group_manager.read().clone();
-            urltest_group_with_feedback(
-                &leaves,
+            urltest_group_with_member_detours(
+                &members
+                    .iter()
+                    .map(|(_, leaf, detour)| (leaf.clone(), detour.clone()))
+                    .collect::<Vec<_>>(),
                 &generation,
                 &s.proxy_registry,
                 &s.alive_set,
@@ -833,7 +854,6 @@ async fn proxy_delay(
                 query.timeout(),
                 group_manager,
                 cancel.clone(),
-                detour.clone(),
             )
             .await
         };
@@ -858,9 +878,9 @@ async fn proxy_delay(
                 .or_else(|| gm.get_urltest_selection(&name))
                 .or_else(|| gm.get_score_selection_for_network(&name, SelectionNetwork::Tcp))
         }
-        .or_else(|| members.first().map(|(tag, _)| tag.clone()));
+        .or_else(|| members.first().map(|(tag, _, _)| tag.clone()));
         if let Some(current) = current
-            && let Some((_, leaf)) = members.iter().find(|(tag, _)| tag == &current)
+            && let Some((_, leaf, _)) = members.iter().find(|(tag, _, _)| tag == &current)
             && let Some((_, Ok(latency))) = results.iter().find(|(n, _)| n == &leaf.name)
         {
             return Json(serde_json::json!({"delay": delay_ms(*latency)})).into_response();
@@ -902,28 +922,19 @@ async fn group_delay(
     if !exists {
         return error_response(StatusCode::NOT_FOUND, "group not found");
     }
-    // Measure members through the group's detour, so the delay reflects the
-    // front the group names rather than each member's direct path out.
-    let detour = crate::control::node_detour::group_detour(
-        &config,
-        &s.proxy_registry,
-        &s.runtime_registry.read().clone(),
-        &s.group_manager.read().clone(),
-        &name,
-        NodeProtocol::Direct,
-    );
+    // Measure each member through the front its own selection path names, so a
+    // member's delay reflects the path real flows through it pay.
+    let members = group_delay_members(&s, &config, &name);
     drop(config);
-    let members = {
-        let gm = s.group_manager.read();
-        gm.delay_test_members(&name)
-    };
 
-    let leaves: Vec<Node> = members.iter().map(|(_, leaf)| leaf.clone()).collect();
     let generation = s.runtime_registry.read().clone();
     let results = {
         let group_manager = s.group_manager.read().clone();
-        urltest_group_with_feedback(
-            &leaves,
+        urltest_group_with_member_detours(
+            &members
+                .iter()
+                .map(|(_, leaf, detour)| (leaf.clone(), detour.clone()))
+                .collect::<Vec<_>>(),
             &generation,
             &s.proxy_registry,
             &s.alive_set,
@@ -931,7 +942,6 @@ async fn group_delay(
             query.timeout(),
             group_manager,
             cancel.clone(),
-            detour.clone(),
         )
         .await
     };
@@ -947,7 +957,7 @@ async fn group_delay(
         }
     }
     let mut delays = serde_json::Map::new();
-    for (tag, leaf) in &members {
+    for (tag, leaf, _) in &members {
         if let Some((_, Ok(latency))) = results.iter().find(|(n, _)| n == &leaf.name) {
             delays.insert(tag.clone(), serde_json::json!(delay_ms(*latency)));
         }

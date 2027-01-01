@@ -238,11 +238,25 @@ async fn admitted_source_transport_timeout_still_demotes_health() {
         io::ErrorKind::TimedOut
     );
     assert_eq!(endpoint.upload.load(Ordering::Relaxed), 0);
-    assert!(!alive.is_alive_for(
-        node.id,
-        honk_outbound::alive::ProbeDomain::DataUdp,
-        honk_outbound::alive::IpVersion::V4,
-    ));
+    assert!(
+        alive.is_alive_for(
+            node.id,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        ),
+        "a traffic failure alone never marks the node dead"
+    );
+    assert_eq!(
+        alive
+            .get_probe_history(
+                node.id,
+                honk_outbound::alive::ProbeDomain::DataUdp,
+                honk_outbound::alive::IpVersion::V4,
+            )
+            .len(),
+        6,
+        "the admitted transport timeout still reports one traffic failure"
+    );
 
     drop(driver);
     drop(endpoint);
@@ -581,7 +595,11 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
         );
     }
     owner.fail(honk_outbound::group::ScoreOutcome::NodeFailure);
-    assert_eq!(deaths.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        deaths.load(Ordering::Relaxed),
+        0,
+        "a traffic failure alone never marks the node dead"
+    );
     assert_eq!(
         manager_a
             .peek_selection_plan_for_domain(
@@ -604,8 +622,18 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
             .nodes[0]
             .id,
         other_id,
-        "B must be scored before reentrant death cleanup can cancel its driver",
+        "B must be scored before death cleanup can cancel its driver",
     );
+    // The emergency probe verdict (three probe failures) marks DataUdp dead
+    // and runs the node death cleanup.
+    for _ in 0..3 {
+        alive.mark_dead_for(
+            node.id,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        );
+    }
+    assert_eq!(deaths.load(Ordering::Relaxed), 1);
 
     let scope = SourceScope::new(
         &runtime,

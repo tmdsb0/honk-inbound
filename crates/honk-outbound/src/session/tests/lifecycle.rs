@@ -260,6 +260,72 @@ async fn shutdown_wakes_leader_and_waiters() {
     );
 }
 
+/// Regression: dropping the last `SessionPool` reference without `retire()` /
+/// `shutdown()` (e.g. an old generation runtime released after reload) must
+/// close the pool before its shutdown watch sender drops. The in-flight
+/// pool-owned dial task then observes the terminal state, clears its inflight
+/// entry, publishes `DialSignal::Closed`, and never panics.
+#[tokio::test]
+async fn dropping_pool_with_inflight_dial_closes_without_panicking() {
+    let owner = Arc::new(crate::runtime::TaskOwner::default());
+    let mut pool = SessionPool::new(SessionPoolConfig::default());
+    pool.task_scope = owner.task_scope();
+    let state = Arc::clone(&pool.state);
+    let key_pool = Arc::clone(&pool.pool);
+    let dial_cancelled = Arc::new(AtomicBool::new(false));
+    {
+        let dial_cancelled = Arc::clone(&dial_cancelled);
+        let mut offer = std::pin::pin!(pool.offer(move || async move {
+            struct CancelGuard(Arc<AtomicBool>);
+            impl Drop for CancelGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _guard = CancelGuard(dial_cancelled);
+            futures_util::future::pending::<anyhow::Result<Arc<TestSession>>>().await
+        }));
+        assert!(futures_util::poll!(offer.as_mut()).is_pending());
+    }
+    // Let the pool-owned dial task poll its dial future and park.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let done_tx = key_pool
+        .lock()
+        .dial_done
+        .as_ref()
+        .expect("pool registered an in-flight dial")
+        .1
+        .clone();
+    let mut done_rx = done_tx.subscribe();
+    assert!(matches!(&*done_rx.borrow(), DialSignal::Pending));
+
+    drop(pool);
+
+    let signal = tokio::time::timeout(
+        Duration::from_secs(5),
+        done_rx.wait_for(|s| !matches!(s, DialSignal::Pending)),
+    )
+    .await
+    .expect("dial task must publish a terminal signal")
+    .expect("dial task must not panic and drop its sender");
+    assert!(matches!(&*signal, DialSignal::Closed));
+    assert_eq!(
+        PoolState::from(state.load(Ordering::Acquire)),
+        PoolState::Closed,
+        "drop must put the pool into a terminal state"
+    );
+    assert!(
+        key_pool.lock().dial_done.is_none(),
+        "inflight dial entry must be cleared"
+    );
+    assert!(
+        dial_cancelled.load(Ordering::Acquire),
+        "the in-flight dial future must be dropped on shutdown"
+    );
+    owner.close().await;
+    assert!(!owner.has_failed(), "the dial task must not panic");
+}
+
 #[tokio::test]
 async fn shutdown_during_dial_factory_never_polls_dial() {
     let pool = Arc::new(pool(SessionPoolConfig::default()));

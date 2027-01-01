@@ -1,9 +1,7 @@
+use super::collection::DIAL_FAILURE_COALESCE_WINDOW;
 use super::*;
 use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
 use std::sync::atomic::Ordering;
-
-/// Traffic-based death needs six consecutive failures (probe death stays at 3).
-const TRAFFIC_DEATH_ATTEMPTS: u32 = 6;
 
 fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
@@ -565,7 +563,7 @@ fn available_traffic_fast_path_preserves_clean_state_and_resets_dirty_state() {
     {
         let mut states = set.states.write();
         let state = &mut states.get_mut(&node).expect("state")[idx];
-        state.traffic_failures = 1;
+        state.consecutive_failures = 1;
         state.stopped = true;
     }
     set.report_available_traffic(node, ProbeDomain::DataUdp, IpVersion::V4);
@@ -625,12 +623,13 @@ fn group_activity_ignores_untracked_groups_and_reuses_registered_key() {
 }
 
 /// Traffic failures during the grace period must not mark a fresh node
-/// dead (restart warm-up regression: mass traffic failures used to kill
-/// every node seconds after startup).
+/// dead or queue an emergency probe (restart warm-up regression: mass
+/// traffic failures used to kill every node seconds after startup).
 #[test]
 fn test_traffic_failures_ignored_during_grace() {
     let set = AliveDialerSet::new();
     set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    let mut trigger_rx = set.take_trigger_rx().expect("trigger receiver");
     let threshold = 50;
     for _ in 0..threshold {
         set.report_unavailable_traffic(id(1), ProbeDomain::Tcp, IpVersion::V4);
@@ -639,71 +638,234 @@ fn test_traffic_failures_ignored_during_grace() {
         set.is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4),
         "traffic failures during grace must not kill the node"
     );
+    assert!(trigger_rx.try_recv().is_err());
 }
 
-/// Six consecutive real-traffic failures isolate a node in that domain and
-/// family; a success in between resets the streak, five failures stay alive,
-/// and one probe success revives it.
+/// Real traffic failures never decide liveness: a sustained burst (and
+/// failures spread across many coalescing windows) leaves the node alive and
+/// only queues the domain's emergency health probe. Repeated failures obey
+/// the emergency cooldown and the node-deduplicated trigger queue.
 #[test]
-fn test_traffic_failures_isolate_after_six() {
+fn traffic_failures_trigger_emergency_probe_without_marking_dead() {
     for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
         let set = AliveDialerSet::new();
-        // Unregistered → outside the grace period, failures count immediately.
-        for _ in 0..TRAFFIC_DEATH_ATTEMPTS - 1 {
-            set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        let node = id(1);
+        let mut trigger_rx = set.take_trigger_rx().expect("trigger receiver");
+        for _ in 0..20 {
+            set.report_unavailable_traffic(node, domain, IpVersion::V4);
+            assert!(
+                set.is_alive_for(node, domain, IpVersion::V4),
+                "{domain:?} traffic failures must never mark the node dead"
+            );
         }
+        assert_eq!(trigger_rx.try_recv(), Ok(node));
         assert!(
-            set.is_alive_for(id(1), domain, IpVersion::V4),
-            "{domain:?} must survive {} traffic failures",
-            TRAFFIC_DEATH_ATTEMPTS - 1
+            trigger_rx.try_recv().is_err(),
+            "a failure burst queues one node-deduplicated trigger"
         );
-        // A success breaks the streak.
-        set.report_available_traffic(id(1), domain, IpVersion::V4);
-        for _ in 0..TRAFFIC_DEATH_ATTEMPTS - 1 {
-            set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
+        assert_eq!(
+            set.get_probe_history(node, domain, IpVersion::V4).len(),
+            20,
+            "every traffic failure is still recorded as an observation"
+        );
+        set.finish_trigger_probe(node);
+
+        // Within EMERGENCY_PROBE_COOLDOWN a new failure does not re-queue.
+        set.report_unavailable_traffic(node, domain, IpVersion::V4);
+        assert!(trigger_rx.try_recv().is_err());
+
+        // Past the cooldown the next failure triggers the domain's probe.
+        let expired = Instant::now() - EMERGENCY_PROBE_COOLDOWN - Duration::from_millis(1);
+        match domain {
+            ProbeDomain::Tcp => {
+                set.last_emergency_tcp.lock().insert(node, expired);
+            }
+            ProbeDomain::DnsUdp | ProbeDomain::DataUdp => {
+                set.last_emergency_udp.lock().insert(node, expired);
+            }
         }
-        assert!(
-            set.is_alive_for(id(1), domain, IpVersion::V4),
-            "a success between failures resets the traffic streak"
-        );
-        set.report_unavailable_traffic(id(1), domain, IpVersion::V4);
-        assert!(
-            !set.is_alive_for(id(1), domain, IpVersion::V4),
-            "{domain:?} dies on traffic failure {TRAFFIC_DEATH_ATTEMPTS}"
-        );
-        // Recovery is the health check's job: one probe success revives.
-        set.record_probe_latency(id(1), domain, IpVersion::V4, Duration::from_millis(5));
-        assert!(set.is_alive_for(id(1), domain, IpVersion::V4));
+        set.report_unavailable_traffic(node, domain, IpVersion::V4);
+        assert_eq!(trigger_rx.try_recv(), Ok(node));
+        let request = set.take_trigger_request(node);
+        match domain {
+            ProbeDomain::Tcp => {
+                assert!(request.tcp && request.custom_urls && !request.udp);
+            }
+            ProbeDomain::DnsUdp | ProbeDomain::DataUdp => {
+                assert!(!request.tcp && !request.custom_urls && request.udp);
+            }
+        }
+        assert!(set.is_alive_for(node, domain, IpVersion::V4));
+        set.finish_trigger_probe(node);
     }
 }
 
-/// The traffic-death threshold is six: the first five failures leave the
-/// node alive, and the sixth flips it dead (and fires the death callback).
-#[test]
-fn traffic_death_threshold_is_six() {
-    for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        assert_eq!(traffic_failure_threshold(domain), TRAFFIC_DEATH_ATTEMPTS);
-        assert_eq!(probe_failure_threshold(domain), 3);
-    }
+/// Emergency probe failures are the verdict that owns liveness: two probe
+/// failures keep the node alive and the third (`probe_failure_threshold`)
+/// marks it dead and fires the death callback once.
+#[tokio::test]
+async fn emergency_probe_failures_decide_liveness_at_probe_threshold() {
     let set = AliveDialerSet::new();
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let calls2 = Arc::clone(&calls);
+    let node = id(1);
+    set.register_node(node, "n1".into(), "127.0.0.1:1".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.set_http_probe(
+        Arc::new(MockHttpProber {
+            result: HttpProbeResult::ExchangeFailure("blocked target".into()),
+        }),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    let deaths = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = Arc::clone(&deaths);
     set.set_death_callback(Some(Box::new(move |_, _, _, _| {
-        calls2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        calls.fetch_add(1, Ordering::Relaxed);
     })));
-    for count in 1..=TRAFFIC_DEATH_ATTEMPTS {
-        set.report_unavailable_traffic(id(1), ProbeDomain::DataUdp, IpVersion::V4);
+    for attempt in 1..=3 {
+        assert!(!set.probe_node(node, Duration::from_millis(50)).await);
         assert_eq!(
-            set.is_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4),
-            count < TRAFFIC_DEATH_ATTEMPTS,
-            "after {count} traffic failures"
+            set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V4),
+            attempt < 3,
+            "after {attempt} probe failures"
         );
         assert_eq!(
-            calls.load(std::sync::atomic::Ordering::Relaxed),
-            usize::from(count == TRAFFIC_DEATH_ATTEMPTS),
-            "death callback fires once on the sixth failure"
+            deaths.load(Ordering::Relaxed),
+            usize::from(attempt == 3),
+            "death callback fires once on probe failure 3"
         );
     }
+    set.record_probe_latency(
+        node,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        Duration::from_millis(5),
+    );
+    assert!(set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V4));
+}
+
+/// A single blocked target must not kill a healthy node: traffic failures
+/// queue the emergency probe, whose success (204/200 through the node) keeps
+/// the node alive.
+#[tokio::test]
+async fn traffic_failure_emergency_probe_success_keeps_node_alive() {
+    let set = Arc::new(AliveDialerSet::new());
+    let node = id(1);
+    set.register_node(node, "n1".into(), "127.0.0.1:1".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.set_http_probe(
+        Arc::new(MockHttpProber {
+            result: HttpProbeResult::WarmSuccess(Duration::from_millis(7)),
+        }),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+    let owner = set.spawn_health_check_loop_concurrent(
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        Duration::from_secs(1),
+        1,
+        HEALTH_CYCLE_DEADLINE,
+    );
+    for _ in 0..10 {
+        set.report_unavailable_traffic(node, ProbeDomain::Tcp, IpVersion::V4);
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while set.trigger_pending.lock().contains_key(&node) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("emergency probe finishes");
+    set.shutdown_health_checks().await.unwrap();
+    owner.await.unwrap();
+    assert!(set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V4));
+    let history = set.get_probe_history(node, ProbeDomain::Tcp, IpVersion::V4);
+    assert_eq!(
+        history.iter().filter(|record| !record.success).count(),
+        10,
+        "all ten traffic failures are recorded"
+    );
+    assert!(
+        history.last().is_some_and(|record| record.success),
+        "the emergency probe success is the newest observation"
+    );
+}
+
+/// A failing UDP emergency probe (queued by a DataUdp traffic failure) runs
+/// the real probe threshold: traffic failures alone never kill, and the
+/// third probe failure marks DataUdp/DnsUdp dead.
+#[tokio::test]
+async fn udp_traffic_failure_emergency_probe_decides_data_udp_death() {
+    let set = Arc::new(AliveDialerSet::new());
+    let node = id(1);
+    set.register_node(node, "n1".into(), "127.0.0.1:1".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.set_udp_probe(Arc::new(MockUdpProber::err("udp down")));
+    let owner = set.spawn_health_check_loop_concurrent(
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        Duration::from_secs(1),
+        1,
+        HEALTH_CYCLE_DEADLINE,
+    );
+    for attempt in 1..=3 {
+        set.report_unavailable_traffic(node, ProbeDomain::DataUdp, IpVersion::V4);
+        assert!(
+            set.is_alive_for(node, ProbeDomain::DataUdp, IpVersion::V4),
+            "traffic failure {attempt} itself never marks the node dead"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while set.trigger_pending.lock().contains_key(&node) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("emergency UDP probe finishes");
+        assert_eq!(
+            set.is_alive_for(node, ProbeDomain::DataUdp, IpVersion::V4),
+            attempt < 3,
+            "after {attempt} emergency UDP probe failures"
+        );
+        assert_eq!(
+            set.is_alive_for(node, ProbeDomain::DnsUdp, IpVersion::V4),
+            attempt < 3,
+            "after {attempt} emergency UDP probe failures"
+        );
+        set.last_emergency_udp.lock().insert(
+            node,
+            Instant::now() - EMERGENCY_PROBE_COOLDOWN - Duration::from_millis(1),
+        );
+    }
+    set.shutdown_health_checks().await.unwrap();
+    owner.await.unwrap();
+}
+
+/// Forced death is caller-owned and immediate: it bypasses the probe
+/// threshold and the coalescing window entirely.
+#[test]
+fn forced_death_is_immediate() {
+    let set = AliveDialerSet::new();
+    let node = id(1);
+    for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        set.report_unavailable_forced(node, domain, IpVersion::V4);
+        assert!(!set.is_alive_for(node, domain, IpVersion::V4));
+    }
+    // A probe success still revives from a forced death.
+    set.record_probe_latency(
+        node,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        Duration::from_millis(5),
+    );
+    assert!(set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V4));
 }
 
 #[test]
@@ -1194,6 +1356,73 @@ impl HttpProber for MockHttpProber {
         let result = self.result.clone();
         Box::pin(async move { result.into() })
     }
+}
+
+/// A node whose own front cannot carry the probe must not lose its liveness:
+/// the front is what failed, and the panel's `alive` flag for the node is
+/// exactly what a front outage used to destroy. The registration is aged past
+/// the grace period so a failure here really would count.
+#[tokio::test]
+async fn a_front_failure_never_marks_the_node_dead() {
+    let set = AliveDialerSet::new();
+    set.enable_health_history();
+    let node = id(41);
+    set.register_node(node, "fronted".into(), "127.0.0.1:9".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    set.set_http_probe(
+        Arc::new(MockHttpProber {
+            result: HttpProbeResult::FrontFailure("front down".into()),
+        }),
+        "http://127.0.0.1".into(),
+        "HEAD".into(),
+    )
+    .await;
+    for _ in 0..6 {
+        assert!(
+            !set.probe_node(node, Duration::from_millis(50)).await,
+            "a front failure is not a healthy probe"
+        );
+    }
+    assert!(
+        set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V4),
+        "a front failure must never mark the rider dead"
+    );
+    assert!(
+        set.health_observations(node).is_empty(),
+        "a front failure is no observation about the node"
+    );
+}
+
+/// Control for the test above: a probe that does carry node evidence still
+/// marks the node dead, so the previous assertion is not vacuous.
+#[tokio::test]
+async fn a_node_evidence_failure_still_marks_the_node_dead() {
+    let set = AliveDialerSet::new();
+    set.enable_health_history();
+    let node = id(42);
+    set.register_node(node, "rider".into(), "127.0.0.1:9".into());
+    set.node_registered_at
+        .write()
+        .insert(node, Instant::now() - GRACE_PERIOD);
+    let (prober, _calls) =
+        TargetHttpProber::new(|_, _| HttpProbeResult::SetupFailure("down".into()));
+    set.set_http_probe(Arc::new(prober), "http://127.0.0.1".into(), "HEAD".into())
+        .await;
+    for _ in 0..3 {
+        set.probe_node(node, Duration::from_millis(50)).await;
+    }
+    assert!(
+        !set.is_alive_for(node, ProbeDomain::Tcp, IpVersion::V4),
+        "a node's own repeated failure must still mark it dead"
+    );
+    assert!(
+        set.health_observations(node)
+            .iter()
+            .any(|observation| observation.state == HealthState::Unavailable),
+        "the node's own failure is recorded as its observation"
+    );
 }
 
 struct DelayedHttpProber {
@@ -2957,12 +3186,22 @@ fn test_failure_demotion_needs_consecutive_successes() {
     };
     let demoted = || set.is_failure_demoted(node, ProbeDomain::Tcp, IpVersion::V4);
 
+    let t0 = Instant::now();
+    let fail_at = |secs: u64| {
+        set.record_dial_failure_at(
+            node,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            t0 + Duration::from_secs(secs),
+        );
+    };
+
     probe_ok(10);
     assert!(!demoted());
 
-    set.record_dial_failure(node, ProbeDomain::Tcp, IpVersion::V4);
+    fail_at(0);
     assert!(!demoted(), "a lone dial failure must not demote");
-    set.record_dial_failure(node, ProbeDomain::Tcp, IpVersion::V4);
+    fail_at(2);
     assert!(demoted(), "two consecutive dial failures demote");
     probe_ok(10);
     assert!(demoted(), "one success must not clear the strike");
@@ -2973,9 +3212,9 @@ fn test_failure_demotion_needs_consecutive_successes() {
     // failures keep striking; a fresh strike resets the clear progress, so
     // the success between the two strikes no longer counts toward the
     // clear.
-    set.record_dial_failure(node, ProbeDomain::Tcp, IpVersion::V4);
+    fail_at(4);
     probe_ok(10);
-    set.record_dial_failure(node, ProbeDomain::Tcp, IpVersion::V4);
+    fail_at(6);
     probe_ok(10);
     assert!(demoted(), "progress was reset by the second strike");
     probe_ok(10);
@@ -2983,8 +3222,8 @@ fn test_failure_demotion_needs_consecutive_successes() {
 
     // Repeated failures cap at three strikes, so exactly three consecutive
     // probe successes clear even after many more failures.
-    for _ in 0..8 {
-        set.record_dial_failure(node, ProbeDomain::Tcp, IpVersion::V4);
+    for step in 0..8u64 {
+        fail_at(8 + step * 2);
     }
     probe_ok(10);
     probe_ok(10);
@@ -2993,45 +3232,104 @@ fn test_failure_demotion_needs_consecutive_successes() {
     assert!(!demoted());
 }
 
-/// A real dial success breaks the consecutive dial-failure streak: two
-/// failures separated by a success never strike. Probe successes do NOT
-/// reset the streak — a probe-alive but dial-dead node still accumulates.
+/// A real dial success breaks the consecutive dial-failure streak and its
+/// coalescing window: two failures separated by a success never strike, even
+/// inside what would have been the window.
 #[test]
 fn test_dial_success_resets_failure_streak() {
     let set = AliveDialerSet::new();
     let node = id(1);
+    let t0 = Instant::now();
     let demoted = || set.is_failure_demoted(node, ProbeDomain::Tcp, IpVersion::V4);
 
-    set.record_dial_failure(node, ProbeDomain::Tcp, IpVersion::V4);
+    set.record_dial_failure_at(node, ProbeDomain::Tcp, IpVersion::V4, t0);
     set.report_available_traffic(node, ProbeDomain::Tcp, IpVersion::V4);
-    set.record_dial_failure(node, ProbeDomain::Tcp, IpVersion::V4);
+    set.record_dial_failure_at(
+        node,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        t0 + Duration::from_millis(10),
+    );
     assert!(
         !demoted(),
         "failures separated by a dial success never strike"
     );
-    set.record_dial_failure(node, ProbeDomain::Tcp, IpVersion::V4);
+    set.record_dial_failure_at(
+        node,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        t0 + Duration::from_secs(3),
+    );
     assert!(demoted());
 }
 
+/// The 2-second coalescing window counts one failure per window: a burst of
+/// 10 failures within 10ms never strikes, and the first failure past the
+/// window advances the streak normally. Probe successes do not reset the
+/// window (only a real dial success does).
 #[test]
-fn test_concurrent_dial_failures_cannot_collapse() {
+fn dial_failure_coalescing_window_counts_one_per_window() {
+    let set = AliveDialerSet::new();
+    let node = id(1);
+    let t0 = Instant::now();
+    let demoted = || set.is_failure_demoted(node, ProbeDomain::Tcp, IpVersion::V4);
+
+    for ms in 0..10u64 {
+        set.record_dial_failure_at(
+            node,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            t0 + Duration::from_millis(ms),
+        );
+    }
+    assert!(
+        !demoted(),
+        "10 failures in 10ms count once and never strike"
+    );
+    set.record_dial_failure_at(
+        node,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        t0 + DIAL_FAILURE_COALESCE_WINDOW - Duration::from_millis(1),
+    );
+    assert!(
+        !demoted(),
+        "inside the window failures collapse into the first"
+    );
+    set.record_dial_failure_at(
+        node,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        t0 + DIAL_FAILURE_COALESCE_WINDOW,
+    );
+    assert!(
+        demoted(),
+        "the first failure past the window advances the streak and strikes"
+    );
+}
+
+/// Same-instant failures from concurrent threads collapse under the window
+/// lock without racing the streak/strike state.
+#[test]
+fn test_concurrent_dial_failures_coalesce_within_window() {
     for _ in 0..64 {
         let collection = Arc::new(collection::DialerCollection::new());
         let start = Arc::new(std::sync::Barrier::new(3));
+        let now = Instant::now();
         std::thread::scope(|scope| {
             for _ in 0..2 {
                 let collection = Arc::clone(&collection);
                 let start = Arc::clone(&start);
                 scope.spawn(move || {
                     start.wait();
-                    collection.record_dial_failure();
+                    collection.record_dial_failure_at(now);
                 });
             }
             start.wait();
         });
         assert!(
-            collection.is_failure_demoted(),
-            "two simultaneous failures must produce the threshold strike"
+            !collection.is_failure_demoted(),
+            "same-instant concurrent failures count once and never strike"
         );
     }
 }
@@ -5281,25 +5579,25 @@ fn wake_staleness_clears_only_when_a_probe_refreshes_the_data() {
     std::thread::sleep(Duration::from_millis(20));
     let _ = set.mark_group_active_slot("g");
     assert!(set.is_stale(a));
-    assert!(!set.mark_unavailable_state(a, ProbeDomain::Tcp, IpVersion::V4, false, false));
+    assert!(!set.mark_unavailable_state(a, ProbeDomain::Tcp, IpVersion::V4, false));
     assert!(set.is_stale(a));
     assert!(set.is_alive_for(a, ProbeDomain::Tcp, IpVersion::V4));
     // Two more probe failures flip the node dead (threshold 3) — and the
     // flip clears the marker, because selection no longer trusts the data.
-    assert!(!set.mark_unavailable_state(a, ProbeDomain::Tcp, IpVersion::V4, false, false));
+    assert!(!set.mark_unavailable_state(a, ProbeDomain::Tcp, IpVersion::V4, false));
     assert!(set.is_stale(a));
-    assert!(set.mark_unavailable_state(a, ProbeDomain::Tcp, IpVersion::V4, false, false));
+    assert!(set.mark_unavailable_state(a, ProbeDomain::Tcp, IpVersion::V4, false));
     assert!(!set.is_stale(a));
     assert!(!set.is_alive_for(a, ProbeDomain::Tcp, IpVersion::V4));
 
-    // Traffic failures never clear, even past their own threshold (10):
-    // traffic is not probe evidence.
+    // Traffic failures never clear and never decide liveness: traffic is not
+    // probe evidence.
     let _ = set.mark_group_active_slot("h");
     assert!(set.is_stale(b));
     for _ in 0..10 {
-        set.mark_unavailable_state(b, ProbeDomain::Tcp, IpVersion::V4, false, true);
+        set.report_unavailable_traffic(b, ProbeDomain::Tcp, IpVersion::V4);
     }
-    assert!(!set.is_alive_for(b, ProbeDomain::Tcp, IpVersion::V4));
+    assert!(set.is_alive_for(b, ProbeDomain::Tcp, IpVersion::V4));
     assert!(set.is_stale(b));
 
     // A probe success clears: the fresh latency is what selection trusts.
@@ -5579,7 +5877,9 @@ impl HttpProber for TargetHttpProber {
                     SystemTime::now(),
                 ))
             }
-            HttpProbeResult::LocalRefusal(_) | HttpProbeResult::Cancelled => None,
+            HttpProbeResult::LocalRefusal(_)
+            | HttpProbeResult::FrontFailure(_)
+            | HttpProbeResult::Cancelled => None,
         };
         Box::pin(async move {
             HttpProbeOutcome {

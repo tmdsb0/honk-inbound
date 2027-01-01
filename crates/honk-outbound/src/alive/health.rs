@@ -2,7 +2,7 @@ use super::collection::{SLOW_DIAL_STREAK_MAX, TrafficVerdict};
 use super::{
     AliveDialerSet, EMERGENCY_PROBE_COOLDOWN, GRACE_PERIOD, IpVersion, MAX_PROBE_BACKOFF_FAILURES,
     MAX_PROBE_HISTORY, ProbeDomain, ProbeRecord, alive_index, probe_backoff,
-    probe_failure_threshold, traffic_failure_threshold,
+    probe_failure_threshold,
 };
 use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
 use std::time::{Duration, Instant};
@@ -154,31 +154,33 @@ impl AliveDialerSet {
         }
     }
 
-    /// Internal: mark a node as unavailable using either probe or traffic counters.
-    ///
-    /// Matches Go's `markUnavailableInternal`:
-    /// - `force` = true → force-dead immediately
-    /// - `is_traffic` = true → use traffic_failure_threshold
+    /// Internal: record one probe failure or force the state dead, then
+    /// notify on a probe-driven alive→dead flip.
     fn mark_unavailable_internal(
         &self,
         node_id: Uuid,
         domain: ProbeDomain,
         ipver: IpVersion,
         force: bool,
-        is_traffic: bool,
     ) {
-        if self.mark_unavailable_state(node_id, domain, ipver, force, is_traffic) {
+        if self.mark_unavailable_state(node_id, domain, ipver, force) {
             self.notify_health_change(node_id, domain, ipver, false, || true);
         }
     }
 
+    /// Record one failed probe (or a forced death) for one (domain, family)
+    /// state. Probes are the only liveness verdict: non-forced failures
+    /// accumulate against `probe_failure_threshold` and flip `alive` to
+    /// false when the threshold is reached.
+    ///
+    /// Returns true only when the probe failure flipped the state from alive
+    /// to dead (forced deaths are caller-owned and never notify here).
     pub(super) fn mark_unavailable_state(
         &self,
         node_id: Uuid,
         domain: ProbeDomain,
         ipver: IpVersion,
         force: bool,
-        is_traffic: bool,
     ) -> bool {
         let idx = alive_index(domain, ipver);
 
@@ -194,37 +196,23 @@ impl AliveDialerSet {
         }
 
         // During the grace period (fresh registrations, e.g. right after a
-        // restart) neither probe nor traffic failures count toward death:
-        // a startup DNS/warm-up hiccup must not mass-mark every node dead
-        // and cause a full proxy outage that then needs minutes of revival
-        // cycles to recover from. Forced deaths always bypass grace.
+        // restart) probe failures don't count toward death: a startup
+        // DNS/warm-up hiccup must not mass-mark every node dead and cause a
+        // full proxy outage that then needs minutes of revival cycles to
+        // recover from. Forced deaths always bypass grace.
         if !force && self.is_in_grace_period(node_id) {
             self.record_probe_history(node_id, idx, false, None);
             return false;
         }
 
-        let threshold = if is_traffic {
-            traffic_failure_threshold(domain)
-        } else {
-            probe_failure_threshold(domain)
-        };
-
-        let changed = self.with_state(node_id, idx, |e| {
+        let threshold = probe_failure_threshold(domain);
+        let flipped = self.with_state(node_id, idx, |e| {
             let was = e.alive;
             e.measured = true;
             e.consecutive_successes = 0;
             if force {
-                // Forced death: set counters to threshold to match state.
                 e.consecutive_failures = threshold;
-                e.traffic_failures = threshold;
                 e.alive = false;
-            } else if is_traffic {
-                e.traffic_failures += 1;
-                let f = e.traffic_failures;
-                if f >= threshold {
-                    e.alive = false;
-                }
-                // Traffic failures don't advance probe backoff cooldown
             } else {
                 e.consecutive_failures += 1;
                 let f = e.consecutive_failures;
@@ -237,31 +225,31 @@ impl AliveDialerSet {
                     e.alive = false;
                 }
             }
-            was && !e.alive && !force
+            was && !e.alive
         });
 
-        if !is_traffic {
-            // Probe counters own liveness and cooldown; ranking strikes are
-            // reserved for real dial failures.
-            self.get_or_create_collection(node_id, idx)
-                .mark_probe_unavailable();
-        }
-
         self.record_probe_history(node_id, idx, false, None);
+        if force {
+            // Forced deaths are caller-owned verdicts: no probe ranking
+            // strike and no staleness clear here.
+            return false;
+        }
+        // Probe counters own liveness and cooldown; ranking strikes are
+        // reserved for real dial failures.
+        self.get_or_create_collection(node_id, idx)
+            .mark_probe_unavailable();
         // A probe failure clears staleness only when it flips the node dead
         // for this (domain, ipver): a single failure below the threshold
         // leaves the old alive/latency in place, so the data stays stale.
-        // Traffic failures never clear (they are not probe evidence); a
-        // traffic-threshold flip excludes the node anyway, and its revival
-        // clears through the success funnel.
-        if !is_traffic && !self.is_alive_for(node_id, domain, ipver) {
+        if !self.is_alive_for(node_id, domain, ipver) {
             self.clear_stale(node_id);
         }
-        changed
+        flipped
     }
 
-    pub(super) fn mark_dead_for(&self, node_id: Uuid, domain: ProbeDomain, ipver: IpVersion) {
-        self.mark_unavailable_internal(node_id, domain, ipver, false, false);
+    /// Record one probe failure for a specific (domain, family) state.
+    pub fn mark_dead_for(&self, node_id: Uuid, domain: ProbeDomain, ipver: IpVersion) {
+        self.mark_unavailable_internal(node_id, domain, ipver, false);
     }
 
     /// Mark a TCP node as dead (public API for proxy dial failure callers).
@@ -270,18 +258,35 @@ impl AliveDialerSet {
         self.mark_dead_for(node_id, ProbeDomain::Tcp, IpVersion::V6);
     }
 
-    /// Report a node as unavailable due to real traffic failure.
+    /// Report a real-traffic failure for a node/domain/family.
     ///
-    /// Six consecutive traffic failures isolate the node in that domain and
-    /// family so transient glitches or a short burst of failed flows don't
-    /// immediately tear down live calls through the node. Matches Go's
-    /// `Dialer.ReportUnavailable` (threshold raised per deployment tuning).
+    /// Traffic failures never decide liveness themselves: one blocked or
+    /// reset target (a site, a CDN, a media server) can fail many concurrent
+    /// flows through an otherwise healthy node. The failure only marks the
+    /// state measured, breaks recovery progress, records the observation, and
+    /// asks the domain's emergency health probe to verify the node — the
+    /// probe threshold (`probe_failure_threshold`) owns the alive verdict.
+    /// Dial-failure demotion lives in [`super::collection::DialerCollection`].
     pub fn report_unavailable_traffic(&self, node_id: Uuid, domain: ProbeDomain, ipver: IpVersion) {
-        // A blocked flow is policy working, not a health signal.
-        if node_id == BLOCK_NODE_ID {
+        // A blocked flow is policy working, and direct failures are local
+        // egress conditions — neither is a node health signal.
+        if node_id == BLOCK_NODE_ID || node_id == DIRECT_NODE_ID {
             return;
         }
-        self.mark_unavailable_internal(node_id, domain, ipver, false, true);
+        let idx = alive_index(domain, ipver);
+        if self.is_in_grace_period(node_id) {
+            self.record_probe_history(node_id, idx, false, None);
+            return;
+        }
+        self.with_state(node_id, idx, |e| {
+            e.measured = true;
+            e.consecutive_successes = 0;
+        });
+        self.record_probe_history(node_id, idx, false, None);
+        match domain {
+            ProbeDomain::Tcp => self.notify_check_tcp(node_id),
+            ProbeDomain::DnsUdp | ProbeDomain::DataUdp => self.notify_check_dns_udp(node_id),
+        }
     }
 
     /// Force-mark a node as dead immediately (used on fatal errors).
@@ -290,7 +295,7 @@ impl AliveDialerSet {
         if node_id == BLOCK_NODE_ID {
             return;
         }
-        self.mark_unavailable_internal(node_id, domain, ipver, true, true);
+        self.mark_unavailable_internal(node_id, domain, ipver, true);
     }
 
     /// Report successful traffic through a node, reviving its alive state.
@@ -337,7 +342,7 @@ impl AliveDialerSet {
         self.trigger_probe(node_id);
     }
 
-    /// Trigger an emergency DNS UDP health check on this node.
+    /// Trigger an emergency UDP health check on this node.
     /// Rate-limited to once per EMERGENCY_PROBE_COOLDOWN.
     pub fn notify_check_dns_udp(&self, node_id: Uuid) {
         let now = Instant::now();
@@ -349,7 +354,7 @@ impl AliveDialerSet {
         }
         last.insert(node_id, now);
         drop(last);
-        self.trigger_probe(node_id);
+        self.trigger_probe_udp(node_id);
     }
 
     /// Whether this node is in deep backoff (MAX_PROBE_BACKOFF_FAILURES
@@ -464,22 +469,37 @@ impl AliveDialerSet {
         coll.latencies.last_real_sample().map(|s| (s.latency, s.at))
     }
 
-    /// Dial-failure handling: only DIAL_FAILURE_STRIKE_AT consecutive dial
-    /// failures append the synthetic timeout sample and one failure strike —
-    /// a lone transient failure (the retry race rescues that flow) leaves no
-    /// selection state at all. The node's real history and moving average
-    /// are retained so URLTest tolerance hysteresis keeps its baseline; the
-    /// strike demotes the node in ranking until max(strikes, 2) consecutive
-    /// real successes clear it, which is what stops a fast-but-flaky node
-    /// from reclaiming the top rank with a single lucky probe.
+    /// Dial-failure handling: dial failures inside one
+    /// `DIAL_FAILURE_COALESCE_WINDOW` collapse into a single counted failure,
+    /// so a same-millisecond burst of racing flows cannot instantly reach the
+    /// strike threshold. Only DIAL_FAILURE_STRIKE_AT counted failures append
+    /// the synthetic timeout sample and one failure strike — a lone transient
+    /// failure (the retry race rescues that flow) leaves no selection state
+    /// at all. The node's real history and moving average are retained so
+    /// URLTest tolerance hysteresis keeps its baseline; the strike demotes
+    /// the node in ranking until max(strikes, 2) consecutive real successes
+    /// clear it, which is what stops a fast-but-flaky node from reclaiming
+    /// the top rank with a single lucky probe.
     pub fn record_dial_failure(&self, node_id: Uuid, domain: ProbeDomain, ipver: IpVersion) {
+        self.record_dial_failure_at(node_id, domain, ipver, Instant::now());
+    }
+
+    /// Timestamped dial-failure entry point shared with deterministic unit
+    /// tests of the coalescing window.
+    pub(crate) fn record_dial_failure_at(
+        &self,
+        node_id: Uuid,
+        domain: ProbeDomain,
+        ipver: IpVersion,
+        now: Instant,
+    ) {
         // block refusals are policy, and direct failures are local-egress
         // conditions — neither says anything about node quality.
         if node_id == BLOCK_NODE_ID || node_id == DIRECT_NODE_ID {
             return;
         }
         self.get_or_create_collection(node_id, alive_index(domain, ipver))
-            .record_dial_failure();
+            .record_dial_failure_at(now);
     }
 
     /// Feed one REAL proxied dial's wall-clock latency (network round trip

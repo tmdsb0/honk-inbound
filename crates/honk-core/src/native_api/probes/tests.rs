@@ -965,6 +965,126 @@ async fn group_http_probe_measures_loopback_node_and_custom_check_port() {
     worker.await.unwrap();
 }
 
+/// Run one HTTP probe of a group to its terminal result.
+async fn probe_group(state: &Arc<NativeState>, group_id: &str, key: &str) -> Value {
+    let input = request(
+        json!({"type":"group","group_id":group_id}),
+        "http",
+        json!(["tcp"]),
+        "ipv4",
+    );
+    let accepted = body(
+        create(state, http_request(&input, key), &RequestId(key.into()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    terminal(state, accepted["operation_id"].as_str().unwrap()).await
+}
+
+/// A port nothing listens on: bind, take the address, drop the listener.
+async fn closed_loopback_port() -> SocketAddr {
+    tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+/// The reported production shape: `Final` selects between a member group and
+/// an unrelated group that names a front, and the front is down. A probe of a
+/// member selected through the group that names no front must measure that
+/// member's own path — before the fix the whole `Final` group's probes rode the
+/// sibling's front, so every member of the healthy group failed together.
+#[tokio::test]
+async fn a_group_probe_rides_only_the_front_on_its_own_members_path() {
+    let (member_addr, member_targets) = spawn_socks5_front().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let check_addr = listener.local_addr().unwrap();
+    let url = format!("http://{check_addr}/check");
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            receive_headers(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
+
+    let mut member = node(member_addr);
+    member.name = "hk".into();
+    member.id = member.derive_id();
+    let mut front = node(closed_loopback_port().await);
+    front.name = "front".into();
+    front.id = front.derive_id();
+
+    let mut config = Config::default();
+    config.global.tcp_check_url = vec![url];
+    config.nodes.push(front.clone());
+    config.nodes.push(member.clone());
+    // The empty group naming a front, next to the group that actually holds
+    // the member.
+    config
+        .groups
+        .push(serde_json::from_value(json!({"name":"Lianshi","detour":"front"})).unwrap());
+    config
+        .groups
+        .push(serde_json::from_value(json!({"name":"ISP-SUB","nodes":[member.id]})).unwrap());
+    config.groups.push(
+        serde_json::from_value(
+            json!({"name":"Final","groups":["ISP-SUB","Lianshi"],"default":"ISP-SUB"}),
+        )
+        .unwrap(),
+    );
+    // The control: a group that really does name the front must still ride it.
+    config.groups.push(
+        serde_json::from_value(json!({"name":"fronted","nodes":[member.id],"detour":"front"}))
+            .unwrap(),
+    );
+    let state = state(config).await;
+    let identity = state.observation.core.catalog.snapshot();
+    let (stop, receiver) = watch::channel(false);
+    let worker = state.observation.probes.start(Arc::clone(&state), receiver);
+
+    let final_id = identity.groups["Final"].clone();
+    let fronted_id = identity.groups["fronted"].clone();
+    let result = probe_group(&state, &final_id, "final-sibling-front").await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(
+        result["result"]["results"][0]["state"], "healthy",
+        "{result}"
+    );
+    assert!(
+        result["result"]["results"][0]["latency_ms"].is_number(),
+        "a member on its own path must be measured: {result}"
+    );
+    assert_eq!(
+        *member_targets.lock().unwrap(),
+        vec![check_addr],
+        "the member relay must have been asked for the check address"
+    );
+
+    let result = probe_group(&state, &fronted_id, "fronted-own-front").await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(
+        result["result"]["results"][0]["state"], "unavailable",
+        "a group that names a dead front must not report its member healthy: {result}"
+    );
+    assert_eq!(
+        *member_targets.lock().unwrap(),
+        vec![check_addr],
+        "the dead front must not be bypassed by a direct dial"
+    );
+
+    server.abort();
+    stop.send(true).unwrap();
+    worker.await.unwrap();
+}
+
 /// A manual probe of a node that names its own front (dialer-proxy) must ride
 /// that front exactly like real flows do. Before the fix the node probe ran
 /// with no detour at all and failed with a generic `probe_failed`, while the
